@@ -2,6 +2,9 @@
 
 #include "toutputproperties.h"
 
+// TnzLib includes
+#include "toonz/boardsettings.h"
+
 // TnzBase includes
 #include "trasterfx.h"
 
@@ -37,8 +40,12 @@ TOutputProperties::TOutputProperties()
     , m_multimediaRendering(0)
     , m_maxTileSizeIndex(0)
     , m_threadIndex(2)
-    , m_subcameraPreview(false) {
+    , m_subcameraPreview(false)
+    , m_boardSettings(new BoardSettings())
+    , m_formatTemplateFId()
+    , m_syncColorSettings(true) {
   m_renderSettings = new TRenderSettings();
+  m_nonlinearBpp   = m_renderSettings->m_bpp;
 }
 
 //-------------------------------------------------------------------
@@ -56,7 +63,11 @@ TOutputProperties::TOutputProperties(const TOutputProperties &src)
     , m_multimediaRendering(src.m_multimediaRendering)
     , m_maxTileSizeIndex(src.m_maxTileSizeIndex)
     , m_threadIndex(src.m_threadIndex)
-    , m_subcameraPreview(src.m_subcameraPreview) {
+    , m_subcameraPreview(src.m_subcameraPreview)
+    , m_boardSettings(new BoardSettings(*src.m_boardSettings))
+    , m_formatTemplateFId(src.m_formatTemplateFId)
+    , m_syncColorSettings(src.m_syncColorSettings)
+    , m_nonlinearBpp(src.m_nonlinearBpp) {
   std::map<std::string, TPropertyGroup *>::iterator ft,
       fEnd = m_formatProperties.end();
   for (ft = m_formatProperties.begin(); ft != fEnd; ++ft) {
@@ -99,6 +110,11 @@ TOutputProperties &TOutputProperties::operator=(const TOutputProperties &src) {
       sfEnd = src.m_formatProperties.end();
   for (sft = src.m_formatProperties.begin(); sft != sfEnd; ++sft)
     m_formatProperties[sft->first] = sft->second->clone();
+
+  delete m_boardSettings;
+  m_boardSettings = new BoardSettings(*src.m_boardSettings);
+
+  m_formatTemplateFId = src.m_formatTemplateFId;
 
   return *this;
 }
@@ -152,8 +168,15 @@ TPropertyGroup *TOutputProperties::getFileFormatProperties(std::string ext) {
     TPropertyGroup *ret     = Tiio::makeWriterProperties(ext);
     m_formatProperties[ext] = ret;
     return ret;
-  } else
+  } else if (ext == "mov" || ext == "3gp") {
     return it->second;
+  } else {
+    // Try to merge settings instead of overriding them
+    TPropertyGroup *ret = Tiio::makeWriterProperties(ext);
+    ret->setProperties(it->second);
+    m_formatProperties[ext] = ret;
+    return ret;
+  }
 }
 
 //-------------------------------------------------------------------
@@ -170,7 +193,8 @@ void TOutputProperties::getFileFormatPropertiesExtensions(
 
 void TOutputProperties::setRenderSettings(
     const TRenderSettings &renderSettings) {
-  assert(renderSettings.m_bpp == 32 || renderSettings.m_bpp == 64);
+  assert(renderSettings.m_bpp == 32 || renderSettings.m_bpp == 64 ||
+         renderSettings.m_bpp == 128);
   assert(renderSettings.m_gamma > 0);
   assert(renderSettings.m_quality == TRenderSettings::StandardResampleQuality ||
          renderSettings.m_quality == TRenderSettings::ImprovedResampleQuality ||

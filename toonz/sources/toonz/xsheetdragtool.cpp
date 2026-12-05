@@ -49,6 +49,8 @@
 #include "toonz/txshnoteset.h"
 #include "toutputproperties.h"
 #include "toonz/preferences.h"
+#include "toonz/columnfan.h"
+#include "toonz/navigationtags.h"
 
 // TnzBase includes
 #include "tfx.h"
@@ -127,6 +129,12 @@ public:
     int col          = pos.layer();
     m_firstCol       = col;
     m_firstRow       = row;
+    // First, check switching of the selection types. This may clear the
+    // previous selection.
+    if (m_modifier & Qt::ControlModifier)
+      getViewer()->getCellKeyframeSelection()->makeCurrent();
+    else
+      getViewer()->getCellSelection()->makeCurrent();
     if (m_modifier & Qt::ShiftModifier) {
       int r0, c0, r1, c1;
       getViewer()->getCellSelection()->getSelectedCells(r0, c0, r1, c1);
@@ -169,18 +177,16 @@ public:
       else
         getViewer()->getCellSelection()->selectCell(row, col);
     }
-    if (m_modifier & Qt::ControlModifier)
-      getViewer()->getCellKeyframeSelection()->makeCurrent();
-    else
-      getViewer()->getCellSelection()->makeCurrent();
     refreshCellsArea();
     refreshRowsArea();
   }
   void onDrag(const CellPosition &pos) override {
     TXsheet *xsh = TApp::instance()->getCurrentXsheet()->getXsheet();
     int row = pos.frame(), col = pos.layer();
-    if (col < 0 || (!getViewer()->orientation()->isVerticalTimeline() &&
-                    col >= xsh->getColumnCount()))
+    int firstCol =
+        Preferences::instance()->isXsheetCameraColumnVisible() ? -1 : 0;
+    if (col < firstCol || (!getViewer()->orientation()->isVerticalTimeline() &&
+                           col > xsh->getColumnCount()))
       return;
     if (row < 0) row = 0;
     if (m_modifier & Qt::ControlModifier)
@@ -325,16 +331,22 @@ class LevelExtenderUndo final : public TUndo {
   int m_col, m_row, m_deltaRow;
   std::vector<TXshCell> m_cells;  // righe x colonne
 
+  bool m_insert;
   bool m_invert;  // upper-directional
 
+  bool m_refreshSound;
+
 public:
-  LevelExtenderUndo(bool invert = false)
+  LevelExtenderUndo(bool insert = true, bool invert = false,
+                    bool refreshSound = false)
       : m_colCount(0)
       , m_rowCount(0)
       , m_col(0)
       , m_row(0)
       , m_deltaRow(0)
-      , m_invert(invert) {}
+      , m_insert(insert)
+      , m_invert(invert)
+      , m_refreshSound(refreshSound) {}
 
   void setCells(TXsheet *xsh, int row, int col, int rowCount, int colCount) {
     assert(rowCount > 0 && colCount > 0);
@@ -345,7 +357,7 @@ public:
     m_cells.resize(rowCount * colCount, TXshCell());
     int k = 0;
     for (int r = row; r < row + rowCount; r++)
-      for (int c     = col; c < col + colCount; c++)
+      for (int c = col; c < col + colCount; c++)
         m_cells[k++] = xsh->getCell(r, c);
   }
 
@@ -360,9 +372,7 @@ public:
     int count    = abs(m_deltaRow);
     int r        = m_row + m_rowCount - count;
     for (int c = m_col; c < m_col + m_colCount; c++) {
-      // Se e' una colonna sound l'extender non deve fare nulla.
       TXshColumn *column = xsh->getColumn(c);
-      if (column && column->getSoundColumn()) continue;
       xsh->removeCells(r, c, count);
     }
   }
@@ -374,54 +384,71 @@ public:
     int r0       = m_row + m_rowCount - count;
     int r1       = m_row + m_rowCount - 1;
     for (int c = 0; c < m_colCount; c++) {
-      // Se e' una colonna sound l'extender non deve fare nulla.
       TXshColumn *column = xsh->getColumn(c);
-      if (column && column->getSoundColumn()) continue;
-      int col = m_col + c;
+      bool isSoundColumn = (column && column->getSoundColumn());
+      int col            = m_col + c;
       xsh->insertCells(r0, col, count);
       int r;
       for (r = r0; r <= r1; r++) {
         int k = (r - m_row) * m_colCount + c;
-        xsh->setCell(r, col, m_cells[k]);
+        if (isSoundColumn)
+          xsh->setCell(r, col, TXshCell());
+        else
+          xsh->setCell(r, col, m_cells[k]);
       }
     }
   }
 
   // for upper-directional smart tab
+  // also used for non-insert(overwriting) extension
   void clearCells() const {
     assert(m_deltaRow != 0);
     TXsheet *xsh = TApp::instance()->getCurrentXsheet()->getXsheet();
     int count    = abs(m_deltaRow);
     for (int c = m_col; c < m_col + m_colCount; c++) {
       TXshColumn *column = xsh->getColumn(c);
-      if (column && column->getSoundColumn()) continue;
-      xsh->clearCells(m_row, c, count);
+      if (m_invert)
+        xsh->clearCells(m_row, c, count);
+      else
+        xsh->clearCells(m_row + m_rowCount - count, c, count);
     }
   }
 
   // for upper-directional smart tab
+  // also used for non-insert(overwriting) extension
   void setCells() const {
     assert(m_deltaRow != 0);
     TXsheet *xsh = TApp::instance()->getCurrentXsheet()->getXsheet();
     int count    = abs(m_deltaRow);
-    int r1       = m_row + count - 1;
+
+    int r0, r1;
+    if (m_invert) {
+      r0 = m_row;
+      r1 = m_row + count - 1;
+    } else {
+      r0 = m_row + m_rowCount - count - 1;
+      r1 = m_row + m_rowCount - 1;
+    }
     for (int c = 0; c < m_colCount; c++) {
       TXshColumn *column = xsh->getColumn(c);
-      if (column && column->getSoundColumn()) continue;
-      int col = m_col + c;
-      for (int r = m_row; r <= r1; r++) {
+      bool isSoundColumn = (column && column->getSoundColumn());
+      int col            = m_col + c;
+      for (int r = r0; r <= r1; r++) {
         int k = (r - m_row) * m_colCount + c;
-        xsh->setCell(r, col, m_cells[k]);
+        if (isSoundColumn)
+          xsh->setCell(r, col, TXshCell());
+        else
+          xsh->setCell(r, col, m_cells[k]);
       }
     }
   }
 
   void undo() const override {
     // undo for shrinking operation -> revert cells
-    if (m_deltaRow < 0) (m_invert) ? setCells() : insertCells();
+    if (m_deltaRow < 0) (m_insert) ? insertCells() : setCells();
     // undo for stretching operation -> remove cells
     else if (m_deltaRow > 0)
-      (m_invert) ? clearCells() : removeCells();
+      (m_insert) ? removeCells() : clearCells();
     else {
       assert(0);
     }
@@ -429,14 +456,16 @@ public:
         TApp::instance()->getCurrentSelection()->getSelection();
     if (selection) selection->selectNone();
     TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+    if (m_refreshSound)
+      TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
   }
 
   void redo() const override {
     // redo for shrinking operation -> remove cells
-    if (m_deltaRow < 0) (m_invert) ? clearCells() : removeCells();
+    if (m_deltaRow < 0) (m_insert) ? removeCells() : clearCells();
     // redo for stretching operation -> revert cells
     else if (m_deltaRow > 0)
-      (m_invert) ? setCells() : insertCells();
+      (m_insert) ? insertCells() : setCells();
     else {
       assert(0);
     }
@@ -444,6 +473,8 @@ public:
         TApp::instance()->getCurrentSelection()->getSelection();
     if (selection) selection->selectNone();
     TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+    if (m_refreshSound)
+      TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
   }
 
   int getSize() const override {
@@ -488,7 +519,7 @@ public:
     else {
       std::vector<TXshCell> cells(rowCount, TXshCell());
       xsh->getCells(row, col, rowCount, &cells[0]);
-      for (int r         = 0; r < rowCount; r++)
+      for (int r = 0; r < rowCount; r++)
         m_sourceCells[r] = cells[rowCount - 1 - r];
       // the "first row" becomes the bottom-most row for the upper-directional
       // smart tab
@@ -511,7 +542,7 @@ public:
     int k = i + m_offset;
     // if there is a large cycle
     if (m_count > 0) k = k % m_count;
-    k                  = m_base + (k / m_step) * m_inc;
+    k = m_base + (k / m_step) * m_inc;
     if (m_inc < 0)
       while (k < 1) k += m_base;
     return TFrameId(k);
@@ -531,7 +562,7 @@ public:
     int i;
     for (i = 1; i < count; i++)
       if (m_sourceCells[i].m_level != cell.m_level ||
-          m_sourceCells[i].m_frameId.getLetter() != 0)
+          !m_sourceCells[i].m_frameId.getLetter().isEmpty())
         return;
 
     // check if all the selected cells have the same frame number
@@ -556,14 +587,14 @@ public:
     // celle dopo un cambio di frame
     m_offset = 0;
     if (m_step > 1) {
-      //先頭と異なるセルを仮にループ終端とする
+      // 先頭と異なるセルを仮にループ終端とする
       TFrameId fid(m_sourceCells[m_step].m_frameId);
-      //次にループ終端と異なるセルがくるまでセルを送る
+      // 次にループ終端と異なるセルがくるまでセルを送る
       for (i++; i < count && m_sourceCells[i].m_frameId == fid; i++) {
       }
-      //次のループ終端候補が見つかった
+      // 次のループ終端候補が見つかった
       int step = i - m_step;
-      //ループ距離が縮んでいたら規則なし
+      // ループ距離が縮んでいたら規則なし
       if (step < m_step) return;
       m_offset = step - m_step;
       m_step   = step;
@@ -626,13 +657,19 @@ class LevelExtenderTool final : public XsheetGUI::DragTool {
   LevelExtenderUndo *m_undo;
 
   bool m_invert;  // upper directional smart tab
+  bool m_insert;
+
+  bool m_refreshSound;
 
 public:
-  LevelExtenderTool(XsheetViewer *viewer, bool invert = false)
+  LevelExtenderTool(XsheetViewer *viewer, bool insert = true,
+                    bool invert = false, bool refreshSound = false)
       : XsheetGUI::DragTool(viewer)
       , m_colCount(0)
       , m_undo(0)
-      , m_invert(invert) {}
+      , m_insert(insert)
+      , m_invert(invert)
+      , m_refreshSound(refreshSound) {}
 
   // called when the smart tab is clicked
   void onClick(const CellPosition &pos) override {
@@ -649,19 +686,49 @@ public:
     m_colCount = c1 - c0 + 1;
     m_rowCount = r1 - r0 + 1;
     if (m_colCount <= 0 || m_rowCount <= 0) return;
+    // if m_insert is false but there are no empty rows under the tab,
+    // then switch m_insert to true so that the operation works anyway
+    if (!m_insert && !m_invert) {
+      TXsheet *xsh = getViewer()->getXsheet();
+      for (int c = c0; c <= c1; c++) {
+        TXshColumn *column = xsh->getColumn(c);
+        if (!column) continue;
+        if (!column->isCellEmpty(r1 + 1)) {
+          m_insert = true;  // switch the behavior
+          break;
+        }
+      }
+    }
+
     m_columns.reserve(m_colCount);
     TXsheet *xsh = getViewer()->getXsheet();
-    for (int c = c0; c <= c1; c++)
+    for (int c = c0; c <= c1; c++) {
+      TXshColumn *column = xsh->getColumn(c);
+      if (column && column->getSoundColumn()) m_refreshSound = true;
       m_columns.push_back(CellBuilder(xsh, r0, c, m_rowCount, m_invert));
-    m_undo = new LevelExtenderUndo(m_invert);
+    }
+    m_undo = new LevelExtenderUndo(m_insert, m_invert, m_refreshSound);
     m_undo->setCells(xsh, r0, c0, m_rowCount, m_colCount);
   }
 
   void onDrag(const CellPosition &pos) override {
     int row = pos.frame(), col = pos.layer();
-    if (!m_invert)
+    if (!m_invert) {
+      // Allow the negative drag
+      if (row == m_r0 && m_colCount == 1 && m_rowCount == 1) {
+        int r0, c0, r1, c1;
+        getViewer()->getCellSelection()->getSelectedCells(r0, c0, r1, c1);
+        TXsheet *xsh = getViewer()->getXsheet();
+        if (!xsh->getCell(m_r0, m_c0).isEmpty())
+          for (; xsh->getCell(m_r0 - 1, m_c0) == xsh->getCell(m_r0, m_c0);
+               ++m_rowCount, --m_r0, --r0);
+        getViewer()->setCurrentRow(m_r0);
+        m_columns.clear();
+        m_columns.push_back(CellBuilder(xsh, r0, c0, m_rowCount, m_invert));
+        m_undo->setCells(xsh, r0, c0, m_rowCount - 1, m_colCount);
+      }
       onCellChange(row, col);
-    else
+    } else
       onCellChangeInvert(row, col);
     refreshCellsArea();
   }
@@ -671,27 +738,52 @@ public:
     if (row <= m_r0) row = m_r0 + 1;
     int r1 = row - 1;  // r1 e' la riga inferiore della nuova selezione
     if (r1 < m_r0) r1 = m_r0;
-    int dr            = r1 - m_r1;
+    int dr = r1 - m_r1;
     if (dr == 0) return;
     TXsheet *xsh = getViewer()->getXsheet();
     // shrink
     if (dr < 0) {
       for (int c = 0; c < m_colCount; c++) {
-        // Se e' una colonna sound l'extender non deve fare nulla.
         TXshColumn *column = xsh->getColumn(m_c0 + c);
-        if (column && column->getSoundColumn()) continue;
-        xsh->removeCells(row, m_c0 + c, -dr);
+        if (m_insert)
+          xsh->removeCells(row, m_c0 + c, -dr);
+        else {
+          for (int r = row; r <= m_r1; r++)
+            xsh->setCell(r, m_c0 + c, TXshCell());
+        }
       }
     }
     // extend
     else {
+      // check how many vacant rows
+      if (!m_insert) {
+        int tmp_dr;
+        bool found = false;
+        for (tmp_dr = 1; tmp_dr <= dr; tmp_dr++) {
+          for (int c = 0; c < m_colCount; c++) {
+            TXshColumn *column = xsh->getColumn(m_c0 + c);
+            if (!column) continue;
+            if (!column->isCellEmpty(m_r1 + tmp_dr)) {
+              found = true;
+              break;
+            }
+          }
+          if (found) break;
+        }
+        if (tmp_dr == 1) return;
+        dr = tmp_dr - 1;
+        r1 = m_r1 + dr;
+      }
+
       for (int c = 0; c < m_colCount; c++) {
-        // Se e' una colonna sound l'extender non deve fare nulla.
         TXshColumn *column = xsh->getColumn(m_c0 + c);
-        if (column && column->getSoundColumn()) continue;
-        xsh->insertCells(m_r1 + 1, m_c0 + c, dr);
+        bool isSoundColumn = (column && column->getSoundColumn());
+        if (m_insert) xsh->insertCells(m_r1 + 1, m_c0 + c, dr);
         for (int r = m_r1 + 1; r <= r1; r++)
-          xsh->setCell(r, m_c0 + c, m_columns[c].generate(r));
+          if (isSoundColumn)
+            xsh->setCell(r, m_c0 + c, TXshCell());
+          else
+            xsh->setCell(r, m_c0 + c, m_columns[c].generate(r));
       }
     }
     m_r1 = r1;
@@ -703,8 +795,8 @@ public:
   void onCellChangeInvert(int row, int col) {
     if (m_colCount <= 0 || m_rowCount <= 0) return;
     if (row >= m_r1) row = m_r1 - 1;
-    int r0               = row + 1;
-    if (r0 > m_r1) r0    = m_r1;
+    int r0 = row + 1;
+    if (r0 > m_r1) r0 = m_r1;
 
     if (r0 < 0) r0 = 0;
 
@@ -715,7 +807,7 @@ public:
       bool found = false;
       for (int c = 0; c < m_colCount; c++) {
         TXshColumn *column = xsh->getColumn(m_c0 + c);
-        if (!column || column->getSoundColumn()) continue;
+        if (!column) continue;
         if (!column->isCellEmpty(emptyRow)) {
           emptyRow += 1;
           found = true;
@@ -736,7 +828,7 @@ public:
       // clear cells
       for (int c = 0; c < m_colCount; c++) {
         TXshColumn *column = xsh->getColumn(m_c0 + c);
-        if (!column || column->getSoundColumn()) continue;
+        if (!column) continue;
         xsh->clearCells(m_r0, m_c0 + c, dr);
       }
     }
@@ -744,9 +836,12 @@ public:
     else {
       for (int c = 0; c < m_colCount; c++) {
         TXshColumn *column = xsh->getColumn(m_c0 + c);
-        if (!column || column->getSoundColumn()) continue;
+        bool isSoundColumn = (column && column->getSoundColumn());
         for (int r = r0; r <= m_r0 - 1; r++) {
-          xsh->setCell(r, m_c0 + c, m_columns[c].generate(r));
+          if (isSoundColumn)
+            xsh->setCell(r, m_c0 + c, TXshCell());
+          else
+            xsh->setCell(r, m_c0 + c, m_columns[c].generate(r));
         }
       }
     }
@@ -768,6 +863,8 @@ public:
       TUndoManager::manager()->add(m_undo);
       TApp::instance()->getCurrentScene()->setDirtyFlag(true);
       TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+      if (m_refreshSound)
+        TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
     }
     m_undo = 0;
   }
@@ -776,8 +873,8 @@ public:
 //-----------------------------------------------------------------------------
 
 XsheetGUI::DragTool *XsheetGUI::DragTool::makeLevelExtenderTool(
-    XsheetViewer *viewer, bool invert) {
-  return new LevelExtenderTool(viewer, invert);
+    XsheetViewer *viewer, bool insert, bool invert) {
+  return new LevelExtenderTool(viewer, insert, invert);
 }
 
 //=============================================================================
@@ -995,8 +1092,10 @@ public:
   }
 
   void onDrag(const QMouseEvent *e) override {
+    // check if the cells are moved
+    TPoint lastPos = m_lastPos;
     LevelMoverTool::onDrag(e);
-    if (m_validPos) m_keyframeMoverTool->onDrag(e);
+    if (m_validPos && lastPos != m_lastPos) m_keyframeMoverTool->onDrag(e);
   }
   void onRelease(const CellPosition &pos) override {
     int row = pos.frame(), col = pos.layer();
@@ -1105,12 +1204,13 @@ public:
 
   void onClick(const CellPosition &pos) override {
     int row = pos.frame(), col = pos.layer();
-    m_r0 = m_r1             = row;
-    TXsheet *xsh            = getViewer()->getXsheet();
-    TStageObjectId cameraId = xsh->getStageObjectTree()->getCurrentCameraId();
+    m_r0 = m_r1  = row;
+    TXsheet *xsh = getViewer()->getXsheet();
+    TStageObjectId cameraId =
+        TStageObjectId::CameraId(xsh->getCameraColumnIndex());
 
     TStageObjectId objId = col >= 0 ? TStageObjectId::ColumnId(col) : cameraId;
-    if (col >= 0 && xsh->getColumn(col) && xsh->getColumn(col)->isLocked()) {
+    if (xsh->getColumn(col) && xsh->getColumn(col)->isLocked()) {
       m_enable = false;
       return;
     }
@@ -1161,10 +1261,11 @@ public:
 
 XsheetGUI::DragTool *XsheetGUI::DragTool::makeKeyFrameHandleMoverTool(
     XsheetViewer *viewer, bool isEaseOut, int keyRow) {
-  return new KeyFrameHandleMoverTool(
-      viewer, isEaseOut ? KeyFrameHandleMoverTool::EaseOut
-                        : KeyFrameHandleMoverTool::EaseIn,
-      keyRow);
+  return new KeyFrameHandleMoverTool(viewer,
+                                     isEaseOut
+                                         ? KeyFrameHandleMoverTool::EaseOut
+                                         : KeyFrameHandleMoverTool::EaseIn,
+                                     keyRow);
 }
 
 //=============================================================================
@@ -1282,7 +1383,7 @@ public:
   }
 
   void onDrag(const CellPosition &pos) override {
-    int row          = pos.frame();
+    int row = pos.frame();
     if (row < 0) row = 0;
     onRowChange(row);
     TApp::instance()->getCurrentOnionSkin()->notifyOnionSkinMaskChanged();
@@ -1333,9 +1434,9 @@ public:
   }
 
   void onDrag(const CellPosition &pos) override {
-    int row          = pos.frame();
+    int row = pos.frame();
     if (row < 0) row = 0;
-    int lastRow      = TApp::instance()->getCurrentFrame()->getFrameIndex();
+    int lastRow = TApp::instance()->getCurrentFrame()->getFrameIndex();
     if (lastRow == row) return;
     onRowChange(row);
     refreshRowsArea();
@@ -1389,7 +1490,7 @@ public:
   }
 
   void onDrag(const CellPosition &pos) override {
-    int row          = pos.frame();
+    int row = pos.frame();
     if (row < 0) row = 0;
     onRowChange(row);
     refreshRowsArea();
@@ -1487,8 +1588,10 @@ public:
     TXsheet *xsh = TApp::instance()->getCurrentXsheet()->getXsheet();
     int col      = pos.layer();
     if (!m_enabled) return;
-    if (col < 0 || (!getViewer()->orientation()->isVerticalTimeline() &&
-                    col >= xsh->getColumnCount()))
+    int firstCol =
+        Preferences::instance()->isXsheetCameraColumnVisible() ? -1 : 0;
+    if (col < firstCol || (!getViewer()->orientation()->isVerticalTimeline() &&
+                           col > xsh->getColumnCount()))
       return;
     TColumnSelection *selection = getViewer()->getColumnSelection();
     selection->selectNone();
@@ -1584,7 +1687,7 @@ public:
 //-----------------------------------------------------------------------------
 
 class ColumnMoveDragTool final : public XsheetGUI::DragTool {
-  int m_offset, m_firstCol, m_lastCol, m_origOffset;
+  int m_offset, m_firstCol, m_lastCol, m_origOffset, m_columnLimit;
 
 public:
   ColumnMoveDragTool(XsheetViewer *viewer)
@@ -1592,20 +1695,38 @@ public:
       , m_firstCol(-1)
       , m_lastCol(-1)
       , m_offset(0)
-      , m_origOffset(0) {}
+      , m_origOffset(0)
+      , m_columnLimit(0) {}
 
-  void onClick(const CellPosition &pos) override {
+  void onClick(const QMouseEvent *event) override {
+    QPoint xy                   = event->pos();
+    CellPosition pos            = getViewer()->xyToPosition(xy);
     int col                     = pos.layer();
     TColumnSelection *selection = getViewer()->getColumnSelection();
     if (!selection->isColumnSelected(col)) {
-      selection->selectNone();
-      selection->selectColumn(col);
+      if (event->modifiers() & Qt::ControlModifier) {
+        selection->selectColumn(col, true);
+      } else if (event->modifiers() & Qt::ShiftModifier) {
+        int ia = col, ib = col;
+        int columnCount = getViewer()->getXsheet()->getColumnCount();
+        while (ia > 0 && !selection->isColumnSelected(ia - 1)) --ia;
+        if (ia == 0) ia = col;
+        while (ib < columnCount - 1 && !selection->isColumnSelected(ib + 1))
+          ++ib;
+        if (ib == columnCount - 1) ib = col;
+        int i;
+        for (i = ia; i <= ib; i++) selection->selectColumn(i, true);
+      } else {
+        selection->selectNone();
+        selection->selectColumn(col);
+      }
       selection->makeCurrent();
     }
     std::set<int> indices = selection->getIndices();
     if (indices.empty()) return;
     m_firstCol = m_lastCol = *indices.begin();
     assert(m_firstCol >= 0);
+    m_columnLimit = getViewer()->getXsheet()->getColumnCount();
     m_origOffset = m_offset = m_firstCol - col;
     assert(m_lastCol == *indices.begin());
     getViewer()->update();
@@ -1620,20 +1741,31 @@ public:
     TXsheet *xsh                = app->getCurrentXsheet()->getXsheet();
 
     std::set<int> indices = selection->getIndices();
+    indices.erase(-1);  // Ignore camera column
     if (indices.empty()) return;
 
     assert(m_lastCol == *indices.begin());
 
-    int currEnd = xsh->getColumnCount() - 1;
+    int currEnd = m_columnLimit;
     int origCol = col;
     if (col < 0)
       col = 0;
     else if (!getViewer()->orientation()->isVerticalTimeline() && col > currEnd)
-      col    = currEnd;
+      col = currEnd;
     int dCol = col - (m_lastCol - m_offset);
 
     // ignore if the cursor moves in the drag-starting column
     if (dCol == 0) return;
+
+    if (dCol < 0 &&
+        !xsh->getColumnFan(getViewer()->orientation())->isActive(col)) {
+      while (
+          col != 0 &&
+          !xsh->getColumnFan(getViewer()->orientation())->isActive(col - 1)) {
+        col--;
+        dCol--;
+      }
+    }
 
     int newBegin = *indices.begin() + dCol;
     int newEnd   = *indices.rbegin() + dCol;
@@ -1659,6 +1791,7 @@ public:
       selection->selectColumn(*it + dCol, true);
   }
   void onRelease(const CellPosition &pos) override {
+    TApp::instance()->getCurrentSelection()->notifySelectionChanged();
     int delta = m_lastCol - m_firstCol;
     if (delta != 0) {
       TColumnSelection *selection = getViewer()->getColumnSelection();
@@ -1733,12 +1866,12 @@ public:
     TXsheet *xsh = TApp::instance()->getCurrentXsheet()->getXsheet();
     TStageObjectId columnId(getViewer()->getObjectId(m_firstCol));
     if (m_firstCol == -1)
-      columnId =
-          getViewer()->getXsheet()->getStageObjectTree()->getCurrentCameraId();
+      columnId = TStageObjectId::CameraId(
+          getViewer()->getXsheet()->getCameraColumnIndex());
     TStageObjectId parentId(getViewer()->getObjectId(m_lastCol));
     if (m_lastCol == -1)
-      parentId =
-          getViewer()->getXsheet()->getStageObjectTree()->getCurrentCameraId();
+      parentId = TStageObjectId::CameraId(
+          getViewer()->getXsheet()->getCameraColumnIndex());
     if (getViewer()->getXsheet()->getColumn(m_lastCol) &&
         getViewer()->getXsheet()->getColumn(m_lastCol)->getSoundColumn())
       return;
@@ -1937,7 +2070,7 @@ public:
     for (i = 0; i < columnCount; i++) {
       std::vector<TFrameId> fids = m_levels[i].second;
       int size                   = fids.size();
-      if (maxRow < size) maxRow  = size;
+      if (maxRow < size) maxRow = size;
     }
     if (!isVertical) return TRect(0, 0, maxRow - 1, columnCount - 1);
 
@@ -2024,10 +2157,10 @@ public:
     if (e->keyboardModifiers() & Qt::ShiftModifier)
       m_type = INSERT_CELLS;
     else if (e->keyboardModifiers() & Qt::AltModifier)
-      m_type = OVERWRITE_CELLS;
-    else
       m_valid = canChange(row, col);
-    m_curPos  = pos;
+    else
+      m_type = OVERWRITE_CELLS;
+    m_curPos = pos;
     refreshCellsArea();
   }
   void onRelease(const QDropEvent *e) override {
@@ -2053,12 +2186,25 @@ public:
       IoCmd::loadResources(args);
     } else if (!m_data->m_levels.empty()) {
       int i;
-      for (i = 0; i < (int)m_data->m_levels.size(); i++) {
-        TXshSimpleLevel *sl        = m_data->m_levels[i].first.getPointer();
-        std::vector<TFrameId> fids = m_data->m_levels[i].second;
-        if (!sl || fids.empty()) continue;
+      // Change hold cells when there are only one frame
+      if (overWrite && m_data->m_levels.size() == 1 &&
+          m_data->m_levels[0].second.size() == 1) {
+        TXshSimpleLevel *sl        = m_data->m_levels[0].first.getPointer();
+        std::vector<TFrameId> fids = m_data->m_levels[0].second;
+        if (!sl || fids.empty()) return;
+        auto xsh = TTool::getApplication()->getCurrentXsheet()->getXsheet();
+        int r1   = row;
+        if (!xsh->getCell(r1, col).isEmpty())
+          for (; xsh->getCell(r1, col) == xsh->getCell(r1 + 1, col);
+               fids.push_back(fids.front()), r1++);
         IoCmd::exposeLevel(sl, row, col, fids, insert, overWrite);
-      }
+      } else
+        for (i = 0; i < (int)m_data->m_levels.size(); i++) {
+          TXshSimpleLevel *sl        = m_data->m_levels[i].first.getPointer();
+          std::vector<TFrameId> fids = m_data->m_levels[i].second;
+          if (!sl || fids.empty()) continue;
+          IoCmd::exposeLevel(sl, row, col, fids, insert, overWrite);
+        }
     }
     refreshCellsArea();
   }
@@ -2085,8 +2231,8 @@ public:
           CellRange(CellPosition(rect.y0, rect.x0),
                     CellPosition(rect.y1 + 1, rect.x1 + 1)));
     else {
-      int newY0  = qMax(rect.y0, rect.y1);
-      int newY1  = qMin(rect.y0, rect.y1);
+      int newY0  = std::max(rect.y0, rect.y1);
+      int newY1  = std::min(rect.y0, rect.y1);
       screenCell = getViewer()->rangeToXYRect(CellRange(
           CellPosition(rect.x0, newY0), CellPosition(rect.x1 + 1, newY1 - 1)));
     }
@@ -2105,4 +2251,50 @@ public:
 XsheetGUI::DragTool *XsheetGUI::DragTool::makeDragAndDropDataTool(
     XsheetViewer *viewer) {
   return new DataDragTool(viewer);
+}
+
+//=============================================================================
+//  NavigationTagDragTool
+//-----------------------------------------------------------------------------
+
+namespace {
+
+class NavigationTagDragTool final : public XsheetGUI::DragTool {
+  int m_taggedRow;
+
+public:
+  NavigationTagDragTool(XsheetViewer *viewer) : DragTool(viewer) {}
+
+  void onClick(const CellPosition &pos) override {
+    int row     = pos.frame();
+    m_taggedRow = row;
+    refreshRowsArea();
+  }
+
+  void onDrag(const CellPosition &pos) override {
+    int row = pos.frame();
+    if (row < 0) row = 0;
+    onRowChange(row);
+    refreshRowsArea();
+  }
+
+  void onRowChange(int row) {
+    if (row < 0) return;
+
+    TXsheet *xsh            = TApp::instance()->getCurrentXsheet()->getXsheet();
+    NavigationTags *navTags = xsh->getNavigationTags();
+
+    if (m_taggedRow == row || navTags->isTagged(row)) return;
+
+    navTags->moveTag(m_taggedRow, row);
+    m_taggedRow = row;
+  }
+};
+//-----------------------------------------------------------------------------
+}  // namespace
+//-----------------------------------------------------------------------------
+
+XsheetGUI::DragTool *XsheetGUI::DragTool::makeNavigationTagDragTool(
+    XsheetViewer *viewer) {
+  return new NavigationTagDragTool(viewer);
 }

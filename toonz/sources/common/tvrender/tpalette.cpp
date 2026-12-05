@@ -54,6 +54,58 @@ const TColorStyle::PickedPosition stringToPoint(const std::string &string) {
   return {TPoint(x, y), frame};
 }
 
+// convert refLevelFids to string for saving
+std::string fidsToString(const std::vector<TFrameId> &fids) {
+  std::string str;
+  QList<int> numList;
+
+  for (const auto fid : fids) {
+    int num = fid.getNumber();
+    if (numList.isEmpty() || num == numList.last() + 1) {
+      numList.push_back(num);
+      continue;
+    }
+    // print
+    if (numList.count() == 1)
+      str += std::to_string(numList[0]) + ",";
+    else if (numList.count() == 2)
+      str +=
+          std::to_string(numList[0]) + "," + std::to_string(numList[1]) + ",";
+    else
+      str += std::to_string(numList[0]) + "-" + std::to_string(numList.last()) +
+             ",";
+
+    numList.clear();
+    numList.push_back(num);
+  }
+  if (numList.count() == 1)
+    str += std::to_string(numList[0]);
+  else if (numList.count() == 2)
+    str += std::to_string(numList[0]) + "," + std::to_string(numList[1]);
+  else
+    str += std::to_string(numList[0]) + "-" + std::to_string(numList.last());
+  return str;
+}
+
+// convert loaded string to refLevelFids
+std::vector<TFrameId> strToFids(std::string fidsStr) {
+  std::vector<TFrameId> ret;
+  QString str = QString::fromStdString(fidsStr);
+  QStringList chunks = str.split(',', Qt::SkipEmptyParts);
+  for (const auto &chunk : chunks) {
+    QStringList nums = chunk.split('-', Qt::SkipEmptyParts);
+    assert(nums.count() > 0 && nums.count() <= 2);
+    if (nums.count() == 1)
+      ret.push_back(TFrameId(nums[0].toInt()));
+    else {  // nums.count() == 2
+      assert(nums[0].toInt() < nums[1].toInt());
+      for (int i = nums[0].toInt(); i <= nums[1].toInt(); i++)
+        ret.push_back(TFrameId(i));
+    }
+  }
+  return ret;
+}
+
 }  // namespace
 
 //===================================================================
@@ -193,7 +245,8 @@ TPalette::TPalette()
     , m_mutex(QMutex::Recursive)
     , m_isLocked(false)
     , m_askOverwriteFlag(false)
-    , m_shortcutScopeIndex(0) {
+    , m_shortcutScopeIndex(0)
+    , m_currentStyleId(1) {
   QString tempName(QObject::tr("colors"));
   std::wstring pageName = tempName.toStdWString();
   Page *page            = addPage(pageName);
@@ -257,7 +310,7 @@ int TPalette::getFirstUnpagedStyle() const {
 //-------------------------------------------------------------------
 /*! Adding style with new styleId. Even if there are deleted styles in the
  * palette, the new style will be appended to the end of the list.
-*/
+ */
 int TPalette::addStyle(TColorStyle *style) {
   // limit the number of cleanup style to 7
   if (isCleanupPalette() && getStyleInPagesCount() >= 8) return -1;
@@ -356,9 +409,9 @@ void TPalette::erasePage(int index) {
   m_pages.erase(m_pages.begin() + index);
   int i;
   for (i = 0; i < getPageCount(); i++) m_pages[i]->m_index = i;
-  for (i                                = 0; i < page->getStyleCount(); i++)
+  for (i = 0; i < page->getStyleCount(); i++)
     m_styles[page->getStyleId(i)].first = 0;
-  page->m_palette                       = 0;
+  page->m_palette = 0;
   delete page;
 }
 
@@ -554,7 +607,7 @@ public:
   }
 
   /*!
-\details  Explicitly ovverrides the stream's version, returning m_version.
+\details  Explicitly overrides the stream's version, returning m_version.
         This is necessary since palettes have their \a own version number,
         which is \a not the TIStream's file one.
 */
@@ -581,21 +634,36 @@ void TPalette::saveData(TOStream &os) {
   os.child("version") << 71 << 0;  // Inserting the version tag at this level.
   // This is necessary to support the tpl format
   if (m_refImgPath !=
-      TFilePath())  // since it performs *untagged* stream output
-    os.child("refImgPath")
-        << m_refImgPath;  // (the palette is streamed directly).
+      TFilePath()) {  // since it performs *untagged* stream output
+    if (m_areRefLevelFidsSpecified) {
+      std::map<std::string, std::string> attr;
+      attr["fids"] = fidsToString(m_refLevelFids);
+      os.openChild("refImgPath", attr);
+    } else
+      os.openChild("refImgPath");
+    os << m_refImgPath;  // (the palette is streamed directly).
+    os.closeChild();
+  }
 
   os.openChild("styles");
   {
     for (int i = 0; i < getStyleCount(); ++i) {
       TColorStyleP style = m_styles[i].second;
-      if (style->getPickedPosition().pos == TPoint())
-        os.openChild("style");
-      else {
-        std::map<std::string, std::string> attr;
+      std::map<std::string, std::string> attr;
+      if (style->getPickedPosition().pos != TPoint())
         attr["pickedpos"] = pointToString(style->getPickedPosition());
-        os.openChild("style", attr);
-      }
+      const auto trailMode = TrailStyles::getMode(style.getPointer());
+      if (trailMode != TrailCycle::Mode::Off)
+        attr["trailCycle"] = std::to_string(int(trailMode));
+      const int trailOffset = TrailStyles::getFrameOffset(style.getPointer());
+      if (trailOffset > 0)
+        attr["trailFrameOffset"] = std::to_string(trailOffset);
+      const double trailSize =
+          TrailStyles::getSizeMultiplier(style.getPointer());
+      if (trailSize != 1.0)
+        attr["trailSizeMultiplier"] =
+            QString::number(trailSize, 'g', 17).toStdString();
+      os.openChild("style", attr);
       {
         StyleWriter w(os, i);
         style->save(w);
@@ -648,10 +716,20 @@ void TPalette::saveData(TOStream &os) {
 
             attributes.clear();
             attributes["frame"] = std::to_string(frame);
+            const auto trailMode = TrailStyles::getMode(cs);
+            if (trailMode != TrailCycle::Mode::Off)
+              attributes["trailCycle"] = std::to_string(int(trailMode));
+            const int trailOffset = TrailStyles::getFrameOffset(cs);
+            if (trailOffset > 0)
+              attributes["trailFrameOffset"] = std::to_string(trailOffset);
+            const double trailSize = TrailStyles::getSizeMultiplier(cs);
+            if (trailSize != 1.0)
+              attributes["trailSizeMultiplier"] =
+                  QString::number(trailSize, 'g', 17).toStdString();
 
-            /*os.openChild("keycolor", attributes);                       // Up to Toonz 7.0, animations saved
-              os << cs->getMainColor();                                   // the main color only
-            os.closeChild();*/  //
+            /*os.openChild("keycolor", attributes);                       // Up
+            to Toonz 7.0, animations saved os << cs->getMainColor(); // the main
+            color only os.closeChild();*/  //
 
             os.openChild("keyframe", attributes);
             {
@@ -667,7 +745,7 @@ void TPalette::saveData(TOStream &os) {
     os.closeChild();
   }
 
-  // salvo gli shortcuts solo se sono non standard
+  // save the shortcuts only if they are non-standard
   int i;
   for (i = 0; i < 10; ++i)
     if (getShortcutValue('0' + i) != i) break;
@@ -711,6 +789,19 @@ void TPalette::loadData(TIStream &is) {
         {
           StyleReader r(is, version);
           TColorStyle *cs = TColorStyle::load(r);
+          int trailMode   = 0;
+          if (is.getTagParam("trailCycle", trailMode))
+            TrailStyles::setMode(cs, TrailCycle::modeFromValue(trailMode));
+          int trailOffset = 0;
+          if (is.getTagParam("trailFrameOffset", trailOffset))
+            TrailStyles::setFrameOffset(cs, trailOffset);
+          std::string trailSize;
+          if (is.getTagParam("trailSizeMultiplier", trailSize)) {
+            bool ok = false;
+            const double multiplier =
+                QString::fromStdString(trailSize).toDouble(&ok);
+            if (ok) TrailStyles::setSizeMultiplier(cs, multiplier);
+          }
 
           std::string pickedPosStr;
           if (is.getTagParam("pickedpos", pickedPosStr))
@@ -724,7 +815,7 @@ void TPalette::loadData(TIStream &is) {
     } else if (tagName == "stylepages") {
       while (!is.eos()) {
         if (!is.openChild(tagName) || tagName != "page")
-          throw TException("palette, expected tag <stylepage>");
+          throw TException("palette, expected tag <page>");
         {
           std::wstring pageName;
 
@@ -748,9 +839,17 @@ void TPalette::loadData(TIStream &is) {
         }
         is.closeChild();
       }
-    } else if (tagName == "refImgPath")
+    } else if (tagName == "refImgPath") {
+      std::string fidsStr;
+      if (is.getTagParam("fids", fidsStr)) {
+        m_areRefLevelFidsSpecified = true;
+        m_refLevelFids             = strToFids(fidsStr);
+      } else {
+        m_areRefLevelFidsSpecified = false;
+        m_refLevelFids.clear();
+      }
       is >> m_refImgPath;
-    else if (tagName == "animation") {
+    } else if (tagName == "animation") {
       while (!is.eos()) {
         if (!is.openChild(tagName) || tagName != "style")
           throw TException("palette, expected tag <style>");
@@ -785,6 +884,19 @@ void TPalette::loadData(TIStream &is) {
 
               StyleReader r(is, version);
               cs = TColorStyle::load(r);
+              int trailMode = 0;
+              if (is.getTagParam("trailCycle", trailMode))
+                TrailStyles::setMode(cs, TrailCycle::modeFromValue(trailMode));
+              int trailOffset = 0;
+              if (is.getTagParam("trailFrameOffset", trailOffset))
+                TrailStyles::setFrameOffset(cs, trailOffset);
+              std::string trailSize;
+              if (is.getTagParam("trailSizeMultiplier", trailSize)) {
+                bool ok = false;
+                const double multiplier =
+                    QString::fromStdString(trailSize).toDouble(&ok);
+                if (ok) TrailStyles::setSizeMultiplier(cs, multiplier);
+              }
             } else
               throw TException("palette, expected <keyframe> tag");
 
@@ -795,14 +907,6 @@ void TPalette::loadData(TIStream &is) {
           m_styleAnimationTable[styleId] = animation;
         }
         is.closeChild();
-      }
-    } else if (tagName == "stylepages") {
-      int key = '0';
-      while (!is.eos()) {
-        int styleId = 0;
-        is >> styleId;
-
-        if (key <= '9') setShortcutValue(key, styleId);
       }
     } else if (tagName == "shortcuts") {
       for (int i = 0; i < 10; ++i) {
@@ -826,9 +930,9 @@ void TPalette::loadData(TIStream &is) {
 
 /*! if the palette is copied from studio palette, this function will modify the
  * original names.
-*/
+ */
 void TPalette::assign(const TPalette *src, bool isFromStudioPalette) {
-  if (src == this) return;
+  if (!src || src == this) return;
   int i;
   m_isCleanupPalette = src->isCleanupPalette();
   // for(i=0;i<getStyleCount();i++) delete getStyle(i);
@@ -839,9 +943,9 @@ void TPalette::assign(const TPalette *src, bool isFromStudioPalette) {
     TColorStyle *srcStyle = src->getStyle(i);
     TColorStyle *dstStyle = srcStyle->clone();
     dstStyle->setName(
-        srcStyle->getName());  // per un baco del TColorStyle::clone()
+        srcStyle->getName());  // due to a bug in TColorStyle::clone()
     dstStyle->setGlobalName(
-        srcStyle->getGlobalName());  // per un baco del TColorStyle::clone()
+        srcStyle->getGlobalName());  // due to a bug in TColorStyle::clone()
 
     // if the style is copied from studio palette, put its name to the original
     // name.
@@ -884,7 +988,7 @@ void TPalette::assign(const TPalette *src, bool isFromStudioPalette) {
        cit != src->m_styleAnimationTable.end(); ++cit) {
     StyleAnimation animation = cit->second;
     for (j = animation.begin(); j != animation.end(); j++)
-      j->second                       = j->second->clone();
+      j->second = j->second->clone();
     m_styleAnimationTable[cit->first] = cit->second;
   }
   m_globalName         = src->getGlobalName();
@@ -897,7 +1001,7 @@ void TPalette::assign(const TPalette *src, bool isFromStudioPalette) {
 //-------------------------------------------------------------------
 /*!if the palette is merged from studio palette, this function will modify the
  * original names.
-*/
+ */
 void TPalette::merge(const TPalette *src, bool isFromStudioPalette) {
   std::map<int, int> table;
   int i;
@@ -930,7 +1034,7 @@ void TPalette::merge(const TPalette *src, bool isFromStudioPalette) {
     const Page *srcPage   = src->getPage(i);
     std::wstring pageName = srcPage->getName();
     if (pageName == L"colors" && src->getPaletteName() != L"")
-      pageName    = src->getPaletteName();
+      pageName = src->getPaletteName();
     Page *dstPage = addPage(pageName);  //;
     for (int j = 0; j < srcPage->getStyleCount(); j++) {
       int styleId = srcPage->getStyleId(j);
@@ -957,8 +1061,10 @@ void TPalette::setRefImg(const TImageP &img) {
 
 //-------------------------------------------------------------------
 
-void TPalette::setRefLevelFids(const std::vector<TFrameId> fids) {
-  m_refLevelFids = fids;
+void TPalette::setRefLevelFids(const std::vector<TFrameId> fids,
+                               bool specified) {
+  m_refLevelFids             = fids;
+  m_areRefLevelFidsSpecified = specified;
 }
 
 //-------------------------------------------------------------------
@@ -1000,7 +1106,11 @@ void TPalette::setFrame(int frame) {
     TColorStyle *cs = getStyle(styleId);
     assert(cs);
 
-    // Buid the keyframes interval containing frame
+    // Trail Cycle is a drawing default, not an animated appearance parameter.
+    const auto trailMode  = TrailStyles::getMode(cs);
+    const int trailOffset = TrailStyles::getFrameOffset(cs);
+
+    // Build the keyframes interval containing frame
     StyleAnimation::iterator j0, j1;
 
     j1 = animation.lower_bound(
@@ -1020,6 +1130,8 @@ void TPalette::setFrame(int frame) {
                         (frame - j0->first) / double(j1->first - j0->first));
       }
     }
+    TrailStyles::setMode(cs, trailMode);
+    TrailStyles::setFrameOffset(cs, trailOffset);
   }
 }
 

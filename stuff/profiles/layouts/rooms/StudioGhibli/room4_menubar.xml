@@ -11,6 +11,7 @@
     <separator/>
     <command>MI_PrintXsheet</command>
     <command>MI_Export</command>
+    <command>MI_ExportCameraTrack</command>
     <separator/>
     <command>MI_Quit</command>
   </menu>
@@ -22,6 +23,7 @@
     <command>MI_SaveSubxsheetAs</command>
     <command>MI_LoadSubSceneFile</command>
     <command>MI_CloneChild</command>
+    <command>MI_FullCloneChild</command>
     <command>MI_ExplodeChild</command>
     <command>MI_ToggleEditInPlace</command>
   </menu>

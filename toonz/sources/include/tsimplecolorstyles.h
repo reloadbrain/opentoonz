@@ -8,6 +8,7 @@
 #include "tlevel.h"
 #include "traster.h"
 #include "tstrokeoutline.h"
+#include "trailcycle.h"
 
 // Qt includes
 #include <QCoreApplication>
@@ -32,7 +33,6 @@ class TRegionProp;
 class TRegionOutline;
 class TTessellator;
 class TColorFunction;
-class TFlash;
 class TVectorImage;
 
 //=================================================
@@ -42,7 +42,7 @@ class TVectorImage;
 //**********************************************************************************
 
 /*!
-  Base classs for stroke color styles.
+  Base class for stroke color styles.
 */
 
 class DVAPI TSimpleStrokeStyle : public TColorStyle {
@@ -117,14 +117,14 @@ public:
   virtual void drawRegion(const TColorFunction *cf, const bool antiAliasing,
                           TRegionOutline &outline) const = 0;
 
-  virtual void drawRegion(TFlash &, const TRegion *) const {};
   virtual void drawStroke(const TColorFunction *cf, TStrokeOutline *outline,
                           const TStroke *stroke) const = 0;
-
-  void drawStroke(TFlash &flash, const TStroke *stroke) const override {
-    TColorStyle::drawStroke(flash, stroke);
-  }
-  virtual void setFill(TFlash &) const {};
+  // draw aliased stroke. currently reimplemented by TSolidColorStyle only
+  virtual void drawAliasedStroke(const TColorFunction *cf,
+                                 TStrokeOutline *outline,
+                                 const TStroke *stroke) const {
+    drawStroke(cf, outline, stroke);
+  };
 
 protected:
   // Not assignable
@@ -157,6 +157,8 @@ public:
   TColorStyle *clone() const override;
 
   QString getDescription() const override;
+  std::string getBrushIdName() const override;
+  static std::size_t staticBrushIdHash();
 
   bool hasMainColor() const override { return true; }
   TPixel32 getMainColor() const override { return m_color; }
@@ -164,12 +166,18 @@ public:
 
   void drawRegion(const TColorFunction *cf, const bool antiAliasing,
                   TRegionOutline &outline) const override;
-  void drawRegion(TFlash &flash, const TRegion *r) const override;
+
+  void doDrawStroke(const TColorFunction *cf, TStrokeOutline *outline,
+                    const TStroke *s, bool antialias) const;
 
   void drawStroke(const TColorFunction *cf, TStrokeOutline *outline,
-                  const TStroke *s) const override;
-
-  void setFill(TFlash &flash) const override;
+                  const TStroke *s) const override {
+    doDrawStroke(cf, outline, s, true);
+  }
+  void drawAliasedStroke(const TColorFunction *cf, TStrokeOutline *outline,
+                         const TStroke *s) const override {
+    doDrawStroke(cf, outline, s, false);
+  }
 
   int getTagId() const override;
 
@@ -198,13 +206,13 @@ public:
   TColorStyle *clone() const override;
 
   QString getDescription() const override;
+  std::string getBrushIdName() const override;
 
   TPixel32 getColor() const { return m_color; }
   USHORT getStipple() const { return m_stipple; }
 
   void drawStroke(const TColorFunction *cf,
                   const TStroke *stroke) const override;
-  void drawStroke(TFlash &flash, const TStroke *s) const override;
 
   bool hasMainColor() const override { return true; }
   TPixel32 getMainColor() const override { return m_color; }
@@ -243,6 +251,10 @@ protected:
   TLevelP m_level;
   std::string m_name;
   double m_space, m_rotation;
+  TrailCycle::Mode m_trailCycle = TrailCycle::Mode::Off;
+  int m_trailFrameOffset        = 0;
+  double m_trailSizeMultiplier  = 1.0;
+  bool m_toonzRasterSource      = false;
 
 public:
   TRasterImagePatternStrokeStyle();
@@ -251,22 +263,22 @@ public:
   bool isRegionStyle() const override { return false; }
   bool isStrokeStyle() const override { return true; }
 
-  int getLevelFrameCount() { return m_level->getFrameCount(); }
+  int getLevelFrameCount() const { return m_level->getFrameCount(); }
 
   void computeTransformations(std::vector<TAffine> &positions,
                               const TStroke *stroke) const;
   void drawStroke(const TVectorRenderData &rd,
                   const std::vector<TAffine> &positions,
                   const TStroke *stroke) const;
-  void drawStroke(TFlash &flash, const TStroke *stroke) const override;
 
   void invalidate(){};
 
   TColorStyle *clone() const override;
+  TColorStyle &copy(const TColorStyle &other) override;
+  TColorStyle *clone(std::string brushIdName) const override;
 
-  QString getDescription() const override {
-    return "TRasterImagePatternStrokeStyle";
-  }
+  QString getDescription() const override;
+  std::string getBrushIdName() const override;
 
   bool hasMainColor() const override { return false; }
   TPixel32 getMainColor() const override { return TPixel32::Black; }
@@ -287,13 +299,36 @@ public:
     m_rootDir = path + "custom styles";
   }
 
+  TrailCycle::Mode getTrailCycleMode() const { return m_trailCycle; }
+  void setTrailCycleMode(TrailCycle::Mode mode) {
+    m_trailCycle = TrailCycle::modeFromValue(int(mode));
+  }
+
+  // 0 keeps the existing cycle; positive values select an exact source frame.
+  int getTrailFrameOffset() const { return m_trailFrameOffset; }
+  void setTrailFrameOffset(int frame) {
+    m_trailFrameOffset = frame > 0 ? frame : 0;
+  }
+  // Convert the requested drawing number to the renderer's zero-based index.
+  // Missing drawings (including gaps and letter-only variants) return -1.
+  int getTrailStartFrameIndex() const;
+
+  double getTrailSizeMultiplier() const { return m_trailSizeMultiplier; }
+  void setTrailSizeMultiplier(double multiplier);
+
   int getParamCount() const override;
   TColorStyle::ParamType getParamType(int index) const override;
+  void getParamRange(int index, int &min, int &max) const override;
 
   QString getParamNames(int index) const override;
   void getParamRange(int index, double &min, double &max) const override;
   double getParamValue(TColorStyle::double_tag, int index) const override;
   void setParamValue(int index, double value) override;
+  void getParamRange(int index, QStringList &items) const override;
+  int getParamValue(TColorStyle::int_tag, int index) const override;
+  void setParamValue(int index, int value) override;
+
+  TRectD getStrokeBBox(const TStroke *stroke) const override;
 
 protected:
   void makeIcon(const TDimension &d) override;
@@ -320,6 +355,9 @@ protected:
   TLevelP m_level;
   std::string m_name;
   double m_space, m_rotation;
+  TrailCycle::Mode m_trailCycle = TrailCycle::Mode::Off;
+  int m_trailFrameOffset        = 0;
+  double m_trailSizeMultiplier  = 1.0;
 
 public:
   TVectorImagePatternStrokeStyle();
@@ -328,22 +366,22 @@ public:
   bool isRegionStyle() const override { return false; }
   bool isStrokeStyle() const override { return true; }
 
-  int getLevelFrameCount() { return m_level->getFrameCount(); }
+  int getLevelFrameCount() const { return m_level->getFrameCount(); }
 
   void computeTransformations(std::vector<TAffine> &positions,
                               const TStroke *stroke) const;
   void drawStroke(const TVectorRenderData &rd,
                   const std::vector<TAffine> &positions,
                   const TStroke *stroke) const;
-  void drawStroke(TFlash &flash, const TStroke *stroke) const override;
 
   void invalidate(){};
 
   TColorStyle *clone() const override;
+  TColorStyle &copy(const TColorStyle &other) override;
+  TColorStyle *clone(std::string brushIdName) const override;
 
-  QString getDescription() const override {
-    return "TVectorImagePatternStrokeStyle";
-  }
+  QString getDescription() const override;
+  std::string getBrushIdName() const override;
 
   bool hasMainColor() const override { return false; }
   TPixel32 getMainColor() const override { return TPixel32::Black; }
@@ -364,15 +402,38 @@ public:
     m_rootDir = path + "custom styles";
   }
 
+  TrailCycle::Mode getTrailCycleMode() const { return m_trailCycle; }
+  void setTrailCycleMode(TrailCycle::Mode mode) {
+    m_trailCycle = TrailCycle::modeFromValue(int(mode));
+  }
+
+  // 0 keeps the existing cycle; positive values select an exact source frame.
+  int getTrailFrameOffset() const { return m_trailFrameOffset; }
+  void setTrailFrameOffset(int frame) {
+    m_trailFrameOffset = frame > 0 ? frame : 0;
+  }
+  // Convert the requested drawing number to the renderer's zero-based index.
+  // Missing drawings (including gaps and letter-only variants) return -1.
+  int getTrailStartFrameIndex() const;
+
+  double getTrailSizeMultiplier() const { return m_trailSizeMultiplier; }
+  void setTrailSizeMultiplier(double multiplier);
+
   int getParamCount() const override;
   TColorStyle::ParamType getParamType(int index) const override;
+  void getParamRange(int index, int &min, int &max) const override;
 
   QString getParamNames(int index) const override;
   void getParamRange(int index, double &min, double &max) const override;
   double getParamValue(TColorStyle::double_tag, int index) const override;
   void setParamValue(int index, double value) override;
+  void getParamRange(int index, QStringList &items) const override;
+  int getParamValue(TColorStyle::int_tag, int index) const override;
+  void setParamValue(int index, int value) override;
 
   static void clearGlDisplayLists();
+
+  TRectD getStrokeBBox(const TStroke *stroke) const override;
 
 protected:
   void makeIcon(const TDimension &d) override;
@@ -387,5 +448,87 @@ private:
   TVectorImagePatternStrokeStyle &operator=(
       const TVectorImagePatternStrokeStyle &);
 };
+
+// Shared access for the Settings page, palette persistence and the Brush.
+namespace TrailStyles {
+
+// Used by both the Trail chooser and its source loader. Raster conversion keeps
+// the full canvas and returns premultiplied pixels for Toonz Raster images.
+DVAPI QString sourceFilters();
+DVAPI TFilePath findSource(const TFilePath &root, const std::string &name);
+DVAPI TRaster32P rasterSource(const TImageP &image, TPalette *levelPalette,
+                              int sourceFrame = -1);
+
+constexpr int cycleParam          = 2;
+constexpr int frameOffsetParam    = 3;
+constexpr int sizeMultiplierParam = 4;
+
+inline bool isTrail(const TColorStyle *style) {
+  return dynamic_cast<const TRasterImagePatternStrokeStyle *>(style) ||
+         dynamic_cast<const TVectorImagePatternStrokeStyle *>(style);
+}
+
+inline TrailCycle::Mode getMode(const TColorStyle *style) {
+  if (auto *trail = dynamic_cast<const TRasterImagePatternStrokeStyle *>(style))
+    return trail->getTrailCycleMode();
+  if (auto *trail = dynamic_cast<const TVectorImagePatternStrokeStyle *>(style))
+    return trail->getTrailCycleMode();
+  return TrailCycle::Mode::Off;
+}
+
+inline void setMode(TColorStyle *style, TrailCycle::Mode mode) {
+  if (auto *trail = dynamic_cast<TRasterImagePatternStrokeStyle *>(style))
+    trail->setTrailCycleMode(mode);
+  else if (auto *trail = dynamic_cast<TVectorImagePatternStrokeStyle *>(style))
+    trail->setTrailCycleMode(mode);
+}
+
+inline int getFrameOffset(const TColorStyle *style) {
+  if (auto *trail = dynamic_cast<const TRasterImagePatternStrokeStyle *>(style))
+    return trail->getTrailFrameOffset();
+  if (auto *trail = dynamic_cast<const TVectorImagePatternStrokeStyle *>(style))
+    return trail->getTrailFrameOffset();
+  return 0;
+}
+
+inline void setFrameOffset(TColorStyle *style, int frame) {
+  if (auto *trail = dynamic_cast<TRasterImagePatternStrokeStyle *>(style))
+    trail->setTrailFrameOffset(frame);
+  else if (auto *trail = dynamic_cast<TVectorImagePatternStrokeStyle *>(style))
+    trail->setTrailFrameOffset(frame);
+}
+
+inline double getSizeMultiplier(const TColorStyle *style) {
+  if (auto *trail = dynamic_cast<const TRasterImagePatternStrokeStyle *>(style))
+    return trail->getTrailSizeMultiplier();
+  if (auto *trail = dynamic_cast<const TVectorImagePatternStrokeStyle *>(style))
+    return trail->getTrailSizeMultiplier();
+  return 1.0;
+}
+
+inline void setSizeMultiplier(TColorStyle *style, double multiplier) {
+  if (auto *trail = dynamic_cast<TRasterImagePatternStrokeStyle *>(style))
+    trail->setTrailSizeMultiplier(multiplier);
+  else if (auto *trail = dynamic_cast<TVectorImagePatternStrokeStyle *>(style))
+    trail->setTrailSizeMultiplier(multiplier);
+}
+
+inline int startFrameIndex(const TColorStyle *style) {
+  if (auto *trail = dynamic_cast<const TRasterImagePatternStrokeStyle *>(style))
+    return trail->getTrailStartFrameIndex();
+  if (auto *trail = dynamic_cast<const TVectorImagePatternStrokeStyle *>(style))
+    return trail->getTrailStartFrameIndex();
+  return -1;
+}
+
+inline int frameCount(const TColorStyle *style) {
+  if (auto *trail = dynamic_cast<const TRasterImagePatternStrokeStyle *>(style))
+    return trail->getLevelFrameCount();
+  if (auto *trail = dynamic_cast<const TVectorImagePatternStrokeStyle *>(style))
+    return trail->getLevelFrameCount();
+  return 0;
+}
+
+}  // namespace TrailStyles
 
 #endif  // TSIMPLECOLORSTYLES_H

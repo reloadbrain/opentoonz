@@ -89,6 +89,10 @@ void drawCross(const TPointD &q, double pixelSize);
 
 //-----------------------------------------------------------------------------
 
+void drawLine(const TPointD &p0, const TPointD p1);
+
+//-----------------------------------------------------------------------------
+
 void drawArrow(const TSegment &s, double pixelSize);
 
 //-----------------------------------------------------------------------------
@@ -105,6 +109,10 @@ QRadialGradient getBrushPad(int size, double hardness);
 
 //-----------------------------------------------------------------------------
 
+
+void drawCursor(TToolViewer* viewer, TTool* tool,
+    TPointD pos, int toolCursorId, bool addOffSet = false);
+
 //! Divide il primo rettangolo in piu' sottorettsngoli, in base all'intersezione
 //! con il secondo
 QList<TRect> splitRect(const TRect &first, const TRect &second);
@@ -119,7 +127,7 @@ QList<TRect> splitRect(const TRect &first, const TRect &second);
 //! the \b imageBounds.
 //! If this intersection is empty a TRaster32P() is returned.
 TRaster32P convertStrokeToImage(TStroke *stroke, const TRect &imageBounds,
-                                TPoint &pos);
+                                TPoint &pos, bool pencilMode = false);
 
 //-----------------------------------------------------------------------------
 
@@ -152,10 +160,13 @@ protected:
   bool m_isEditingLevel;
   bool m_createdFrame;
   bool m_createdLevel;
-  bool m_animationSheetEnabled;
-  std::vector<int> m_cellsData;  // represent original frame range when
-                                 // m_animationSheetEnabled, m_createdFrame and
-                                 // !m_isEditingLevel; see tool.cpp
+  bool m_renumberedLevel;
+  std::vector<TTool::CellOps>
+      m_cellsData;  // represent original frame range when
+                    // m_animationSheetEnabled, m_createdFrame and
+                    // !m_isEditingLevel; see tool.cpp
+  std::vector<TFrameId> m_oldFids;
+  std::vector<TFrameId> m_newFids;
   TPaletteP m_oldPalette;
   std::string m_imageId;
   static int m_idCount;
@@ -168,7 +179,8 @@ protected:
 public:
   TToolUndo(TXshSimpleLevel *level, const TFrameId &frameId,
             bool createdFrame = false, bool createdLevel = false,
-            const TPaletteP &oldPalette = 0);
+            const TPaletteP &oldPalette = 0,
+            bool renumberedLevel        = TTool::m_isLevelRenumbererd);
   ~TToolUndo();
 
   virtual QString getToolName() { return QString("Tool"); }
@@ -179,6 +191,8 @@ public:
         .arg(QString::fromStdWString(m_level->getName()))
         .arg(QString::number(m_frameId.getNumber()));
   }
+
+  void onAdd() override;
 };
 
 //================================================================================================
@@ -186,13 +200,13 @@ public:
 class DVAPI TRasterUndo : public TToolUndo {
 protected:
   TTileSetCM32 *m_tiles;
-
+  bool m_updateSaveBox;
   TToonzImageP getImage() const;
 
 public:
   TRasterUndo(TTileSetCM32 *tiles, TXshSimpleLevel *level,
               const TFrameId &frameId, bool createdFrame, bool createdLevel,
-              const TPaletteP &oldPalette);  // get tiles ownership
+              const TPaletteP &oldPalette, bool updateSaveBox = true);  // get tiles ownership
   ~TRasterUndo();
 
   int getSize() const override;
@@ -391,9 +405,11 @@ class UndoControlPointEditor final : public TToolUndo {
 
   int m_row;
   int m_column;
+  bool m_clearSelection;
 
 public:
-  UndoControlPointEditor(TXshSimpleLevel *level, const TFrameId &frameId);
+  UndoControlPointEditor(TXshSimpleLevel *level, const TFrameId &frameId,
+                         bool clearSelection = true);
   ~UndoControlPointEditor();
 
   void onAdd() override;
@@ -504,6 +520,13 @@ TRasterPT<PIXEL> rotate90(const TRasterPT<PIXEL> &ras, bool toRight) {
   }
   return workRas;
 }
+
+bool DVAPI doUpdateXSheet(TXshSimpleLevel *sl, std::vector<TFrameId> oldFids,
+                          std::vector<TFrameId> newFids, TXsheet *xsh,
+                          std::vector<TXshChildLevel *> &childLevels);
+
+bool DVAPI renumberForInsertFId(TXshSimpleLevel *sl, const TFrameId &fid,
+                                const TFrameId &maxFid, TXsheet *xsh);
 
 }  // namespace ToolUtils
 

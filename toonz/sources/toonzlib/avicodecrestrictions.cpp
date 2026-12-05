@@ -2,10 +2,15 @@
 
 #include "avicodecrestrictions.h"
 #include "tconvert.h"
+#include "tsystem.h"
 #include <windows.h>
 #include <vfw.h>
 
 namespace {
+
+void WideChar2Char(LPCWSTR wideCharStr, char *str, int strBuffSize) {
+  WideCharToMultiByte(CP_ACP, 0, wideCharStr, -1, str, strBuffSize, 0, 0);
+}
 
 HIC getCodec(const std::wstring &codecName, int &bpp) {
   HIC hic = 0;
@@ -27,6 +32,14 @@ HIC getCodec(const std::wstring &codecName, int &bpp) {
     // find the codec.
     inFmt.bmiHeader.biBitCount = bpp;
     for (int i = 0; ICInfo(fccType, i, &icinfo); i++) {
+      // Skip blacklisted DLLs
+      char driver[2048];
+      WideChar2Char(icinfo.szDriver, driver, sizeof(driver));
+      if (TSystem::isDLLBlackListed(
+              QString::fromStdString(std::string(driver)))) {
+        continue;
+      }
+
       hic = ICOpen(icinfo.fccType, icinfo.fccHandler, ICMODE_COMPRESS);
 
       ICGetInfo(hic, &icinfo, sizeof(ICINFO));  // Find out the compressor name
@@ -75,7 +88,7 @@ bool canWork(const HIC &hic, const TDimension &resolution, int bpp) {
 
   return ICERR_OK == ICCompressQuery(hic, &bi.bmiHeader, NULL);
 }
-}
+}  // namespace
 
 //-----------------------------------------------------------------------------
 
@@ -220,6 +233,14 @@ QMap<std::wstring, bool> AviCodecRestrictions::getUsableCodecs(
     // find the codec.
     inFmt.bmiHeader.biBitCount = bpp;
     for (int i = 0; ICInfo(fccType, i, &icinfo); i++) {
+      // Skip blacklisted DLLs
+      char driver[2048];
+      WideChar2Char(icinfo.szDriver, driver, sizeof(driver));
+      if (TSystem::isDLLBlackListed(
+              QString::fromStdString(std::string(driver)))) {
+        continue;
+      }
+
       hic = ICOpen(icinfo.fccType, icinfo.fccHandler, ICMODE_COMPRESS);
 
       ICGetInfo(hic, &icinfo, sizeof(ICINFO));  // Find out the compressor name
@@ -227,6 +248,9 @@ QMap<std::wstring, bool> AviCodecRestrictions::getUsableCodecs(
                           sizeof(descr), 0, 0);
       WideCharToMultiByte(CP_ACP, 0, icinfo.szName, -1, name, sizeof(name), 0,
                           0);
+      // Give up to load codecs once the blackmagic codec is found -
+      // as it seems to cause crash for unknown reasons (issue #138)
+      if (strstr(descr, "Blackmagic") != 0) break;
 
       std::wstring compressorName;
       compressorName =

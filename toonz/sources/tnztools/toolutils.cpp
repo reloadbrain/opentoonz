@@ -32,15 +32,21 @@
 #include "toonz/toonzscene.h"
 #include "toonz/preferences.h"
 #include "toonz/palettecontroller.h"
+#include "toonz/txshchildlevel.h"
+#include "toonz/stage2.h"
+#include "toonz/autoclose.h"
 
 #include "toonzqt/tselectionhandle.h"
 #include "toonzqt/icongenerator.h"
 #include "toonzqt/selection.h"
 #include "toonzqt/gutil.h"
 
+#include "tools/cursormanager.h"
+#include "tools/cursors.h"
 #include "tools/strokeselection.h"
 
 #include <QPainter>
+#include <QPainterPath>
 #include <QGLWidget>  // for QGLWidget::convertToGLFormat
 #include <QFont>
 #include <QFontMetrics>
@@ -57,7 +63,7 @@ void mapToVector(const std::map<int, VIStroke *> &theMap,
                  std::vector<int> &theVect) {
   assert(theMap.size() == theVect.size());
   std::map<int, VIStroke *>::const_iterator it = theMap.begin();
-  UINT i = 0;
+  UINT i                                       = 0;
   for (; it != theMap.end(); ++it) {
     theVect[i++] = it->first;
   }
@@ -226,7 +232,15 @@ void ToolUtils::drawCross(const TPointD &q, double pixelSize) {
   glEnd();
 }
 
+
 //-----------------------------------------------------------------------------
+void ToolUtils::drawLine(const TPointD &p0, const TPointD p1) {
+  glBegin(GL_LINE_STRIP);
+  glVertex2d(p0.x, p0.y);
+  glVertex2d(p1.x, p1.y);
+  glEnd();
+}
+    //-----------------------------------------------------------------------------
 
 void ToolUtils::drawArrow(const TSegment &s, double pixelSize) {
   TPointD v, vn;
@@ -339,6 +353,45 @@ QRadialGradient ToolUtils::getBrushPad(int size, double hardness) {
 
 //-----------------------------------------------------------------------------
 
+void ToolUtils::drawCursor(TToolViewer* viewer, TTool* tool,
+    TPointD pos, int toolCursorId, bool addOffSet)
+{
+    if (!viewer || !tool) return;
+    if(addOffSet){
+        pos.x += 0.5;
+        pos.y += 0.5;
+    }
+    QCursor cursor = getToolCursor(toolCursorId);
+    QPixmap cursorPixmap = cursor.pixmap();
+    if (cursorPixmap.isNull()) return;
+
+    QWidget* w = viewer->viewerWidget();
+    
+    TPointD dpiScale = viewer->getDpiScale();
+    TPointD scPos(pos.x * dpiScale.x, pos.y * dpiScale.y);
+
+    // worldToPos() gives device pixels with the origin at the bottom-left;
+    // the painter below works in logical pixels with the origin at the top.
+    TPointD brushWinD = viewer->worldToPos(tool->getMatrix() * scPos);
+    QPointF brushWin(brushWinD.x, viewer->height() - brushWinD.y);
+    brushWin /= viewer->getDevPixRatio();
+
+    QPoint hot = cursor.hotSpot();
+    // logical size of the pixmap
+    QSizeF cursorSize =
+        QSizeF(cursorPixmap.size()) / cursorPixmap.devicePixelRatioF();
+
+    QPainter painter(w);
+    static QPointF oldBrushWin;
+    // aligned outwards, since the cursor is drawn at a fractional position
+    QRect dirtyRect =
+        QRectF(oldBrushWin - QPointF(hot), cursorSize).toAlignedRect();
+    w->update(dirtyRect.adjusted(-1, -1, 1, 1));
+    oldBrushWin = brushWin;
+
+    painter.drawPixmap(brushWin - QPointF(hot), cursorPixmap);
+}
+
 QList<TRect> ToolUtils::splitRect(const TRect &first, const TRect &second) {
   TRect intersection = first * second;
   QList<TRect> rects;
@@ -373,7 +426,7 @@ QList<TRect> ToolUtils::splitRect(const TRect &first, const TRect &second) {
 
 TRaster32P ToolUtils::convertStrokeToImage(TStroke *stroke,
                                            const TRect &imageBounds,
-                                           TPoint &pos) {
+                                           TPoint &pos, bool pencilMode) {
   int count = stroke->getControlPointCount();
   if (count == 0) return TRaster32P();
   TPointD imgCenter = TPointD((imageBounds.x0 + imageBounds.x1) * 0.5,
@@ -407,7 +460,7 @@ TRaster32P ToolUtils::convertStrokeToImage(TStroke *stroke,
   QPainter p(&img);
   p.setPen(QPen(color, 1, Qt::SolidLine));
   p.setBrush(color);
-  p.setRenderHint(QPainter::Antialiasing, true);
+  p.setRenderHint(QPainter::Antialiasing, !pencilMode);
   QPainterPath path = strokeToPainterPath(&s);
   QRectF pathRect   = path.boundingRect();
   p.translate(-toQPoint(pos));
@@ -449,7 +502,8 @@ TStroke *ToolUtils::merge(const ArrayOfStroke &a) {
 
 ToolUtils::TToolUndo::TToolUndo(TXshSimpleLevel *level, const TFrameId &frameId,
                                 bool createdFrame, bool createdLevel,
-                                const TPaletteP &oldPalette)
+                                const TPaletteP &oldPalette,
+                                bool renumberedLevel)
     : TUndo()
     , m_level(level)
     , m_frameId(frameId)
@@ -459,16 +513,18 @@ ToolUtils::TToolUndo::TToolUndo(TXshSimpleLevel *level, const TFrameId &frameId,
     , m_isEditingLevel(false)
     , m_createdFrame(createdFrame)
     , m_createdLevel(createdLevel)
+    , m_renumberedLevel(renumberedLevel)
     , m_imageId("") {
-  m_animationSheetEnabled = Preferences::instance()->isAnimationSheetEnabled();
   TTool::Application *app = TTool::getApplication();
   m_isEditingLevel        = app->getCurrentFrame()->isEditingLevel();
   if (!m_isEditingLevel) {
-    m_col = app->getCurrentColumn()->getColumnIndex();
-    m_row = app->getCurrentFrame()->getFrameIndex();
-    if (m_animationSheetEnabled) {
-      m_cellsData = TTool::m_cellsData;
-    }
+    m_col       = app->getCurrentColumn()->getColumnIndex();
+    m_row       = app->getCurrentFrame()->getFrameIndex();
+    m_cellsData = TTool::m_cellsData;
+  }
+  if (m_renumberedLevel) {
+    m_oldFids = TTool::m_oldFids;
+    m_newFids = TTool::m_newFids;
   }
   if (createdFrame) {
     m_imageId = "TToolUndo" + std::to_string(m_idCount++);
@@ -487,6 +543,14 @@ ToolUtils::TToolUndo::~TToolUndo() {
 
 void ToolUtils::TToolUndo::insertLevelAndFrameIfNeeded() const {
   TTool::Application *app = TTool::getApplication();
+  if (m_renumberedLevel) {
+    TXsheet *xsh = app->getCurrentScene()->getScene()->getTopXsheet();
+    std::vector<TXshChildLevel *> childLevels;
+    ToolUtils::doUpdateXSheet(m_level.getPointer(), m_oldFids, m_newFids, xsh,
+                              childLevels);
+    m_level->renumber(m_newFids);
+    app->getCurrentXsheet()->notifyXsheetChanged();
+  }
   if (m_createdLevel) {
     TLevelSet *levelSet = app->getCurrentScene()->getScene()->getLevelSet();
     if (levelSet) {
@@ -499,22 +563,14 @@ void ToolUtils::TToolUndo::insertLevelAndFrameIfNeeded() const {
     TImageP img  = TImageCache::instance()->get(m_imageId, false);
     m_level->setFrame(m_frameId, img);
     if (!m_isEditingLevel) {
-      if (m_animationSheetEnabled) {
-        int m = m_cellsData.size() / 3;
-        for (int i = 0; i < m; i++) {
-          int r0   = m_cellsData[i * 3];
-          int r1   = m_cellsData[i * 3 + 1];
-          int type = m_cellsData[i * 3 + 2];
-          TXshCell cell;
-          if (type == 1)
-            cell = xsh->getCell(r0 - 1, m_col);
-          else
-            cell = TXshCell(m_level.getPointer(), m_frameId);
-          for (int r = r0; r <= r1; r++) xsh->setCell(r, m_col, cell);
-        }
-      } else {
-        TXshCell cell(m_level.getPointer(), m_frameId);
-        xsh->setCell(m_row, m_col, cell);
+      for (const TTool::CellOps &cellOps : m_cellsData) {
+        TXshCell cell;
+        if (cellOps.type == TTool::CellOps::BlankToExisting)
+          cell = xsh->getCell(cellOps.r0 - 1, m_col);
+        else
+          cell = TXshCell(m_level.getPointer(), m_frameId);
+        for (int r = cellOps.r0; r <= cellOps.r1; r++)
+          xsh->setCell(r, m_col, cell);
       }
     }
     app->getCurrentLevel()->notifyLevelChange();
@@ -529,18 +585,15 @@ void ToolUtils::TToolUndo::removeLevelAndFrameIfNeeded() const {
     m_level->eraseFrame(m_frameId);
     if (!m_isEditingLevel) {
       TXsheet *xsh = app->getCurrentXsheet()->getXsheet();
-      if (m_animationSheetEnabled) {
-        int m = m_cellsData.size() / 3;
-        for (int i = 0; i < m; i++) {
-          int r0   = m_cellsData[i * 3];
-          int r1   = m_cellsData[i * 3 + 1];
-          int type = m_cellsData[i * 3 + 2];
-          TXshCell cell;
-          if (type == 0) cell = xsh->getCell(r0 - 1, m_col);
-          for (int r = r0; r <= r1; r++) xsh->setCell(r, m_col, cell);
-        }
-      } else {
-        xsh->clearCells(m_row, m_col);
+      TXshCell cell;
+      for (const TTool::CellOps &cellOps : m_cellsData) {
+        if (cellOps.type == TTool::CellOps::ExistingToNew)
+          cell = xsh->getCell(cellOps.r0 - 1, m_col);
+        for (int r = cellOps.r0; r <= cellOps.r1; r++)
+          xsh->setCell(r, m_col, cell);
+      }
+      if (m_cellsData.size() < 1) {
+        xsh->setCell(m_row, m_col, cell);
       }
     }
     if (m_createdLevel) {
@@ -551,7 +604,6 @@ void ToolUtils::TToolUndo::removeLevelAndFrameIfNeeded() const {
         app->getCurrentScene()->notifyCastChange();
       }
     }
-    app->getCurrentLevel()->notifyLevelChange();
   }
   if (m_oldPalette.getPointer()) {
     m_level->getPalette()->assign(m_oldPalette->clone());
@@ -559,6 +611,16 @@ void ToolUtils::TToolUndo::removeLevelAndFrameIfNeeded() const {
         ->getCurrentLevelPalette()
         ->notifyPaletteChanged();
   }
+  if (m_renumberedLevel) {
+    TXsheet *xsh = app->getCurrentScene()->getScene()->getTopXsheet();
+    std::vector<TXshChildLevel *> childLevels;
+    ToolUtils::doUpdateXSheet(m_level.getPointer(), m_newFids, m_oldFids, xsh,
+                              childLevels);
+    m_level->renumber(m_oldFids);
+    app->getCurrentXsheet()->notifyXsheetChanged();
+  }
+  if (m_createdFrame || m_createdLevel)
+    app->getCurrentLevel()->notifyLevelChange();
 }
 
 //------------------------------------------------------------------------------------------
@@ -595,7 +657,20 @@ void ToolUtils::TToolUndo::notifyImageChanged() const {
     std::string id = m_level->getImageId(m_frameId) + "_rasterized";
     ImageManager::instance()->invalidate(id);
   }
+  if(ToonzCheck::instance()->getChecks() & ToonzCheck::eAutoclose)
+    TAutocloser::invalidateSegmentCache(m_level->getImageId(m_frameId));
 }
+
+//------------------------------------------------------------------------------------------
+
+void ToolUtils::TToolUndo::onAdd() {
+  // clean up the flags after registering undo
+  TTool::m_isLevelCreated     = false;
+  TTool::m_isFrameCreated     = false;
+  TTool::m_isLevelRenumbererd = false;
+}
+
+//------------------------------------------------------------------------------------------
 
 int ToolUtils::TToolUndo::m_idCount = 0;
 
@@ -606,9 +681,11 @@ int ToolUtils::TToolUndo::m_idCount = 0;
 ToolUtils::TRasterUndo::TRasterUndo(TTileSetCM32 *tiles, TXshSimpleLevel *level,
                                     const TFrameId &frameId, bool createdFrame,
                                     bool createdLevel,
-                                    const TPaletteP &oldPalette)
+                                    const TPaletteP &oldPalette,
+                                    bool updateSavebox)
     : TToolUndo(level, frameId, createdFrame, createdLevel, oldPalette)
-    , m_tiles(tiles) {}
+    , m_tiles(tiles)
+    , m_updateSaveBox(updateSavebox){}
 
 //------------------------------------------------------------------------------------------
 
@@ -644,11 +721,15 @@ void ToolUtils::TRasterUndo::undo() const {
     if (!image) return;
 
     ToonzImageUtils::paste(image, m_tiles);
-    ToolUtils::updateSaveBox(m_level, m_frameId);
+    if(m_updateSaveBox)
+        ToolUtils::updateSaveBox(m_level, m_frameId);
   }
 
   removeLevelAndFrameIfNeeded();
 
+  if (m_level) {
+    m_level->setDirtyFlag(true);
+  }
   app->getCurrentXsheet()->notifyXsheetChanged();
   notifyImageChanged();
 }
@@ -1303,8 +1384,10 @@ int ToolUtils::UndoPath::getSize() const { return sizeof(*this) + 500; }
 //
 
 ToolUtils::UndoControlPointEditor::UndoControlPointEditor(
-    TXshSimpleLevel *level, const TFrameId &frameId)
-    : TToolUndo(level, frameId), m_isStrokeDelete(false) {
+    TXshSimpleLevel *level, const TFrameId &frameId, bool clearSelection)
+    : TToolUndo(level, frameId)
+    , m_isStrokeDelete(false)
+    , m_clearSelection(clearSelection) {
   TVectorImageP image = level->getFrame(frameId, true);
   assert(image);
   if (!image) return;
@@ -1351,7 +1434,7 @@ void ToolUtils::UndoControlPointEditor::undo() const {
     app->getCurrentFrame()->setFid(m_frameId);
 
   TSelection *selection = app->getCurrentSelection()->getSelection();
-  if (selection) selection->selectNone();
+  if (m_clearSelection && selection) selection->selectNone();
   TVectorImageP image = m_level->getFrame(m_frameId, true);
   assert(image);
   if (!image) return;
@@ -1382,7 +1465,7 @@ void ToolUtils::UndoControlPointEditor::redo() const {
   } else
     app->getCurrentFrame()->setFid(m_frameId);
   TSelection *selection = app->getCurrentSelection()->getSelection();
-  if (selection) selection->selectNone();
+  if (m_clearSelection && selection) selection->selectNone();
   TVectorImageP image = m_level->getFrame(m_frameId, true);
   assert(image);
   if (!image) return;
@@ -1468,7 +1551,7 @@ double ToolUtils::ConeSubVolume::compute(double cover) {
   if (i == 20)
     return m_values[i];
   else
-    // Interpolazione lineare.
+    // Linear interpolation.
     return (-(x - (i + 1)) * m_values[i]) - (-(x - i) * m_values[i + 1]);
 }
 
@@ -1483,22 +1566,24 @@ void ToolUtils::drawBalloon(const TPointD &pos, std::string text,
                             const TPixel32 &color, TPoint delta,
                             double pixelSize, bool isPicking,
                             std::vector<TRectD> *otherBalloons) {
-  int devPixRatio = getDevPixRatio();
-  QString qText   = QString::fromStdString(text);
+  TToolViewer *viewer =
+      TTool::getApplication()->getCurrentTool()->getTool()->getViewer();
+  qreal devPixRatio = getDevicePixelRatio(viewer->viewerWidget());
+  QString qText     = QString::fromStdString(text);
   QFont font("Arial");  // ,QFont::Bold);
-  font.setPixelSize(13 * devPixRatio);
+  font.setPixelSize(qRound(13 * devPixRatio));
   QFontMetrics fm(font);
   QRect textRect = fm.boundingRect(qText);
 
   int baseLine = -textRect.top();
-  int mrg      = 3 * devPixRatio;
+  int mrg      = qRound(3 * devPixRatio);
 
   // avoid other balloons
   if (otherBalloons) {
     QRect tmpTextRect = textRect;
     int tmpMrg        = mrg;
     // for high dpi monitors
-    if (devPixRatio != 1) {
+    if (devPixRatio != 1.0) {
       QFont tmpFont = font;
       tmpFont.setPixelSize(13);
       QFontMetrics tmpFm(tmpFont);
@@ -1523,11 +1608,11 @@ void ToolUtils::drawBalloon(const TPointD &pos, std::string text,
     balloons.push_back(balloonRect);
   }
 
-  delta.x *= devPixRatio;
-  delta.y *= devPixRatio;
+  delta.x = qRound(delta.x * devPixRatio);
+  delta.y = qRound(delta.y * devPixRatio);
 
-  textRect.moveTo(qMax(delta.x, 10 * devPixRatio + mrg),
-                  qMax(mrg + 2 * devPixRatio, -delta.y - baseLine));
+  textRect.moveTo(std::max(delta.x, qRound(10 * devPixRatio) + mrg),
+                  std::max(mrg + qRound(2 * devPixRatio), -delta.y - baseLine));
 
   int y  = textRect.top() + baseLine;
   int x0 = textRect.left() - mrg;
@@ -1536,9 +1621,6 @@ void ToolUtils::drawBalloon(const TPointD &pos, std::string text,
   int y1 = textRect.bottom() + mrg;
 
   if (isPicking) {
-    TTool::Viewer *viewer =
-        TTool::getApplication()->getCurrentTool()->getTool()->getViewer();
-
     if (viewer->is3DView()) {
       double x0 = pos.x + textRect.left() * pixelSize,
              y0 = pos.y + delta.y * pixelSize;
@@ -1576,8 +1658,9 @@ void ToolUtils::drawBalloon(const TPointD &pos, std::string text,
     return;
   }
 
-  QSize size(textRect.width() + textRect.left() + mrg,
-             qMax(textRect.bottom() + mrg, y + delta.y) + 3 * devPixRatio);
+  QSize size(
+      textRect.width() + textRect.left() + mrg,
+      std::max(textRect.bottom() + mrg, y + delta.y) + qRound(3 * devPixRatio));
 
   QImage label(size.width(), size.height(), QImage::Format_ARGB32);
   label.fill(Qt::transparent);
@@ -1591,14 +1674,14 @@ void ToolUtils::drawBalloon(const TPointD &pos, std::string text,
   pp.moveTo(x0, y - 8 * devPixRatio);
   pp.lineTo(0, y + delta.y);
   pp.lineTo(x0, y);
-  /* bordi arrotondati
+  /* rounded edges
   int arcSize = 10;
   pp.arcTo(x0,y1-arcSize,arcSize,arcSize,180,90);
   pp.arcTo(x1-arcSize,y1-arcSize,arcSize,arcSize,270,90);
   pp.arcTo(x1-arcSize,y0,arcSize,arcSize,0,90);
   pp.arcTo(x0,y0,arcSize,arcSize,90,90);
   */
-  // bordi acuti
+  // sharp edges
   pp.lineTo(x0, y1);
   pp.lineTo(x1, y1);
   pp.lineTo(x1, y0);
@@ -1628,9 +1711,12 @@ void ToolUtils::drawBalloon(const TPointD &pos, std::string text,
 
 void ToolUtils::drawHook(const TPointD &pos, ToolUtils::HookType type,
                          bool highlighted, bool onionSkin) {
-  int devPixRatio = getDevPixRatio();
+  TToolViewer *viewer =
+      TTool::getApplication()->getCurrentTool()->getTool()->getViewer();
+  qreal devPixRatio = getDevicePixelRatio(viewer->viewerWidget());
   int r = 10, d = r + r;
-  QImage image(d * devPixRatio, d * devPixRatio, QImage::Format_ARGB32);
+  int imageSize = qRound(d * devPixRatio);
+  QImage image(imageSize, imageSize, QImage::Format_ARGB32);
   image.fill(Qt::transparent);
   // image.fill(qRgba(200,200,0,200));
   QPainter painter(&image);
@@ -1666,7 +1752,7 @@ void ToolUtils::drawHook(const TPointD &pos, ToolUtils::HookType type,
 
   QImage texture = QGLWidget::convertToGLFormat(image);
   glRasterPos2f(pos.x, pos.y);
-  glBitmap(0, 0, 0, 0, -r * devPixRatio, -r * devPixRatio, NULL);
+  glBitmap(0, 0, 0, 0, -imageSize * 0.5, -imageSize * 0.5, NULL);
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glDrawPixels(texture.width(), texture.height(), GL_RGBA, GL_UNSIGNED_BYTE,
@@ -1757,3 +1843,112 @@ TRasterPT<PIXEL> ToolUtils::rotate90(const TRasterPT<PIXEL> &ras, bool toRight)
         }
         return workRas;
 }*/
+
+//-----------------------------------------------------------------------------
+
+bool ToolUtils::doUpdateXSheet(TXshSimpleLevel *sl,
+                               std::vector<TFrameId> oldFids,
+                               std::vector<TFrameId> newFids, TXsheet *xsh,
+                               std::vector<TXshChildLevel *> &childLevels) {
+  bool ret = false;
+  for (int c = 0; c < xsh->getColumnCount(); ++c) {
+    int r0, r1;
+    int n = xsh->getCellRange(c, r0, r1);
+    if (n > 0) {
+      bool changed = false;
+      std::vector<TXshCell> cells(n);
+      xsh->getCells(r0, c, n, &cells[0]);
+      for (int i = 0; i < n; i++) {
+        TXshCell currCell = cells[i];
+        // check the sub xsheets too
+        if (!cells[i].isEmpty() &&
+            cells[i].m_level->getType() == CHILD_XSHLEVEL) {
+          TXshChildLevel *level = cells[i].m_level->getChildLevel();
+          // make sure we haven't already checked the level
+          if (level && std::find(childLevels.begin(), childLevels.end(),
+                                 level) == childLevels.end()) {
+            childLevels.push_back(level);
+            TXsheet *subXsh = level->getXsheet();
+            ret |= doUpdateXSheet(sl, oldFids, newFids, subXsh, childLevels);
+          }
+        }
+        for (int j = 0; j < oldFids.size(); j++) {
+          if (oldFids.at(j) == newFids.at(j)) continue;
+          TXshCell tempCell(sl, oldFids.at(j));
+          bool sameSl  = tempCell.getSimpleLevel() == currCell.getSimpleLevel();
+          bool sameFid = tempCell.getFrameId() == currCell.getFrameId();
+          if (sameSl && sameFid) {
+            TXshCell newCell(sl, newFids.at(j));
+            cells[i] = newCell;
+            changed  = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        xsh->setCells(r0, c, n, &cells[0]);
+        ret = true;
+        // TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+      }
+    }
+  }
+  return ret;
+}
+
+//-----------------------------------------------------------------------------
+
+bool ToolUtils::renumberForInsertFId(TXshSimpleLevel *sl, const TFrameId &fid,
+                                     const TFrameId &maxFid, TXsheet *xsh) {
+  auto getNextLetter = [](const QString &letter) {
+    if (letter.isEmpty()) return QString('a');
+    if (letter == 'z' || letter == 'Z') return QString();
+    QByteArray byteArray = letter.toUtf8();
+    // return incrementing the last letter
+    byteArray.data()[byteArray.size() - 1]++;
+    return QString::fromUtf8(byteArray);
+  };
+
+  std::vector<TFrameId> fids;
+  std::vector<TFrameId> oldFrames;
+  sl->getFids(oldFrames);
+  sl->getFids(fids);
+  std::vector<TFrameId>::iterator it = std::find(fids.begin(), fids.end(), fid);
+  if (it == fids.end()) return false;
+
+  std::set<TFrameId> fidsSet(fids.begin(), fids.end());
+  QList<TFrameId> fIdsToBeShifted;
+  TFrameId tmpFid = fid;
+  for (auto itr = fidsSet.upper_bound(maxFid); itr != fidsSet.end(); ++itr) {
+    if (*itr > tmpFid) break;
+    fIdsToBeShifted.push_back(*itr);
+    if (!fid.getLetter().isEmpty()) {
+      QString nextLetter = getNextLetter((*itr).getLetter());
+      if (!nextLetter.isEmpty())
+        tmpFid = TFrameId((*itr).getNumber(), nextLetter);
+      else
+        tmpFid = TFrameId((*itr).getNumber() + 1);
+    } else
+      tmpFid = TFrameId((*itr).getNumber() + 1, (*itr).getLetter());
+  }
+
+  if (fIdsToBeShifted.isEmpty()) return false;
+
+  for (TFrameId &tmpFid : fids) {
+    if (fIdsToBeShifted.contains(tmpFid)) {
+      if (!fid.getLetter().isEmpty()) {
+        QString nextLetter = getNextLetter(tmpFid.getLetter());
+        if (!nextLetter.isEmpty())
+          tmpFid = TFrameId(tmpFid.getNumber(), nextLetter);
+        else
+          tmpFid = TFrameId(tmpFid.getNumber() + 1);
+      } else
+        tmpFid = TFrameId(tmpFid.getNumber() + 1, tmpFid.getLetter());
+    }
+  }
+
+  std::vector<TXshChildLevel *> childLevels;
+  doUpdateXSheet(sl, oldFrames, fids, xsh, childLevels);
+  sl->renumber(fids);
+
+  return true;
+}

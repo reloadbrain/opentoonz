@@ -36,7 +36,7 @@ class ColorField;
 class ProgressDialog;
 class CheckBox;
 class DoubleLineEdit;
-}
+}  // namespace DVGui
 
 namespace ImageUtils {
 class FrameTaskNotifier;
@@ -49,7 +49,7 @@ class FrameTaskNotifier;
 //*****************************************************************************
 
 /*!
-  \brief    Window class used in the convertion of levels between different
+  \brief    Window class used in the conversion of levels between different
             file formats.
 */
 
@@ -61,10 +61,13 @@ public:
   ~ConvertPopup();
 
   void setFiles(const std::vector<TFilePath> &fps);
+  void setFormat(QString format);
   bool isConverting() const { return m_isConverting; }
 
   void convertToTlv(bool toPainted);
-
+  TFilePath getConvertedPath(TFilePath path) {
+    return m_convertedFileMap[path];
+  };
   QString getDestinationType() const;
   QString getTlvMode() const;
   QString TlvMode_Unpainted;
@@ -77,7 +80,7 @@ public:
 
 public slots:
 
-  void apply();  //!< Starts the convertion.
+  void apply();  //!< Starts the conversion.
   void onOptionsClicked();
   void onConvertFinished();
   void onTlvModeSelected(const QString &tlvMode);
@@ -108,7 +111,8 @@ private:
   DVGui::ColorField *m_bgColorField;
   QFrame *m_tlvFrame;
   QCheckBox *m_applyAutoclose, *m_removeDotBeforeFrameNumber,
-      *m_saveBackupToNopaint, *m_appendDefaultPalette, *m_removeUnusedStyles;
+      *m_saveBackupToNopaint, *m_appendDefaultPalette, *m_removeUnusedStyles,
+      *m_allowOnlyWhiteBG;
   DVGui::CheckBox *m_skip;
   QComboBox *m_antialias, *m_tlvMode, *m_fileFormat;
   QLabel *m_bgColorLabel, *m_suffixLabel, *m_unpaintedFolderLabel,
@@ -127,6 +131,7 @@ private:
   DVGui::ProgressDialog *m_progressDialog;
 
   std::vector<TFilePath> m_srcFilePaths;
+  std::map<TFilePath, TFilePath> m_convertedFileMap;
   static QMap<std::string, TPropertyGroup *> m_formatProperties;
 
   bool m_isConverting;

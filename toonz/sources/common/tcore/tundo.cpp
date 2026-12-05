@@ -5,8 +5,6 @@
 
 //-----------------------------------------------------------------------------
 
-using std::for_each;
-
 namespace {
 
 void deleteUndo(const TUndo *undo) { delete undo; }
@@ -26,7 +24,7 @@ public:
     assert(m_undoing == false);
     assert(m_deleted == false);
     m_deleted = true;
-    for_each(m_undos.begin(), m_undos.end(), deleteUndo);
+    std::for_each(m_undos.begin(), m_undos.end(), deleteUndo);
     m_undos.clear();
   }
 
@@ -39,9 +37,10 @@ public:
   }
   int getUndoCount() const { return (int)m_undos.size(); }
   void setLast() {
-    for (UINT i                   = 1; i < m_undos.size(); i++)
-      m_undos[i]->m_isLastInBlock = false;
-    m_undos[0]->m_isLastInBlock   = true;
+    for (UINT i = 0; i < m_undos.size(); i++) {
+      m_undos[i]->m_isLastInBlock     = (i == 0);
+      m_undos[i]->m_isLastInRedoBlock = (i == m_undos.size() - 1);
+    }
   }
 
   void undo() const override {
@@ -49,7 +48,7 @@ public:
     assert(!m_undoing);
     m_undoing = true;
     // VERSIONE CORRETTA
-    for_each(m_undos.rbegin(), m_undos.rend(), callUndo);
+    std::for_each(m_undos.rbegin(), m_undos.rend(), callUndo);
     // VERSIONE SBAGLIATA
     // for_each(m_undos.begin(), m_undos.end(), callUndo);
     m_undoing = false;
@@ -57,7 +56,7 @@ public:
   void redo() const override {
     assert(!m_deleted);
     // VERSIONE CORRETTA
-    for_each(m_undos.begin(), m_undos.end(), callRedo);
+    std::for_each(m_undos.begin(), m_undos.end(), callRedo);
     // VERSIONE SBAGLIATA
     // for_each(m_undos.rbegin(), m_undos.rend(), callRedo);
   }
@@ -67,7 +66,8 @@ public:
   //}
   void onAdd() override {}
   void add(TUndo *undo) {
-    undo->m_isLastInBlock = true;
+    undo->m_isLastInBlock     = true;
+    undo->m_isLastInRedoBlock = true;
     m_undos.push_back(undo);
   }
 
@@ -99,7 +99,7 @@ public:
       return m_undos.back()->getHistoryType();
   }
 };
-}
+}  // namespace
 
 typedef std::deque<TUndo *> UndoList;
 typedef UndoList::iterator UndoListIterator;
@@ -111,17 +111,20 @@ struct TUndoManager::TUndoManagerImp {
   UndoList m_undoList;
   UndoListIterator m_current;
   bool m_skipped;
+  bool m_inUndoRedo;
   int m_undoMemorySize;  // in bytes
 
   std::vector<TUndoBlock *> m_blockStack;
 
 public:
-  TUndoManagerImp() : m_skipped(false), m_undoMemorySize(0) {
+  TUndoManagerImp()
+      : m_skipped(false), m_inUndoRedo(false), m_undoMemorySize(0) {
     m_current = m_undoList.end();
   }
   ~TUndoManagerImp() {}
 
   void add(TUndo *undo);
+  void discardRedoHistory();
 
 public:
   static struct ManagerPtr {
@@ -179,18 +182,32 @@ void TUndoManager::TUndoManagerImp::add(TUndo *undo) {
 
 //-----------------------------------------------------------------------------
 
+void TUndoManager::TUndoManagerImp::discardRedoHistory() {
+  if (m_current == m_undoList.end()) return;
+
+  // Move the abandoned redo branch out of the live history before deleting it.
+  // Destructors for individual undo items may release sizeable drawing data or
+  // trigger other cleanup. Keeping the manager's iterator state consistent
+  // first makes rapid "draw -> undo -> draw" workflows less vulnerable to
+  // re-entrant observers seeing a half-pruned history list.
+  UndoList discarded;
+  discarded.insert(discarded.end(), m_current, m_undoList.end());
+  m_undoList.erase(m_current, m_undoList.end());
+  m_current = m_undoList.end();
+
+  std::for_each(discarded.begin(), discarded.end(), deleteUndo);
+}
+
+//-----------------------------------------------------------------------------
+
 void TUndoManager::TUndoManagerImp::doAdd(TUndo *undo) {
-  if (m_current != m_undoList.end()) {
-    for_each(m_current, m_undoList.end(), deleteUndo);
-    m_undoList.erase(m_current, m_undoList.end());
-  }
+  discardRedoHistory();
 
   int i, memorySize = 0, count = m_undoList.size();
   for (i = 0; i < count; i++) memorySize += m_undoList[i]->getSize();
 
-  while (
-      count > 100 ||
-      (count != 0 && memorySize + undo->getSize() > m_undoMemorySize))  // 20MB
+  while (count > 100 || (count != 0 && memorySize + undo->getSize() >
+                                           m_undoMemorySize))  // 20MB
   {
     --count;
     TUndo *undo = m_undoList.front();
@@ -199,7 +216,8 @@ void TUndoManager::TUndoManagerImp::doAdd(TUndo *undo) {
     delete undo;
   }
 
-  undo->m_isLastInBlock = true;
+  undo->m_isLastInBlock     = true;
+  undo->m_isLastInRedoBlock = true;
   m_undoList.push_back(undo);
   m_current = m_undoList.end();
 }
@@ -207,10 +225,7 @@ void TUndoManager::TUndoManagerImp::doAdd(TUndo *undo) {
 //-----------------------------------------------------------------------------
 
 void TUndoManager::beginBlock() {
-  if (m_imp->m_current != m_imp->m_undoList.end()) {
-    for_each(m_imp->m_current, m_imp->m_undoList.end(), deleteUndo);
-    m_imp->m_undoList.erase(m_imp->m_current, m_imp->m_undoList.end());
-  }
+  m_imp->discardRedoHistory();
 
   TUndoBlock *undoBlock = new TUndoBlock;
   m_imp->m_blockStack.push_back(undoBlock);
@@ -238,38 +253,48 @@ void TUndoManager::endBlock() {
 
 bool TUndoManager::undo() {
   assert(m_imp->m_blockStack.empty());
-  UndoListIterator &it = m_imp->m_current;
-  if (it != m_imp->m_undoList.begin()) {
+  if (m_imp->m_inUndoRedo) return false;
+
+  m_imp->m_inUndoRedo = true;
+  bool changed        = false;
+
+  while (m_imp->m_current != m_imp->m_undoList.begin()) {
     m_imp->m_skipped = false;
-    --it;
-    (*it)->undo();
+    --m_imp->m_current;
+    (*m_imp->m_current)->undo();
+    changed = true;
     emit historyChanged();
-    if (m_imp->m_skipped) {
-      m_imp->m_skipped = false;
-      return undo();
-    }
-    return true;
-  } else
-    return false;
+
+    if (!m_imp->m_skipped) break;
+  }
+
+  m_imp->m_skipped    = false;
+  m_imp->m_inUndoRedo = false;
+  return changed;
 }
 
 //-----------------------------------------------------------------------------
 
 bool TUndoManager::redo() {
   assert(m_imp->m_blockStack.empty());
-  UndoListIterator &it = m_imp->m_current;
-  if (it != m_imp->m_undoList.end()) {
+  if (m_imp->m_inUndoRedo) return false;
+
+  m_imp->m_inUndoRedo = true;
+  bool changed        = false;
+
+  while (m_imp->m_current != m_imp->m_undoList.end()) {
     m_imp->m_skipped = false;
-    (*it)->redo();
-    ++it;
+    (*m_imp->m_current)->redo();
+    ++m_imp->m_current;
+    changed = true;
     emit historyChanged();
-    if (m_imp->m_skipped) {
-      m_imp->m_skipped = false;
-      return redo();
-    }
-    return true;
-  } else
-    return false;
+
+    if (!m_imp->m_skipped) break;
+  }
+
+  m_imp->m_skipped    = false;
+  m_imp->m_inUndoRedo = false;
+  return changed;
 }
 
 //-----------------------------------------------------------------------------
@@ -315,7 +340,7 @@ void TUndoManager::reset() {
   assert(m_imp->m_blockStack.empty());
   m_imp->m_blockStack.clear();
   UndoList &lst = m_imp->m_undoList;
-  for_each(lst.begin(), lst.end(), deleteUndo);
+  std::for_each(lst.begin(), lst.end(), deleteUndo);
   lst.clear();
   m_imp->m_current = m_imp->m_undoList.end();
   Q_EMIT historyChanged();
@@ -380,7 +405,7 @@ void TUndoManager::popUndo(int n, bool forward) {
         i++;
       }
     }
-    for_each(start, end, deleteUndo);
+    std::for_each(start, end, deleteUndo);
     m_imp->m_undoList.erase(start, end);
     m_imp->m_current = m_imp->m_undoList.end();
   } else

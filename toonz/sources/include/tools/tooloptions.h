@@ -98,7 +98,7 @@ public:
 //    ToolOptionsBox  declaration
 //***********************************************************************************************
 
-class ToolOptionsBox : public QFrame {
+class DVAPI ToolOptionsBox : public QFrame {
   Q_OBJECT
 
 protected:
@@ -109,7 +109,7 @@ protected:
   QHBoxLayout *m_layout;
 
 public:
-  ToolOptionsBox(QWidget *parent, bool isScrollable = false);
+  ToolOptionsBox(QWidget *parent, bool isScrollable = true);
   ~ToolOptionsBox();
 
   virtual void
@@ -154,15 +154,15 @@ private:
   QHBoxLayout *hLayout() { return m_panel->hLayout(); }
   QLabel *addLabel(TProperty *p);
 
-  void visit(TDoubleProperty *p);
-  void visit(TDoublePairProperty *p);
-  void visit(TIntPairProperty *p);
-  void visit(TIntProperty *p);
-  void visit(TBoolProperty *p);
-  void visit(TStringProperty *p);
-  void visit(TEnumProperty *p);
-  void visit(TStyleIndexProperty *p);
-  void visit(TPointerProperty *p);
+  void visit(TDoubleProperty *p) override;
+  void visit(TDoublePairProperty *p) override;
+  void visit(TIntPairProperty *p) override;
+  void visit(TIntProperty *p) override;
+  void visit(TBoolProperty *p) override;
+  void visit(TStringProperty *p) override;
+  void visit(TEnumProperty *p) override;
+  void visit(TStyleIndexProperty *p) override;
+  void visit(TPointerProperty *p) override;
 };
 
 //***********************************************************************************************
@@ -172,7 +172,8 @@ private:
 class GenericToolOptionsBox : public ToolOptionsBox {
 public:
   GenericToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
-                        int propertyGroupIdx = 0, ToolHandle *toolHandle = 0);
+                        int propertyGroupIdx = 0, ToolHandle *toolHandle = 0,
+                        bool scrollable = true);
 };
 
 //=============================================================================
@@ -194,6 +195,7 @@ class ArrowToolOptionsBox final : public ToolOptionsBox {
   TXsheetHandle *m_xshHandle;
 
   QWidget **m_axisOptionWidgets;
+  QWidget **m_axisIcons;
   QWidget *m_pickWidget;
 
   // General
@@ -253,6 +255,10 @@ class ArrowToolOptionsBox final : public ToolOptionsBox {
 
   ToolOptionCheckbox *m_globalKey;
 
+  // Flip buttons
+  QPushButton *m_hFlipButton, *m_vFlipButton, *m_leftRotateButton,
+      *m_rightRotateButton;
+
   // enables adjusting value by dragging on the label
   void connectLabelAndField(ClickableLabel *label, MeasuredValueField *field);
 
@@ -275,12 +281,17 @@ protected slots:
   void onFrameSwitched() { updateStatus(); }
   // update the object list in combobox
   void updateStageObjectComboItems();
-  // syncronize the current item in the combobox to the selected stage object
+  // synchronize the current item in the combobox to the selected stage object
   void syncCurrentStageObjectComboItem();
   // change the current stage object when user changes it via combobox by hand
   void onCurrentStageObjectComboActivated(int index);
 
   void onCurrentAxisChanged(int);
+
+  void onFlipHorizontal();
+  void onFlipVertical();
+  void onRotateLeft();
+  void onRotateRight();
 };
 
 //=============================================================================
@@ -292,7 +303,7 @@ protected slots:
 class DraggableIconView : public QWidget {
   Q_OBJECT
 public:
-  DraggableIconView(QWidget *parent = 0) : QWidget(parent){};
+  DraggableIconView(QWidget *parent = 0) : QWidget(parent) {};
 
 protected:
   // these are used for dragging on the icon to
@@ -330,8 +341,6 @@ protected:
       QPixmap RotationPixmap READ getRotationPixmap WRITE setRotationPixmap);
   Q_PROPERTY(
       QPixmap PositionPixmap READ getPositionPixmap WRITE setPositionPixmap);
-  Q_PROPERTY(
-      QPixmap ThicknessPixmap READ getThicknessPixmap WRITE setThicknessPixmap);
 
 public:
   IconViewField(QWidget *parent = 0, IconType iconType = Icon_ScalePeg);
@@ -347,10 +356,6 @@ public:
   QPixmap getPositionPixmap() const { return m_pm[Icon_Position]; }
   void setPositionPixmap(const QPixmap &pixmap) {
     m_pm[Icon_Position] = pixmap;
-  }
-  QPixmap getThicknessPixmap() const { return m_pm[Icon_Thickness]; }
-  void setThicknessPixmap(const QPixmap &pixmap) {
-    m_pm[Icon_Thickness] = pixmap;
   }
 
 protected:
@@ -383,6 +388,9 @@ class SelectionToolOptionsBox final : public ToolOptionsBox,
   ToolOptionPopupButton *m_joinStyle;
   ToolOptionIntSlider *m_miterField;
 
+  QPushButton *m_hFlipButton, *m_vFlipButton, *m_leftRotateButton,
+      *m_rightRotateButton;
+
 public:
   SelectionToolOptionsBox(QWidget *parent, TTool *tool,
                           TPaletteHandle *pltHandle, ToolHandle *toolHandle);
@@ -396,6 +404,10 @@ protected slots:
   void onScaleXValueChanged(bool addToUndo = true);
   void onScaleYValueChanged(bool addToUndo = true);
   void onSetSaveboxCheckboxChanged(bool);
+  void onFlipHorizontal();
+  void onFlipVertical();
+  void onRotateLeft();
+  void onRotateRight();
 };
 
 //=============================================================================
@@ -415,9 +427,11 @@ class GeometricToolOptionsBox final : public ToolOptionsBox {
   ToolOptionCombo *m_shapeField;
   ToolOptionCheckbox *m_pencilMode;
   ToolOptionIntSlider *m_miterField;
-  ToolOptionCheckbox *m_snapCheckbox;
+  ToolOptionCheckbox *m_snapCheckbox, *m_smoothCheckbox;
   ToolOptionCombo *m_snapSensitivityCombo;
   TTool *m_tool;
+
+  void filterControls();
 
 public:
   GeometricToolOptionsBox(QWidget *parent, TTool *tool,
@@ -463,6 +477,10 @@ class PaintbrushToolOptionsBox final : public ToolOptionsBox {
 
   ToolOptionCombo *m_colorMode;
   ToolOptionCheckbox *m_selectiveMode;
+  ToolOptionCheckbox *m_emptyOnlyMode;
+
+  ToolOptionCheckbox *m_lockAlphaMode;
+  ToolOptionCheckbox *m_FillingMode;
 
 public:
   PaintbrushToolOptionsBox(QWidget *parent, TTool *tool,
@@ -472,6 +490,21 @@ public:
 
 protected slots:
   void onColorModeChanged(int);
+};
+
+//=============================================================================
+//
+// FullColorFillToolOptionsBox
+//
+//=============================================================================
+
+class FullColorFillToolOptionsBox final : public ToolOptionsBox {
+  Q_OBJECT
+
+public:
+  FullColorFillToolOptionsBox(QWidget *parent, TTool *tool,
+                              TPaletteHandle *pltHandle,
+                              ToolHandle *toolHandle);
 };
 
 //=============================================================================
@@ -486,9 +519,11 @@ class FillToolOptionsBox final : public ToolOptionsBox {
   int m_targetType;
   QLabel *m_fillDepthLabel;
   ToolOptionCombo *m_colorMode, *m_toolType;
-  ToolOptionCheckbox *m_selectiveMode, *m_segmentMode, *m_onionMode,
-      *m_multiFrameMode, *m_autopaintMode;
+  ToolOptionCheckbox *m_emptyOnly, *m_segmentMode, *m_onionMode,
+      *m_multiFrameMode, *m_autopaintMode, *m_referFill, *m_closeGap,
+      *m_extendFill;
   ToolOptionPairSlider *m_fillDepthField;
+  ToolOptionIntSlider *m_gapCloseDistance;
 
 public:
   FillToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
@@ -529,6 +564,12 @@ private:
   class PresetNamePopup;
   PresetNamePopup *m_presetNamePopup;
   void filterControls();
+  // Guard: skip redundant setVisible() calls — and the Qt layout recalculation
+  // they trigger — when the modifier-visibility state has not changed.
+  // Each BrushToolOptionsBox is cached per TTool* by ToolOptions, so switching
+  // back to a previously-seen level type is a no-op after the first visit.
+  bool m_lastShowModifiers = false;
+  bool m_filterInitialized = false;
 
 public:
   BrushToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
@@ -552,9 +593,10 @@ protected slots:
 class EraserToolOptionsBox final : public ToolOptionsBox {
   Q_OBJECT
 
-  ToolOptionCheckbox *m_pencilMode, *m_invertMode, *m_multiFrameMode;
+  ToolOptionCheckbox *m_pencilMode, *m_invertMode, *m_multiFrameMode,
+      *m_eraseOnlySavebox;
   ToolOptionCombo *m_toolType, *m_colorMode;
-  QLabel *m_hardnessLabel;
+  QLabel *m_hardnessLabel, *m_colorModeLabel;
   ToolOptionSlider *m_hardnessField;
 
 public:
@@ -571,11 +613,32 @@ protected slots:
 
 //=============================================================================
 //
+// FingerToolOptionsBox
+//
+//=============================================================================
+
+class FingerToolOptionsBox final : public ToolOptionsBox {
+  Q_OBJECT
+
+  ToolOptionCombo *m_colorMode;
+  ToolOptionCheckbox *m_invertMode;
+  ToolOptionCheckbox *m_selectiveMode;
+
+public:
+  FingerToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
+                       ToolHandle *toolHandle);
+
+protected slots:
+  void onColorModeChanged(int);
+};
+
+//=============================================================================
+//
 // RulerToolOptionsBox
 //
 //=============================================================================
 
-class RulerToolOptionsBox final : public ToolOptionsBox {
+class DVAPI RulerToolOptionsBox final : public ToolOptionsBox {
   Q_OBJECT
 
   MeasuredValueField *m_Xfld;
@@ -591,9 +654,11 @@ class RulerToolOptionsBox final : public ToolOptionsBox {
   QLabel *m_HpixelFld;
 
   TTool *m_tool;
+  bool m_verticalLayout;
 
 public:
-  RulerToolOptionsBox(QWidget *parent, TTool *tool);
+  RulerToolOptionsBox(QWidget *parent, TTool *tool,
+                      bool verticalLayout = false);
 
   void updateValues(bool isRasterLevelEditing, double X, double Y, double W,
                     double H, double A, double L, int Xpix = 0, int Ypix = 0,
@@ -686,7 +751,7 @@ class ShiftTraceToolOptionBox final : public ToolOptionsBox {
   void resetGhost(int index);
 
 protected:
-  void showEvent(QShowEvent *);
+  void showEvent(QShowEvent *) override;
   void hideEvent(QShowEvent *);
 
 public:
@@ -700,12 +765,53 @@ protected slots:
   void updateColors();
 };
 
+//=============================================================================
+//
+// ZoomToolOptionsBox
+//
+//=============================================================================
+
+class ZoomToolOptionsBox final : public ToolOptionsBox {
+  Q_OBJECT
+
+public:
+  ZoomToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
+                     ToolHandle *toolHandle);
+};
+
+//=============================================================================
+//
+// RotateToolOptionsBox
+//
+//=============================================================================
+
+class RotateToolOptionsBox final : public ToolOptionsBox {
+  Q_OBJECT
+
+public:
+  RotateToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
+                       ToolHandle *toolHandle);
+};
+
+//=============================================================================
+//
+// HandToolOptionsBox
+//
+//=============================================================================
+
+class HandToolOptionsBox final : public ToolOptionsBox {
+  Q_OBJECT
+
+public:
+  HandToolOptionsBox(QWidget *parent, TTool *tool, TPaletteHandle *pltHandle,
+                     ToolHandle *toolHandle);
+};
+
 //-----------------------------------------------------------------------------
 
 class DVAPI ToolOptions final : public QFrame {
   Q_OBJECT
 
-  int m_width, m_height;
   std::map<TTool *, ToolOptionsBox *> m_panels;
   QWidget *m_panel;
 
@@ -722,6 +828,7 @@ protected:
 public slots:
 
   void onToolSwitched();
+  void onToolOptionsBoxChanged();
   void onToolChanged();
   void onStageObjectChange();
 

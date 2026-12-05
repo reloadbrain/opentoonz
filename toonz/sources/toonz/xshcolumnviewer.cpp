@@ -7,7 +7,6 @@
 #include "menubarcommandids.h"
 #include "columnselection.h"
 #include "xsheetdragtool.h"
-#include "tapp.h"
 
 // TnzTools includes
 #include "tools/toolhandle.h"
@@ -18,8 +17,10 @@
 #include "toonzqt/gutil.h"
 #include "toonzqt/icongenerator.h"
 #include "toonzqt/intfield.h"
+#include "toonzqt/fxiconmanager.h"
 
 // TnzLib includes
+#include "toonz/txshcolumn.h"
 #include "toonz/tscenehandle.h"
 #include "toonz/txsheethandle.h"
 #include "toonz/txshlevelhandle.h"
@@ -46,6 +47,9 @@
 #include "toonz/txshlevelcolumn.h"
 #include "toonz/txshmeshcolumn.h"
 #include "toonz/tfxhandle.h"
+#include "toonz/tcamera.h"
+#include "toonz/tcolumnhandle.h"
+#include "toonz/levelset.h"
 
 // TnzCore includes
 #include "tconvert.h"
@@ -59,21 +63,26 @@
 #include <QTimer>
 #include <QLabel>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QPushButton>
+#include <QDesktopWidget>
 
 #include <QBitmap>
+
 //=============================================================================
 
 namespace {
-const QSet<TXshSimpleLevel *> getLevels(TXshColumn *column) {
-  QSet<TXshSimpleLevel *> levels;
+const QSet<TXshLevel *> getLevels(TXshColumn *column) {
+  QSet<TXshLevel *> levels;
+
   TXshCellColumn *cellColumn = column->getCellColumn();
   if (cellColumn) {
     int i, r0, r1;
     cellColumn->getRange(r0, r1);
     for (i = r0; i <= r1; i++) {
-      TXshCell cell       = cellColumn->getCell(i);
-      TXshSimpleLevel *sl = cell.getSimpleLevel();
-      if (sl) levels.insert(sl);
+      TXshCell cell = cellColumn->getCell(i);
+      // TXshSimpleLevel *sl = cell.getSimpleLevel();
+      if (!cell.isEmpty()) levels.insert(cell.m_level.getPointer());
     }
   }
   return levels;
@@ -81,11 +90,10 @@ const QSet<TXshSimpleLevel *> getLevels(TXshColumn *column) {
 
 bool containsRasterLevel(TColumnSelection *selection) {
   if (!selection || selection->isEmpty()) return false;
-  set<int> indexes = selection->getIndices();
-  TXsheet *xsh     = TApp::instance()->getCurrentXsheet()->getXsheet();
-  set<int>::iterator it;
-  for (it = indexes.begin(); it != indexes.end(); it++) {
-    TXshColumn *col = xsh->getColumn(*it);
+  std::set<int> indexes = selection->getIndices();
+  TXsheet *xsh          = TApp::instance()->getCurrentXsheet()->getXsheet();
+  for (auto const &e : indexes) {
+    TXshColumn *col = xsh->getColumn(e);
     if (!col || col->getColumnType() != TXshColumn::eLevelType) continue;
 
     TXshCellColumn *cellCol = col->getCellColumn();
@@ -109,12 +117,114 @@ bool containsRasterLevel(TColumnSelection *selection) {
 const QIcon getColorChipIcon(TPixel32 color) {
   QColor qCol((int)color.r, (int)color.g, (int)color.b, (int)color.m);
   QPixmap pixmap(12, 12);
-  pixmap.fill(qCol);
+  if (color.m == TPixel32::maxChannelValue) {
+    pixmap.fill(qCol);
+    return QIcon(pixmap);
+  }
+  static QPixmap checkPm;
+  if (checkPm.isNull()) {
+    checkPm = QPixmap(12, 12);
+    checkPm.fill(Qt::white);
+    QPainter cp(&checkPm);
+    cp.fillRect(0, 0, 6, 6, Qt::black);
+    cp.fillRect(6, 6, 6, 6, Qt::black);
+  }
+  pixmap = checkPm;
+  QPainter p(&pixmap);
+  p.fillRect(0, 0, 12, 12, qCol);
   return QIcon(pixmap);
 }
 
-bool isCtrlPressed = false;
+bool containsVectorLevel(int col) {
+  TXshColumn *column =
+      TApp::instance()->getCurrentXsheet()->getXsheet()->getColumn(col);
+  TXshColumn::ColumnType type = column->getColumnType();
+  if (type != TXshColumn::eLevelType) return false;
+
+  const QSet<TXshLevel *> levels = getLevels(column);
+  QSet<TXshLevel *>::const_iterator it2;
+  bool isVector = false;
+  for (it2 = levels.begin(); it2 != levels.end(); it2++) {
+    TXshLevel *lvl = *it2;
+    int type       = lvl->getType();
+    if (type == PLI_XSHLEVEL) {
+      isVector = true;
+      return true;
+    }
+  }
+  return false;
 }
+
+QIcon createLockIcon(XsheetViewer *viewer) {
+  QColor bgColor_on, bgColor_off;
+
+  QString svgFilePath_on  = viewer->getXsheetLockButtonOnImage();
+  QString svgFilePath_off = viewer->getXsheetLockButtonOffImage();
+
+  QPixmap pm_on  = svgToPixmap(svgFilePath_on, QSize(16, 16),
+                               Qt::KeepAspectRatio, bgColor_on);
+  QPixmap pm_off = svgToPixmap(svgFilePath_off, QSize(16, 16),
+                               Qt::KeepAspectRatio, bgColor_off);
+
+  QIcon lockIcon;
+  lockIcon.addPixmap(pm_off);
+  lockIcon.addPixmap(pm_on, QIcon::Normal, QIcon::On);
+
+  return lockIcon;
+}
+
+bool isCtrlPressed = false;
+}  // namespace
+
+//=============================================================================
+// ColumnMaskUndo
+//-----------------------------------------------------------------------------
+class ColumnMaskUndo final : public TUndo {
+  int m_col;
+  bool m_isMask;
+  std::string m_name;
+
+public:
+  ColumnMaskUndo(int column, bool isMask, std::string name)
+      : m_col(column), m_isMask(isMask), m_name(name) {}
+  ~ColumnMaskUndo() {}
+
+  void undo() const override {
+    TXshColumn *column =
+        TApp::instance()->getCurrentXsheet()->getXsheet()->getColumn(m_col);
+    TXshColumn::ColumnType type = column->getColumnType();
+    if (type != TXshColumn::eLevelType) return;
+
+    if (containsVectorLevel(m_col)) {
+      column->setIsMask(m_isMask);
+      TApp::instance()->getCurrentScene()->notifySceneChanged();
+      TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+      TApp::instance()->getCurrentScene()->setDirtyFlag(true);
+    }
+  }
+
+  void redo() const override {
+    TXshColumn *column =
+        TApp::instance()->getCurrentXsheet()->getXsheet()->getColumn(m_col);
+    TXshColumn::ColumnType type = column->getColumnType();
+    if (type != TXshColumn::eLevelType) return;
+
+    if (containsVectorLevel(m_col)) {
+      column->setIsMask(!m_isMask);
+      TApp::instance()->getCurrentScene()->notifySceneChanged();
+      TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+      TApp::instance()->getCurrentScene()->setDirtyFlag(true);
+    }
+  }
+
+  int getSize() const override { return sizeof(*this); }
+
+  QString getHistoryString() override {
+    QString str = QObject::tr("Toggle vector column as mask. ");
+    return str;
+  }
+  int getHistoryType() override { return HistoryType::Xsheet; }
+};
 
 //-----------------------------------------------------------------------------
 
@@ -136,11 +246,7 @@ static void getVolumeCursorRect(QRect &out, double volume,
 // MotionPathMenu
 //-----------------------------------------------------------------------------
 
-#if QT_VERSION >= 0x050500
 MotionPathMenu::MotionPathMenu(QWidget *parent, Qt::WindowFlags flags)
-#else
-MotionPathMenu::MotionPathMenu(QWidget *parent, Qt::WFlags flags)
-#endif
     : QWidget(parent, flags)
     , m_mDeleteRect(QRect(0, 0, ColumnWidth - 13, RowHeight))
     , m_mNormalRect(QRect(0, RowHeight, ColumnWidth - 13, RowHeight))
@@ -222,10 +328,14 @@ void MotionPathMenu::leaveEvent(QEvent *event) { hide(); }
 //-----------------------------------------------------------------------------
 
 ChangeObjectWidget::ChangeObjectWidget(QWidget *parent)
-    : QListWidget(parent), m_width(40) {
+    : QListWidget(parent), m_width(40), m_objectHandle(0), m_xsheetHandle(0) {
   setMouseTracking(true);
   setObjectName("XshColumnChangeObjectWidget");
   setAutoFillBackground(true);
+
+  bool ret = connect(this, SIGNAL(itemClicked(QListWidgetItem *)), this,
+                     SLOT(onItemSelected(QListWidgetItem *)));
+  assert(ret);
 }
 
 //-----------------------------------------------------------------------------
@@ -236,13 +346,17 @@ ChangeObjectWidget::~ChangeObjectWidget() {}
 
 void ChangeObjectWidget::show(const QPoint &pos) {
   refresh();
+  int scrollbarW = qApp->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
   int itemNumber = count();
   if (itemNumber > 10) {
     itemNumber = 10;
-    m_width += 15;
+    m_width += scrollbarW;
   }
-  setGeometry(pos.x(), pos.y(), m_width, itemNumber * 16 + 2);
+  int height = 0;
+  for (int i = 0; i < itemNumber; i++) height += sizeHintForRow(i);
+  setGeometry(pos.x(), pos.y(), m_width, height + 2);
   QListWidget::show();
+  raise();
   setFocus();
   scrollToItem(currentItem());
 }
@@ -270,20 +384,49 @@ void ChangeObjectWidget::mouseMoveEvent(QMouseEvent *event) {
 
 //-----------------------------------------------------------------------------
 
-void ChangeObjectWidget::focusOutEvent(QFocusEvent *e) {
-  if (!isVisible()) return;
-  hide();
-  parentWidget()->update();
+void ChangeObjectWidget::wheelEvent(QWheelEvent *event) {
+  QListWidget::wheelEvent(event);
+  event->accept();
 }
 
 //-----------------------------------------------------------------------------
 
-void ChangeObjectWidget::selectCurrent(const QString &text) {
-  QList<QListWidgetItem *> itemList = findItems(text, Qt::MatchExactly);
-  clearSelection();
-  if (itemList.size() < 1) return;
-  QListWidgetItem *currentWidgetItem = itemList.at(0);
-  setCurrentItem(currentWidgetItem);
+void ChangeObjectWidget::focusOutEvent(QFocusEvent *e) {
+  if (!isVisible()) return;
+  hide();
+  if (parentWidget()) {
+    parentWidget()->update();
+  }
+}
+
+//-----------------------------------------------------------------------------
+
+void ChangeObjectWidget::addText(const QString &text, const QString &display) {
+  QListWidgetItem *item = new QListWidgetItem(display);
+  item->setData(Qt::UserRole, text);
+  addItem(item);
+}
+
+//-----------------------------------------------------------------------------
+
+void ChangeObjectWidget::addText(const QString &text, const QColor &textColor) {
+  QListWidgetItem *item = new QListWidgetItem(text);
+  item->setForeground(textColor);
+  addItem(item);
+}
+
+//-----------------------------------------------------------------------------
+
+void ChangeObjectWidget::addText(const TStageObjectId &id,
+                                 const QString &display,
+                                 const QColor &identColor) {
+  QListWidgetItem *item = new QListWidgetItem(display);
+  QPixmap pixmap(4, 8);
+  pixmap.fill(identColor);
+  QIcon icon(pixmap);
+  item->setIcon(icon);
+  item->setData(Qt::UserRole, id.getCode());
+  addItem(item);
 }
 
 //=============================================================================
@@ -291,11 +434,7 @@ void ChangeObjectWidget::selectCurrent(const QString &text) {
 //-----------------------------------------------------------------------------
 
 ChangeObjectParent::ChangeObjectParent(QWidget *parent)
-    : ChangeObjectWidget(parent) {
-  bool ret = connect(this, SIGNAL(currentTextChanged(const QString &)), this,
-                     SLOT(onTextChanged(const QString &)));
-  assert(ret);
-}
+    : ChangeObjectWidget(parent) {}
 
 //-----------------------------------------------------------------------------
 
@@ -307,83 +446,108 @@ void ChangeObjectParent::refresh() {
   clear();
   assert(m_xsheetHandle);
   assert(m_objectHandle);
+  XsheetViewer *viewer           = TApp::instance()->getCurrentXsheetViewer();
   TXsheet *xsh                   = m_xsheetHandle->getXsheet();
   TStageObjectId currentObjectId = m_objectHandle->getObjectId();
   TStageObjectId parentId = xsh->getStageObject(currentObjectId)->getParent();
-  TStageObjectTree *tree  = xsh->getStageObjectTree();
-  int objectCount         = tree->getStageObjectCount();
-  QString text;
-  QList<QString> pegbarList;
-  QList<QString> columnList;
+  TStageObject *currentObject        = xsh->getStageObject(currentObjectId);
+  std::list<TStageObject *> children = currentObject->getChildren();
+  TStageObjectTree *tree             = xsh->getStageObjectTree();
+  int objectCount                    = tree->getStageObjectCount();
+  QList<TStageObjectId> pegbarListID, columnListID;
+  QList<QString> pegbarListTr, columnListTr;
+  QList<QColor> pegbarListColor, columnListColor;
+  TStageObjectId currentId;
   QString theLongestTxt;
   int i;
   for (i = 0; i < objectCount; i++) {
     TStageObjectId id = tree->getStageObject(i)->getId();
     int index         = id.getIndex();
     QString indexStr(std::to_string(id.getIndex() + 1).c_str());
-    QString newText;
-    if (id == parentId) {
-      if (parentId.isPegbar())
-        text = QString("Peg ") + indexStr;
-      else if (parentId.isColumn())
-        text = QString("Col ") + indexStr;
-    }
-    if (id == currentObjectId) continue;
-    if (id.isPegbar()) {
-      newText = QString("Peg ") + indexStr;
-      pegbarList.append(newText);
-    }
-    if (id.isColumn() && (!xsh->isColumnEmpty(index) || index < 2)) {
-      newText = QString("Col ") + indexStr;
-      columnList.append(newText);
-    }
-    if (newText.length() > theLongestTxt.length()) theLongestTxt = newText;
-  }
-  for (i = 0; i < columnList.size(); i++) addItem(columnList.at(i));
-  for (i = 0; i < pegbarList.size(); i++) addItem(pegbarList.at(i));
+    QColor newTextBG;
 
-  QString fontName = Preferences::instance()->getInterfaceFont();
-  if (fontName == "") {
-#ifdef _WIN32
-    fontName = "Arial";
-#else
-    fontName = "Helvetica";
-#endif
-  }
-  static QFont font(fontName, -1, QFont::Normal);
-  // set font size in pixel
-  font.setPixelSize(XSHEET_FONT_PX_SIZE);
+    // Remove childs from parent list
+    bool found = (std::find(children.begin(), children.end(),
+                            xsh->getStageObject(id)) != children.end());
+    if (id == currentObjectId || found) continue;
 
-  m_width = QFontMetrics(font).width(theLongestTxt) + 2;
-  selectCurrent(text);
+    TStageObjectId newTextID = id;
+    QString newTextTr;
+    if (tree->getStageObject(i)->hasSpecifiedName())
+      newTextTr = QString::fromStdString(tree->getStageObject(i)->getName());
+    else
+      newTextTr = getNameTr(id);
+
+    if (id.isTable())
+      newTextBG = viewer->getTableColor();
+    else if (id.isPegbar())
+      newTextBG = viewer->getPegColor();
+    else if (id.isCamera()) {
+      bool isActive = (id == xsh->getStageObjectTree()->getCurrentCameraId());
+      newTextBG     = isActive ? viewer->getActiveCameraColor()
+                               : viewer->getOtherCameraColor();
+    } else if (id.isColumn() && (!xsh->isColumnEmpty(index))) {
+      TXshColumn *colx = xsh->getColumn(index);
+      if (!colx->canBeParent()) continue;
+
+      QColor unused;
+      viewer->getColumnColor(newTextBG, unused, id.getIndex(), xsh);
+    } else
+      continue;
+
+    if (id == parentId) currentId = newTextID;
+    if (newTextTr.length() > theLongestTxt.length()) theLongestTxt = newTextTr;
+    if (id.isColumn()) {
+      columnListID.append(newTextID);
+      columnListTr.append(newTextTr);
+      columnListColor.append(newTextBG);
+    } else {
+      pegbarListID.append(newTextID);
+      pegbarListTr.append(newTextTr);
+      pegbarListColor.append(newTextBG);
+    }
+  }
+  for (i = 0; i < columnListID.size(); i++)
+    addText(columnListID.at(i), columnListTr.at(i), columnListColor.at(i));
+  for (i = 0; i < pegbarListID.size(); i++)
+    addText(pegbarListID.at(i), pegbarListTr.at(i), pegbarListColor.at(i));
+
+  m_width = fontMetrics().horizontalAdvance(theLongestTxt) + 32;
+  selectCurrent(currentId);
 }
 
 //-----------------------------------------------------------------------------
 
-void ChangeObjectParent::onTextChanged(const QString &text) {
+QString ChangeObjectParent::getNameTr(const TStageObjectId id) {
+  if (id.isTable()) return tr("Table");
+  // return untranslated string for other types
+  else
+    return QString::fromStdString(id.toString());
+}
+
+//-----------------------------------------------------------------------------
+
+void ChangeObjectParent::onItemSelected(QListWidgetItem *item) {
   assert(m_xsheetHandle);
   assert(m_objectHandle);
-  if (text.isEmpty()) {
-    hide();
-    return;
-  }
-  bool isPegbar                        = false;
-  if (text.startsWith("Peg")) isPegbar = true;
-  QString number                       = text;
-  number.remove(0, 4);
-  int index = number.toInt() - 1;
-  if (index < 0) {
-    hide();
-    return;
-  }
-  TStageObjectId currentObjectId = m_objectHandle->getObjectId();
+
+  QVariant data = item->data(Qt::UserRole);
+  if (!data.isValid()) return;
+
   TStageObjectId newStageObjectId;
-  if (isPegbar)
-    newStageObjectId = TStageObjectId::PegbarId(index);
-  else
-    newStageObjectId = TStageObjectId::ColumnId(index);
+  newStageObjectId.setCode(data.toUInt());
+
+  TXsheet *xsh                   = m_xsheetHandle->getXsheet();
+  TStageObjectId currentObjectId = m_objectHandle->getObjectId();
+  TStageObjectId currentParentId =
+      xsh->getStageObject(currentObjectId)->getParent();
 
   if (newStageObjectId == currentObjectId) return;
+
+  if (newStageObjectId == currentParentId) {
+    hide();
+    return;
+  }
 
   TStageObject *stageObject =
       m_xsheetHandle->getXsheet()->getStageObject(currentObjectId);
@@ -395,16 +559,28 @@ void ChangeObjectParent::onTextChanged(const QString &text) {
   m_xsheetHandle->notifyXsheetChanged();
 }
 
+//-----------------------------------------------------------------------------
+
+void ChangeObjectParent::selectCurrent(const TStageObjectId &id) {
+  clearSelection();
+  int numRows = count();
+  for (int row = 0; row < numRows; row++) {
+    QListWidgetItem *it = item(row);
+    QVariant display    = it->data(Qt::UserRole);
+    if (!display.isValid()) continue;
+    if (id.getCode() == display.toUInt()) {
+      setCurrentItem(it);
+      return;
+    }
+  }
+}
+
 //=============================================================================
 // ChangeObjectHandle
 //-----------------------------------------------------------------------------
 
 ChangeObjectHandle::ChangeObjectHandle(QWidget *parent)
-    : ChangeObjectWidget(parent) {
-  bool ret = connect(this, SIGNAL(currentTextChanged(const QString &)), this,
-                     SLOT(onTextChanged(const QString &)));
-  assert(ret);
-}
+    : ChangeObjectWidget(parent) {}
 
 //-----------------------------------------------------------------------------
 
@@ -416,7 +592,8 @@ void ChangeObjectHandle::refresh() {
   clear();
   assert(m_xsheetHandle);
   assert(m_objectHandle);
-  TXsheet *xsh = m_xsheetHandle->getXsheet();
+  XsheetViewer *viewer = TApp::instance()->getCurrentXsheetViewer();
+  TXsheet *xsh         = m_xsheetHandle->getXsheet();
   assert(xsh);
   TStageObjectId currentObjectId = m_objectHandle->getObjectId();
   TStageObject *stageObject      = xsh->getStageObject(currentObjectId);
@@ -424,10 +601,18 @@ void ChangeObjectHandle::refresh() {
 
   int i;
   QString str;
+  QColor colorHndHook = viewer->getPreviewFrameTextColor();
+  QColor colorHndDef  = viewer->getSelectedColumnTextColor();
+  QColor colorHndNone = viewer->getTextColor();
   if (stageObject->getParent().isColumn()) {
-    for (i = 0; i < 20; i++) addItem(str.number(20 - i));
+    for (i = 0; i < 20; i++) addText(str.number(20 - i), colorHndHook);
   }
-  for (i = 0; i < 26; i++) addItem(QString(char('A' + i)));
+  for (i = 0; i < 26; i++) {
+    if (i == 1)
+      addText(QString("B"), colorHndDef);
+    else
+      addText(QString(char('A' + i)), colorHndNone);
+  }
 
   std::string handle = stageObject->getParentHandle();
   if (handle[0] == 'H' && handle.length() > 1) handle = handle.substr(1);
@@ -437,12 +622,13 @@ void ChangeObjectHandle::refresh() {
 
 //-----------------------------------------------------------------------------
 
-void ChangeObjectHandle::onTextChanged(const QString &text) {
+void ChangeObjectHandle::onItemSelected(QListWidgetItem *item) {
   assert(m_xsheetHandle);
   assert(m_objectHandle);
+  QString text                   = item->text();
   TStageObjectId currentObjectId = m_objectHandle->getObjectId();
   QString handle                 = text;
-  if (text.toInt() != 0) handle  = QString("H") + handle;
+  if (text.toInt() != 0) handle = QString("H") + handle;
   if (handle.isEmpty()) return;
   std::vector<TStageObjectId> ids;
   ids.push_back(currentObjectId);
@@ -450,6 +636,20 @@ void ChangeObjectHandle::onTextChanged(const QString &text) {
   hide();
   m_objectHandle->notifyObjectIdChanged(false);
   m_xsheetHandle->notifyXsheetChanged();
+}
+
+//-----------------------------------------------------------------------------
+
+void ChangeObjectHandle::selectCurrent(const QString &text) {
+  clearSelection();
+  int numRows = count();
+  for (int row = 0; row < numRows; row++) {
+    QListWidgetItem *it = item(row);
+    if (text == it->text()) {
+      setCurrentItem(it);
+      return;
+    }
+  }
 }
 
 //=============================================================================
@@ -480,9 +680,12 @@ void RenameColumnField::show(const QRect &rect, int col) {
   setFont(font);
   m_col = col;
 
-  TXsheet *xsh = m_xsheetHandle->getXsheet();
+  TXsheet *xsh    = m_xsheetHandle->getXsheet();
+  int cameraIndex = xsh->getCameraColumnIndex();
   std::string name =
-      xsh->getStageObject(TStageObjectId::ColumnId(col))->getName();
+      col >= 0 ? xsh->getStageObject(TStageObjectId::ColumnId(col))->getName()
+               : xsh->getStageObject(TStageObjectId::CameraId(cameraIndex))
+                     ->getName();
   TXshColumn *column          = xsh->getColumn(col);
   TXshZeraryFxColumn *zColumn = dynamic_cast<TXshZeraryFxColumn *>(column);
   if (zColumn)
@@ -499,15 +702,23 @@ void RenameColumnField::show(const QRect &rect, int col) {
 
 void RenameColumnField::renameColumn() {
   std::string newName     = text().toStdString();
-  TStageObjectId columnId = TStageObjectId::ColumnId(m_col);
+  int cameraIndex         = m_xsheetHandle->getXsheet()->getCameraColumnIndex();
+  TStageObjectId columnId = m_col >= 0 ? TStageObjectId::ColumnId(m_col)
+                                       : TStageObjectId::CameraId(cameraIndex);
   TXshColumn *column =
       m_xsheetHandle->getXsheet()->getColumn(columnId.getIndex());
+  if (!column && m_col >= 0) {
+    m_xsheetHandle->getXsheet()->insertColumn(m_col);
+    column = m_xsheetHandle->getXsheet()->getColumn(columnId.getIndex());
+  }
+
   TXshZeraryFxColumn *zColumn = dynamic_cast<TXshZeraryFxColumn *>(column);
   if (zColumn)
     TFxCommand::renameFx(zColumn->getZeraryColumnFx(), ::to_wstring(newName),
                          m_xsheetHandle);
   else
     TStageObjectCmd::rename(columnId, newName, m_xsheetHandle);
+
   m_xsheetHandle->notifyXsheetChanged();
   m_col = -1;
   setText("");
@@ -540,24 +751,37 @@ const bool ColumnArea::isControlPressed() { return isCtrlPressed; }
 //-----------------------------------------------------------------------------
 
 ColumnArea::DrawHeader::DrawHeader(ColumnArea *nArea, QPainter &nP, int nCol)
-    : area(nArea), p(nP), col(nCol) {
+    : area(nArea), p(nP), col(nCol), reservedLevel(nullptr) {
   m_viewer = area->m_viewer;
   o        = m_viewer->orientation();
   app      = TApp::instance();
   xsh      = m_viewer->getXsheet();
-  column   = col >= 0 ? xsh->getColumn(col) : 0;
-  isEmpty  = col >= 0 && xsh->isColumnEmpty(col);
+  column   = xsh->getColumn(col);
+  isEmpty  = col >= 0 ? xsh->isColumnEmpty(col) : false;
+
+  if (isEmpty && Preferences::instance()->isLinkColumnNameWithLevelEnabled() &&
+      m_viewer->getXsheet()
+          ->getStageObject(TStageObjectId::ColumnId(col))
+          ->hasSpecifiedName()) {
+    std::string columnName = m_viewer->getXsheet()
+                                 ->getStageObject(TStageObjectId::ColumnId(col))
+                                 ->getName();
+    ToonzScene *scene   = TApp::instance()->getCurrentScene()->getScene();
+    TLevelSet *levelSet = scene->getLevelSet();
+    reservedLevel       = levelSet->getLevel(to_wstring(columnName));
+  }
 
   TStageObjectId currentColumnId = app->getCurrentObject()->getObjectId();
 
   // check if the column is current
   isCurrent = false;
-  if (currentColumnId == TStageObjectId::CameraId(0))  // CAMERA
+  if (currentColumnId ==
+      TStageObjectId::CameraId(xsh->getCameraColumnIndex()))  // CAMERA
     isCurrent = col == -1;
   else
     isCurrent = m_viewer->getCurrentColumn() == col;
 
-  orig = m_viewer->positionToXY(CellPosition(0, max(col, 0)));
+  orig = m_viewer->positionToXY(CellPosition(0, std::max(col, -1)));
 }
 
 void ColumnArea::DrawHeader::prepare() const {
@@ -579,11 +803,14 @@ void ColumnArea::DrawHeader::prepare() const {
 
 //-----------------------------------------------------------------------------
 const QPixmap &ColumnArea::Pixmaps::sound() {
-  static QPixmap sound = svgToPixmap(":Resources/sound_header_off.svg");
+  static QPixmap sound = createQIcon("sound_header")
+                             .pixmap(QSize(40, 30), QIcon::Normal, QIcon::Off);
   return sound;
 }
 const QPixmap &ColumnArea::Pixmaps::soundPlaying() {
-  static QPixmap soundPlaying = svgToPixmap(":Resources/sound_header_on.svg");
+  static QPixmap soundPlaying =
+      createQIcon("sound_header")
+          .pixmap(QSize(40, 30), QIcon::Normal, QIcon::On);
   return soundPlaying;
 }
 
@@ -591,13 +818,28 @@ const QPixmap &ColumnArea::Pixmaps::soundPlaying() {
 
 void ColumnArea::DrawHeader::levelColors(QColor &columnColor,
                                          QColor &dragColor) const {
+  if (col < 0) {
+    TStageObjectId cameraId =
+        m_viewer->getXsheet()->getStageObjectTree()->getCurrentCameraId();
+    bool isActive =
+        cameraId.getIndex() == m_viewer->getXsheet()->getCameraColumnIndex();
+    columnColor = isActive ? m_viewer->getActiveCameraColor()
+                           : m_viewer->getOtherCameraColor();
+    dragColor   = isActive ? m_viewer->getActiveCameraColor()
+                           : m_viewer->getOtherCameraColor();
+    return;
+  }
   enum { Normal, Reference, Control } usage = Reference;
   if (column) {
-    if (column->isControl()) usage                             = Control;
+    if (column->isControl()) usage = Control;
     if (column->isRendered() || column->getMeshColumn()) usage = Normal;
   }
 
-  if (usage == Reference) {
+  if (reservedLevel) {
+    int ltype;
+    m_viewer->getCellTypeAndColors(ltype, columnColor, dragColor,
+                                   TXshCell(reservedLevel, TFrameId()));
+  } else if (usage == Reference) {
     columnColor = m_viewer->getReferenceColumnColor();
     dragColor   = m_viewer->getReferenceColumnBorderColor();
   } else
@@ -611,7 +853,7 @@ void ColumnArea::DrawHeader::paletteColors(QColor &columnColor,
                                            QColor &dragColor) const {
   enum { Normal, Reference, Control } usage = Reference;
   if (column) {  // Check if column is a mask
-    if (column->isControl()) usage  = Control;
+    if (column->isControl()) usage = Control;
     if (column->isRendered()) usage = Normal;
   }
 
@@ -629,25 +871,36 @@ void ColumnArea::DrawHeader::drawBaseFill(const QColor &columnColor,
   // check if the column is reference
   bool isEditingSpline = app->getCurrentObject()->isSpline();
 
-  QRect rect = o->rect(PredefinedRect::LAYER_HEADER).translated(orig);
+  QRect rect = o->rect((col < 0) ? PredefinedRect::CAMERA_LAYER_HEADER
+                                 : PredefinedRect::LAYER_HEADER)
+                   .translated(orig);
 
   int x0 = rect.left();
   int x1 = rect.right();
   int y0 = rect.top();
   int y1 = rect.bottom();
 
-  // fill base color
-  if (isEmpty || col < 0)
-    p.fillRect(rect, m_viewer->getEmptyColumnHeadColor());
+  // Fill base color, in timeline view adjust it right upto thumbnail so column
+  // head color doesn't show under icon switches.
+  if (isEmpty && !reservedLevel)
+    p.fillRect(o->isVerticalTimeline() ? rect : rect.adjusted(80, 0, 0, 0),
+               m_viewer->getEmptyColumnHeadColor());
+  else if (col < 0)
+    p.fillRect(o->isVerticalTimeline() ? rect : rect.adjusted(80, 0, 0, 0),
+               columnColor);
   else {
-    p.fillRect(rect, columnColor);
+    QBrush brush(columnColor,
+                 (reservedLevel) ? Qt::DiagCrossPattern : Qt::SolidPattern);
+    p.fillRect(o->isVerticalTimeline() ? rect : rect.adjusted(80, 0, 0, 0),
+               brush);
 
     if (o->flag(PredefinedFlag::DRAG_LAYER_VISIBLE)) {
       // column handle
       QRect sideBar = o->rect(PredefinedRect::DRAG_LAYER).translated(x0, y0);
 
       if (o->flag(PredefinedFlag::DRAG_LAYER_BORDER)) {
-        p.setPen(m_viewer->getVerticalLineColor());
+        p.setPen(
+            pixelAlignedPen(m_viewer->getVerticalLineColor(), 1, p.device()));
         p.drawRect(sideBar);
       }
 
@@ -657,10 +910,13 @@ void ColumnArea::DrawHeader::drawBaseFill(const QColor &columnColor,
     }
   }
 
-  p.setPen(m_viewer->getVerticalLineColor());
+  if (!o->isVerticalTimeline() && col == xsh->getColumnCount())
+    p.fillRect(rect, FreeColumnTint);
+
+  p.setPen(m_viewer->getVerticalLineHeadColor());
   QLine vertical =
       o->verticalLine(m_viewer->columnToLayerAxis(col), o->frameSide(rect));
-  if (isEmpty || col < 0 || o->isVerticalTimeline()) p.drawLine(vertical);
+  if (isEmpty || o->isVerticalTimeline()) p.drawLine(vertical);
 
   // highlight selection
   bool isSelected =
@@ -668,28 +924,32 @@ void ColumnArea::DrawHeader::drawBaseFill(const QColor &columnColor,
   bool isCameraSelected = col == -1 && isCurrent && !isEditingSpline;
 
   QColor pastelizer(m_viewer->getColumnHeadPastelizer());
-  pastelizer.setAlpha(50);
 
   QColor colorSelection(m_viewer->getSelectedColumnHead());
-  colorSelection.setAlpha(170);
-  p.fillRect(rect,
-             (isSelected || isCameraSelected) ? colorSelection : pastelizer);
+  p.fillRect(o->isVerticalTimeline() ? rect : rect.adjusted(80, 0, 0, 0),
+             isSelected ? colorSelection : pastelizer);
 }
 
 void ColumnArea::DrawHeader::drawEye() const {
-  if (col < 0 || isEmpty || !o->flag(PredefinedFlag::EYE_AREA_VISIBLE)) return;
+  if (isEmpty || !o->flag(PredefinedFlag::EYE_AREA_VISIBLE)) return;
+  if (col < 0 && o->isVerticalTimeline())
+    return;  // no preview eye in the camera column
   QColor bgColor;
-  QImage icon;
+  QString svgFilePath;
   int buttonType = !column->isPreviewVisible() ? PREVIEW_OFF_XSHBUTTON
                                                : PREVIEW_ON_XSHBUTTON;
-  m_viewer->getButton(buttonType, bgColor, icon, !o->isVerticalTimeline());
+  m_viewer->getButton(buttonType, bgColor, svgFilePath,
+                      !o->isVerticalTimeline());
 
   QRect prevViewRect = o->rect(PredefinedRect::EYE_AREA).translated(orig);
   QRect eyeRect      = o->rect(PredefinedRect::EYE).translated(orig);
   // preview visible toggle
-  p.setPen(m_viewer->getVerticalLineColor());
+  if (o->isVerticalTimeline())
+    p.setPen(m_viewer->getColumnIconLineColor());  // Preview border color
+  else
+    p.setPen(m_viewer->getTimelineIconLineColor());  // Preview border color
 
-  if (column->getSoundTextColumn()) {
+  if (col < 0 || column->getSoundTextColumn()) {
     if (o->flag(PredefinedFlag::EYE_AREA_BORDER)) p.drawRect(prevViewRect);
     return;
   }
@@ -703,30 +963,36 @@ void ColumnArea::DrawHeader::drawEye() const {
       buttonType == PREVIEW_OFF_XSHBUTTON)
     return;
 
-  p.drawImage(eyeRect, icon);
+  QPixmap icon =
+      svgToPixmap(svgFilePath, eyeRect.size(), Qt::KeepAspectRatio, bgColor);
+
+  p.drawPixmap(eyeRect, icon);
 }
 
 void ColumnArea::DrawHeader::drawPreviewToggle(int opacity) const {
-  if (col < 0 || isEmpty ||
-      !o->flag(PredefinedFlag::PREVIEW_LAYER_AREA_VISIBLE))
-    return;
+  if (isEmpty || !o->flag(PredefinedFlag::PREVIEW_LAYER_AREA_VISIBLE)) return;
+  if (col < 0 && o->isVerticalTimeline())
+    return;  // no camstand toggle in the camera column
   // camstand visible toggle
   QColor bgColor;
-  QImage icon;
-  int buttonType =
-      !column->isCamstandVisible()
-          ? CAMSTAND_OFF_XSHBUTTON
-          : opacity < 255 ? CAMSTAND_TRANSP_XSHBUTTON : CAMSTAND_ON_XSHBUTTON;
-  m_viewer->getButton(buttonType, bgColor, icon, !o->isVerticalTimeline());
+  QString svgFilePath;
+  int buttonType = !column->isCamstandVisible() ? CAMSTAND_OFF_XSHBUTTON
+                   : opacity < 255              ? CAMSTAND_TRANSP_XSHBUTTON
+                                                : CAMSTAND_ON_XSHBUTTON;
+  m_viewer->getButton(buttonType, bgColor, svgFilePath,
+                      !o->isVerticalTimeline());
 
   QRect tableViewRect =
       o->rect(PredefinedRect::PREVIEW_LAYER_AREA).translated(orig);
   QRect tableViewImgRect =
       o->rect(PredefinedRect::PREVIEW_LAYER).translated(orig);
 
-  p.setPen(m_viewer->getVerticalLineColor());
+  if (o->isVerticalTimeline())
+    p.setPen(m_viewer->getColumnIconLineColor());  // Camstand border color
+  else
+    p.setPen(m_viewer->getTimelineIconLineColor());  // Camstand border color
 
-  if (column->getPaletteColumn() || column->getSoundTextColumn()) {
+  if (col < 0 || column->getPaletteColumn() || column->getSoundTextColumn()) {
     if (o->flag(PredefinedFlag::PREVIEW_LAYER_AREA_BORDER))
       p.drawRect(tableViewRect);
     return;
@@ -741,18 +1007,68 @@ void ColumnArea::DrawHeader::drawPreviewToggle(int opacity) const {
       m_viewer->getXsheetLayout() == QString("Classic") &&
       buttonType == CAMSTAND_OFF_XSHBUTTON)
     return;
-  p.drawImage(tableViewImgRect, icon);
+
+  QPixmap icon = svgToPixmap(svgFilePath, tableViewImgRect.size(),
+                             Qt::KeepAspectRatio, bgColor);
+
+  p.drawPixmap(tableViewImgRect, icon);
+}
+
+// shows united visibility toggle, which has the same state as the camstand
+// toggle (preview toggle should synchonize with the camstand toggle)
+void ColumnArea::DrawHeader::drawUnifiedViewToggle(int opacity) const {
+  if (isEmpty || !o->flag(PredefinedFlag::PREVIEW_LAYER_AREA_VISIBLE)) return;
+  if (col < 0 && o->isVerticalTimeline())
+    return;  // no camstand toggle in the camera column
+  // camstand visible toggle
+  QColor bgColor;
+  QString svgFilePath;
+  int buttonType = !column->isCamstandVisible() ? PREVIEW_OFF_XSHBUTTON
+                   : opacity < 255              ? UNIFIED_TRANSP_XSHBUTTON
+                                                : PREVIEW_ON_XSHBUTTON;
+  m_viewer->getButton(buttonType, bgColor, svgFilePath,
+                      !o->isVerticalTimeline());
+
+  QRect unifiedViewRect =
+      o->rect(PredefinedRect::UNIFIEDVIEW_LAYER_AREA).translated(orig);
+  QRect unifiedViewImgRect =
+      o->rect(PredefinedRect::UNIFIEDVIEW_LAYER).translated(orig);
+
+  if (o->isVerticalTimeline())
+    p.setPen(m_viewer->getColumnIconLineColor());  // border color
+  else
+    p.setPen(m_viewer->getTimelineIconLineColor());  // border color
+
+  if (col < 0 || column->getPaletteColumn() || column->getSoundTextColumn()) {
+    if (o->flag(PredefinedFlag::PREVIEW_LAYER_AREA_BORDER))
+      p.drawRect(unifiedViewRect);
+    return;
+  }
+
+  p.fillRect(unifiedViewRect, bgColor);
+  if (o->flag(PredefinedFlag::PREVIEW_LAYER_AREA_BORDER))
+    p.drawRect(unifiedViewRect);
+
+  QPixmap icon = svgToPixmap(svgFilePath, unifiedViewImgRect.size(),
+                             Qt::KeepAspectRatio, bgColor);
+
+  p.drawPixmap(unifiedViewImgRect, icon);
 }
 
 void ColumnArea::DrawHeader::drawLock() const {
-  if (col < 0 || isEmpty || !o->flag(PredefinedFlag::LOCK_AREA_VISIBLE)) return;
+  if (isEmpty || !o->flag(PredefinedFlag::LOCK_AREA_VISIBLE)) return;
   QColor bgColor;
-  QImage icon;
+  QString svgFilePath;
   int buttonType = !column->isLocked() ? LOCK_OFF_XSHBUTTON : LOCK_ON_XSHBUTTON;
-  m_viewer->getButton(buttonType, bgColor, icon, !o->isVerticalTimeline());
+  m_viewer->getButton(buttonType, bgColor, svgFilePath,
+                      !o->isVerticalTimeline());
 
-  QRect lockModeRect    = o->rect(PredefinedRect::LOCK_AREA).translated(orig);
-  QRect lockModeImgRect = o->rect(PredefinedRect::LOCK).translated(orig);
+  QRect lockModeRect = o->rect((col < 0) ? PredefinedRect::CAMERA_LOCK_AREA
+                                         : PredefinedRect::LOCK_AREA)
+                           .translated(orig);
+  QRect lockModeImgRect =
+      o->rect((col < 0) ? PredefinedRect::CAMERA_LOCK : PredefinedRect::LOCK)
+          .translated(orig);
 
   if (o->isVerticalTimeline() &&
       m_viewer->getXsheetLayout() == QString("Classic") &&
@@ -760,7 +1076,11 @@ void ColumnArea::DrawHeader::drawLock() const {
     bgColor = QColor(255, 255, 255, 128);
 
   // lock button
-  p.setPen(m_viewer->getVerticalLineColor());
+  if (o->isVerticalTimeline())
+    p.setPen(m_viewer->getColumnIconLineColor());  // Lock border color
+  else
+    p.setPen(m_viewer->getTimelineIconLineColor());  // Lock border color
+
   p.fillRect(lockModeRect, bgColor);
   if (o->flag(PredefinedFlag::LOCK_AREA_BORDER)) p.drawRect(lockModeRect);
 
@@ -769,30 +1089,51 @@ void ColumnArea::DrawHeader::drawLock() const {
       m_viewer->getXsheetLayout() == QString("Classic") &&
       buttonType == LOCK_OFF_XSHBUTTON)
     return;
-  p.drawImage(lockModeImgRect, icon);
+
+  QPixmap icon = svgToPixmap(svgFilePath, lockModeImgRect.size(),
+                             Qt::KeepAspectRatio, bgColor);
+
+  p.drawPixmap(lockModeImgRect, icon);
 }
 
 void ColumnArea::DrawHeader::drawConfig() const {
-  if (col < 0 || isEmpty || !o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE))
+  if (isEmpty || (col >= 0 && !o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE)) ||
+      (col < 0 && !o->flag(PredefinedFlag::CAMERA_CONFIG_AREA_VISIBLE)))
     return;
   QColor bgColor;
-  QImage icon;
-  int buttonType = CONFIG_XSHBUTTON;
-  m_viewer->getButton(buttonType, bgColor, icon, !o->isVerticalTimeline());
+  QString svgIconPath;
 
-  QRect configRect    = o->rect(PredefinedRect::CONFIG_AREA).translated(orig);
-  QRect configImgRect = o->rect(PredefinedRect::CONFIG).translated(orig);
+  int buttonType = CONFIG_XSHBUTTON;
+
+  m_viewer->getButton(buttonType, bgColor, svgIconPath,
+                      !o->isVerticalTimeline());
+
+  QRect configRect = o->rect((col < 0) ? PredefinedRect::CAMERA_CONFIG_AREA
+                                       : PredefinedRect::CONFIG_AREA)
+                         .translated(orig);
+  QRect configImgRect = o->rect((col < 0) ? PredefinedRect::CAMERA_CONFIG
+                                          : PredefinedRect::CONFIG)
+                            .translated(orig);
 
   // config button
-  p.setPen(m_viewer->getVerticalLineColor());
+  if (o->isVerticalTimeline())
+    p.setPen(m_viewer->getColumnIconLineColor());
+  else
+    p.setPen(m_viewer->getTimelineIconLineColor());
   p.fillRect(configRect, bgColor);
-  if (o->flag(PredefinedFlag::CONFIG_AREA_BORDER)) p.drawRect(configRect);
+  if (o->flag((col < 0) ? PredefinedFlag::CAMERA_CONFIG_AREA_BORDER
+                        : PredefinedFlag::CONFIG_AREA_BORDER))
+    p.drawRect(configRect);
 
-  if (column->getSoundColumn() || column->getPaletteColumn() ||
-      column->getSoundTextColumn())
+  TXshZeraryFxColumn *zColumn = dynamic_cast<TXshZeraryFxColumn *>(column);
+
+  if (zColumn || column->getPaletteColumn() || column->getSoundTextColumn())
     return;
 
-  p.drawImage(configImgRect, icon);
+  QPixmap icon = svgToPixmap(svgIconPath, configImgRect.size(),
+                             Qt::KeepAspectRatio, bgColor);
+
+  p.drawPixmap(configImgRect, icon);
 }
 
 void ColumnArea::DrawHeader::drawColumnNumber() const {
@@ -802,7 +1143,7 @@ void ColumnArea::DrawHeader::drawColumnNumber() const {
 
   QRect pos = o->rect(PredefinedRect::LAYER_NUMBER).translated(orig);
 
-  p.setPen(m_viewer->getVerticalLineColor());
+  p.setPen(pixelAlignedPen(m_viewer->getVerticalLineColor(), 1, p.device()));
   if (o->flag(PredefinedFlag::LAYER_NUMBER_BORDER)) p.drawRect(pos);
 
   p.setPen((isCurrent) ? m_viewer->getSelectedColumnTextColor()
@@ -822,41 +1163,51 @@ void ColumnArea::DrawHeader::drawColumnName() const {
 
   // Build column name
   std::string name(columnObject->getName());
-  if (col < 0) name = std::string("Camera");
+
+  // if a single level is in the column, show the level name instead
+  if (column && !columnObject->hasSpecifiedName() &&
+      Preferences::instance()->getLevelNameDisplayType() ==
+          Preferences::ShowLevelNameOnColumnHeader) {
+    QSet<TXshLevel *> levels = getLevels(column);
+    if (levels.size() == 1) name = to_string((*levels.begin())->getName());
+  }
+  //  if (col < 0) name = std::string("Camera");
 
   // ZeraryFx columns store name elsewhere
   TXshZeraryFxColumn *zColumn = dynamic_cast<TXshZeraryFxColumn *>(column);
-  if (zColumn)
+  if (zColumn && !isEmpty)
     name = ::to_string(zColumn->getZeraryColumnFx()->getZeraryFx()->getName());
 
-  QRect columnName = o->rect(PredefinedRect::LAYER_NAME).translated(orig);
+  QRect columnName = o->rect((col < 0) ? PredefinedRect::CAMERA_LAYER_NAME
+                                       : PredefinedRect::LAYER_NAME)
+                         .translated(orig);
 
   bool nameBacklit = false;
   int rightadj     = -2;
   int leftadj      = 3;
-  int valign = o->isVerticalTimeline() ? Qt::AlignVCenter : Qt::AlignBottom;
 
   if (!isEmpty) {
     if (o->isVerticalTimeline() &&
         m_viewer->getXsheetLayout() !=
             QString("Classic"))  // Legacy - No background
     {
-      if (columnName.contains(area->m_pos)) {
-        p.fillRect(columnName,
-                   m_viewer->getXsheetDragBarHighlightColor());  // Qt::yellow);
+      if (columnName.contains(area->m_pos) && col >= 0) {
+        p.fillRect(columnName.adjusted(0, -1, 0, 0),
+                   m_viewer->getXsheetDragBarHighlightColor());
         nameBacklit = true;
       } else
         p.fillRect(columnName, m_viewer->getXsheetColumnNameBgColor());
     }
 
-    if (o->flag(PredefinedFlag::LAYER_NAME_BORDER)) p.drawRect(columnName);
+    if (o->flag(PredefinedFlag::LAYER_NAME_BORDER))
+      p.drawRect(columnName.adjusted(0, 0, 2, 0));
 
     if (o->isVerticalTimeline() &&
         m_viewer->getXsheetLayout() == QString("Classic")) {
       rightadj = -20;
 
       if (column->isPreviewVisible() && !column->getSoundTextColumn() &&
-          !column->getPaletteColumn())
+          !column->getPaletteColumn() && col >= 0)
         nameBacklit = true;
     } else if (Preferences::instance()->isShowColumnNumbersEnabled()) {
       if (o->isVerticalTimeline())
@@ -865,30 +1216,42 @@ void ColumnArea::DrawHeader::drawColumnName() const {
         leftadj = 24;
     }
 
-    if (!o->isVerticalTimeline()) {
-      if (column->getSoundColumn())
-        rightadj -= 97;
-      else if (column->getFilterColorId())
-        rightadj -= 15;
-    }
-
-    p.setPen((isCurrent) ? m_viewer->getSelectedColumnTextColor()
-                         : nameBacklit ? Qt::black : m_viewer->getTextColor());
+    p.setPen((isCurrent)   ? m_viewer->getSelectedColumnTextColor()
+             : nameBacklit ? m_viewer->getHighlightColumnTextColor()
+                           : m_viewer->getTextColor());
   } else
     p.setPen((isCurrent) ? m_viewer->getSelectedColumnTextColor()
-                         : m_viewer->getTextColor());
+                         : m_viewer->getColumnTextColor());
+
+  if (o->isVerticalTimeline() && col < 0) {
+    QString cameraName = QString::fromStdString(name);
+    p.save();
+    p.translate(columnName.topRight());
+    p.rotate(90);
+    p.drawText(columnName.translated(-columnName.topLeft())
+                   .transposed()
+                   .adjusted(5, 0, 0, 0),
+               Qt::AlignLeft | Qt::AlignVCenter, cameraName);
+    p.restore();
+    return;
+  }
 
   p.drawText(columnName.adjusted(leftadj, 0, rightadj, 0),
-             Qt::AlignLeft | valign | Qt::TextSingleLine,
+             Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
              QString(name.c_str()));
 }
 
 void ColumnArea::DrawHeader::drawThumbnail(QPixmap &iconPixmap) const {
-  if (col < 0 || isEmpty) return;
+  if (isEmpty) return;
 
-  QRect thumbnailRect =
-      o->rect(PredefinedRect::THUMBNAIL_AREA).translated(orig);
-  p.setPen(m_viewer->getVerticalLineColor());
+  QRect thumbnailRect = o->rect((col < 0) ? PredefinedRect::CAMERA_ICON_AREA
+                                          : PredefinedRect::THUMBNAIL_AREA)
+                            .translated(orig);
+
+  // Minimum layout has no thumbnail area
+  if (thumbnailRect.isEmpty()) return;
+
+  p.setPen(pixelAlignedPen(m_viewer->getVerticalLineColor(), 1, p.device()));
   if (o->flag(PredefinedFlag::THUMBNAIL_AREA_BORDER)) p.drawRect(thumbnailRect);
 
   // sound thumbnail
@@ -897,18 +1260,21 @@ void ColumnArea::DrawHeader::drawThumbnail(QPixmap &iconPixmap) const {
         xsh->getColumn(col) ? xsh->getColumn(col)->getSoundColumn() : 0;
 
     drawSoundIcon(sc->isPlaying());
-    drawVolumeControl(sc->getVolume());
+    // Volume control now in config button. If no config button
+    // draw control
+    if (!o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE))
+      drawVolumeControl(sc->getVolume());
     return;
   }
 
-  if (!o->isVerticalTimeline() ||
-      !o->flag(PredefinedFlag::THUMBNAIL_AREA_VISIBLE))
+  if (!o->flag((col < 0) ? PredefinedFlag::CAMERA_ICON_VISIBLE
+                         : PredefinedFlag::THUMBNAIL_AREA_VISIBLE))
     return;
+  QRect thumbnailImageRect = o->rect((col < 0) ? PredefinedRect::CAMERA_ICON
+                                               : PredefinedRect::THUMBNAIL)
+                                 .translated(orig);
 
-  QRect thumbnailImageRect =
-      o->rect(PredefinedRect::THUMBNAIL).translated(orig);
-
-  // pallete thumbnail
+  // palette thumbnail
   if (column->getPaletteColumn()) {
     p.drawPixmap(thumbnailImageRect, iconPixmap);
     return;
@@ -923,99 +1289,155 @@ void ColumnArea::DrawHeader::drawThumbnail(QPixmap &iconPixmap) const {
   // All other thumbnails
   p.setPen(m_viewer->getTextColor());
 
-  // for zerary fx, display fxId here instead of thumbnail
-  TXshZeraryFxColumn *zColumn = dynamic_cast<TXshZeraryFxColumn *>(column);
-  if (zColumn) {
-    QFont lastfont = p.font();
-    QFont font("Verdana", 8);
-    p.setFont(font);
+  TXshLevelColumn *levelColumn = column->getLevelColumn();
+  TXshMeshColumn *meshColumn   = column->getMeshColumn();
+  TXshZeraryFxColumn *zColumn  = dynamic_cast<TXshZeraryFxColumn *>(column);
 
-    TFx *fx        = zColumn->getZeraryColumnFx()->getZeraryFx();
-    QString fxName = QString::fromStdWString(fx->getFxId());
-    p.drawText(thumbnailImageRect, Qt::TextWrapAnywhere | Qt::TextWordWrap,
-               fxName);
-    p.setFont(lastfont);
+  if (Preferences::instance()->getColumnIconLoadingPolicy() ==
+          Preferences::LoadOnDemand &&
+      ((levelColumn && !levelColumn->isIconVisible()) ||
+       (meshColumn && !meshColumn->isIconVisible()) ||
+       (zColumn && !zColumn->isIconVisible())) &&
+      col >= 0) {
+    // display nothing
   } else {
-    TXshLevelColumn *levelColumn = column->getLevelColumn();
-    TXshMeshColumn *meshColumn   = column->getMeshColumn();
-
-    if (Preferences::instance()->getColumnIconLoadingPolicy() ==
-            Preferences::LoadOnDemand &&
-        ((levelColumn && !levelColumn->isIconVisible()) ||
-         (meshColumn && !meshColumn->isIconVisible()))) {
-      // display nothing
-    } else {
-      if (!iconPixmap.isNull()) {
-        p.drawPixmap(thumbnailImageRect, iconPixmap);
-      }
-      // notify that the column icon is already shown
-      if (levelColumn)
-        levelColumn->setIconVisible(true);
-      else if (meshColumn)
-        meshColumn->setIconVisible(true);
+    if (!iconPixmap.isNull()) {
+      p.drawPixmap(thumbnailImageRect, iconPixmap);
     }
+    // notify that the column icon is already shown
+    if (levelColumn)
+      levelColumn->setIconVisible(true);
+    else if (meshColumn)
+      meshColumn->setIconVisible(true);
+    else if (zColumn)
+      zColumn->setIconVisible(true);
   }
 }
 
 void ColumnArea::DrawHeader::drawPegbarName() const {
-  if (col < 0 || isEmpty || !o->flag(PredefinedFlag::PEGBAR_NAME_VISIBLE))
-    return;
+  if (isEmpty || !o->flag(PredefinedFlag::PEGBAR_NAME_VISIBLE)) return;
+  // the camera column may have parent pegbar, but it is not displayed for now
+  if (col < 0) return;
 
   TStageObjectId columnId = m_viewer->getObjectId(col);
   TStageObjectId parentId = xsh->getStageObjectParent(columnId);
 
+  QString name;
+  if (xsh->getStageObject(parentId)->hasSpecifiedName())
+    name = QString::fromStdString(xsh->getStageObject(parentId)->getName());
+  else
+    name = ChangeObjectParent::getNameTr(parentId);
+
+  QString fontName = Preferences::instance()->getInterfaceFont();
+  if (fontName == "") {
+#ifdef _WIN32
+    fontName = "Arial";
+#else
+    fontName = "Helvetica";
+#endif
+  }
+  static QFont font(fontName, -1, QFont::Normal);
+  // set font size in pixel
+  font.setPixelSize(XSHEET_FONT_PX_SIZE);
+
+  int handleWidth    = 20;
+  std::string handle = xsh->getStageObject(columnId)->getParentHandle();
+  if (handle == "B") handleWidth = 0;  // Default handle
+
+  int width = QFontMetrics(font).horizontalAdvance(name);
+
+  while (width > o->rect(PredefinedRect::PEGBAR_NAME).width() - handleWidth) {
+    name.remove(-1, 1000);
+    width = QFontMetrics(font).horizontalAdvance(name);
+  }
+
   // pegbar name
   QRect pegbarnamerect = o->rect(PredefinedRect::PEGBAR_NAME).translated(orig);
-  p.setPen(m_viewer->getVerticalLineColor());
+  p.setPen(pixelAlignedPen(m_viewer->getVerticalLineColor(), 1, p.device()));
   if (o->flag(PredefinedFlag::PEGBAR_NAME_BORDER)) p.drawRect(pegbarnamerect);
 
-  if (column->getSoundColumn() || column->getSoundTextColumn() ||
-      column->getPaletteColumn())
-    return;
+  if (column->getSoundColumn() || column->getSoundTextColumn()) return;
+
+  if (Preferences::instance()->isParentColorsInXsheetColumnEnabled() &&
+      column->isPreviewVisible()) {
+    QColor parentColor = Qt::transparent;
+    if (parentId.isCamera()) {
+      bool isActive =
+          (parentId == xsh->getStageObjectTree()->getCurrentCameraId());
+      parentColor = isActive ? m_viewer->getActiveCameraColor()
+                             : m_viewer->getOtherCameraColor();
+    } else if (parentId.isPegbar()) {
+      parentColor = m_viewer->getPegColor();
+    } else if (parentId.isTable()) {
+      parentColor = m_viewer->getTableColor();
+    } else if (parentId.isColumn()) {
+      int columnIndex = parentId.getIndex();
+      QColor unused;
+      m_viewer->getColumnColor(parentColor, unused, columnIndex, xsh);
+    }
+    if (parentColor != Qt::transparent) {
+      QRect parentrect = pegbarnamerect;
+      parentrect.adjust(1, 1, 0, 0);
+      p.fillRect(parentrect, parentColor);
+    }
+  }
 
   p.setPen(m_viewer->getTextColor());
 
   p.drawText(pegbarnamerect.adjusted(3, 0, 0, 0),
-             Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
-             QString(parentId.toString().c_str()));
+             Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, name);
 }
 
 void ColumnArea::DrawHeader::drawParentHandleName() const {
   if (col < 0 || isEmpty ||
       !o->flag(PredefinedFlag::PARENT_HANDLE_NAME_VISIBILE) ||
-      column->getSoundColumn() || column->getSoundTextColumn() ||
-      column->getPaletteColumn())
+      column->getSoundColumn() || column->getSoundTextColumn())
     return;
 
   QRect parenthandleRect =
       o->rect(PredefinedRect::PARENT_HANDLE_NAME).translated(orig);
-  p.setPen(m_viewer->getVerticalLineColor());
+  p.setPen(Qt::yellow);  // m_viewer->getVerticalLineColor());
   if (o->flag(PredefinedFlag::PARENT_HANDLE_NAME_BORDER))
     p.drawRect(parenthandleRect);
 
   TStageObjectId columnId = m_viewer->getObjectId(col);
   TStageObjectId parentId = xsh->getStageObjectParent(columnId);
+  std::string handle      = xsh->getStageObject(columnId)->getParentHandle();
+  if (handle[0] == 'H' && handle.length() > 1) handle = handle.substr(1);
+
+  if (handle == "B") {  // Default handle
+    QPen pen = pixelAlignedPen(m_viewer->getVerticalLineColor(), 1, p.device());
+    pen.setStyle(Qt::PenStyle::DotLine);
+    p.setPen(pen);
+    int offset = parenthandleRect.x() + 2;
+    p.drawLine(offset, parenthandleRect.y(), offset, parenthandleRect.bottom());
+    return;
+  }
+
+  p.setPen(pixelAlignedPen(m_viewer->getVerticalLineColor(), 1, p.device()));
+  p.drawRect(parenthandleRect.adjusted(2, 0, 0, 0));
 
   p.setPen(m_viewer->getTextColor());
-
-  std::string handle = xsh->getStageObject(columnId)->getParentHandle();
-  if (handle[0] == 'H' && handle.length() > 1) handle = handle.substr(1);
-  if (parentId != TStageObjectId::TableId)
-    p.drawText(parenthandleRect,
-               Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine,
-               QString::fromStdString(handle));
+  p.drawText(parenthandleRect,
+             Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine,
+             QString::fromStdString(handle));
 }
 
 void ColumnArea::DrawHeader::drawFilterColor() const {
-  if (col < 0 || isEmpty || !column->getFilterColorId() ||
+  if (col < 0 || isEmpty || column->getColorFilterId() == 0 ||
       column->getSoundColumn() || column->getSoundTextColumn() ||
       column->getPaletteColumn())
     return;
 
+  TPixel32 filterColor = TApp::instance()
+                             ->getCurrentScene()
+                             ->getScene()
+                             ->getProperties()
+                             ->getColorFilterColor(column->getColorFilterId());
+
   QRect filterColorRect =
       o->rect(PredefinedRect::FILTER_COLOR).translated(orig);
-  p.drawPixmap(filterColorRect,
-               getColorChipIcon(column->getFilterColor()).pixmap(12, 12));
+  p.drawPixmap(filterColorRect, getColorChipIcon(filterColor).pixmap(12, 12));
 }
 
 void ColumnArea::DrawHeader::drawSoundIcon(bool isPlaying) const {
@@ -1100,11 +1522,7 @@ void ColumnArea::DrawHeader::drawVolumeControl(double volume) const {
 //=============================================================================
 // ColumnArea
 //-----------------------------------------------------------------------------
-#if QT_VERSION >= 0x050500
 ColumnArea::ColumnArea(XsheetViewer *parent, Qt::WindowFlags flags)
-#else
-ColumnArea::ColumnArea(XsheetViewer *parent, Qt::WFlags flags)
-#endif
     : QWidget(parent, flags)
     , m_viewer(parent)
     , m_pos(-1, -1)
@@ -1112,20 +1530,23 @@ ColumnArea::ColumnArea(XsheetViewer *parent, Qt::WFlags flags)
     , m_col(-1)
     , m_columnTransparencyPopup(0)
     , m_transparencyPopupTimer(0)
-    , m_isPanning(false) {
+    , m_isPanning(false)
+    , m_soundColumnPopup(0) {
   TXsheetHandle *xsheetHandle = TApp::instance()->getCurrentXsheet();
-#ifndef LINETEST
   TObjectHandle *objectHandle = TApp::instance()->getCurrentObject();
-  m_changeObjectParent        = new ChangeObjectParent(0);
+  m_changeObjectParent        = new ChangeObjectParent(m_viewer);
   m_changeObjectParent->setObjectHandle(objectHandle);
   m_changeObjectParent->setXsheetHandle(xsheetHandle);
   m_changeObjectParent->hide();
 
-  m_changeObjectHandle = new ChangeObjectHandle(0);
+  m_changeObjectHandle = new ChangeObjectHandle(m_viewer);
   m_changeObjectHandle->setObjectHandle(objectHandle);
   m_changeObjectHandle->setXsheetHandle(xsheetHandle);
   m_changeObjectHandle->hide();
-#else
+
+#ifdef LINETEST
+  // linetest had options around a motion path
+  // you could configure from the column header
   m_motionPathMenu = new MotionPathMenu(0);
 #endif
 
@@ -1145,7 +1566,8 @@ ColumnArea::ColumnArea(XsheetViewer *parent, Qt::WFlags flags)
 
   connect(actionGroup, SIGNAL(triggered(QAction *)), this,
           SLOT(onSubSampling(QAction *)));
-
+  connect(xsheetHandle, SIGNAL(xsheetCameraChange(int)), this,
+          SLOT(onXsheetCameraChange(int)));
   setMouseTracking(true);
 }
 
@@ -1175,17 +1597,17 @@ void ColumnArea::drawFoldedColumnHead(QPainter &p, int col) {
 
     p.setPen(m_viewer->getDarkLineColor());
     p.fillRect(x0, y0 + 1, rect.width(), 18,
-               QBrush(m_viewer->getDarkBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
     p.fillRect(x0, y0 + 17, 2, rect.height() - 34,
-               QBrush(m_viewer->getLightLightBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
     p.fillRect(x0 + 3, y0 + 20, 2, rect.height() - 36,
-               QBrush(m_viewer->getLightLightBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
     p.fillRect(x0 + 6, y0 + 17, 2, rect.height() - 34,
-               QBrush(m_viewer->getLightLightBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
 
-    p.setPen(m_viewer->getVerticalLineColor());
+    p.setPen(m_viewer->getFoldedColumnLineColor());
     p.drawLine(x0 - 1, y0 + 17, x0 - 1, rect.height());
-    p.setPen(m_viewer->getDarkLineColor());
+    p.setPen(m_viewer->getFoldedColumnLineColor());
     p.drawLine(x0 + 2, y0 + 17, x0 + 2, rect.height());
     p.drawLine(x0 + 5, y0 + 17, x0 + 5, rect.height());
     p.drawLine(x0, y0 + 17, x0 + 1, 17);
@@ -1211,19 +1633,19 @@ void ColumnArea::drawFoldedColumnHead(QPainter &p, int col) {
     x0 = 0;
     y0 = rect.topLeft().y() + 1;
 
-    p.setPen(m_viewer->getDarkLineColor());
+    p.setPen(m_viewer->getFoldedColumnLineColor());
     p.fillRect(x0 + 1, y0, 18, rect.height(),
-               QBrush(m_viewer->getDarkBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
     p.fillRect(x0 + 17, y0, rect.width() - 34, 2,
-               QBrush(m_viewer->getLightLightBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
     p.fillRect(x0 + 20, y0 + 3, rect.width() - 36, 2,
-               QBrush(m_viewer->getLightLightBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
     p.fillRect(x0 + 17, y0 + 6, rect.width() - 34, 2,
-               QBrush(m_viewer->getLightLightBGColor()));
+               QBrush(m_viewer->getFoldedColumnBGColor()));
 
-    p.setPen(m_viewer->getVerticalLineColor());
+    p.setPen(m_viewer->getFoldedColumnLineColor());
     p.drawLine(x0 + 17, y0 - 1, rect.width(), y0 - 1);
-    p.setPen(m_viewer->getDarkLineColor());
+    p.setPen(m_viewer->getFoldedColumnLineColor());
     p.drawLine(x0 + 17, y0 + 2, rect.width(), y0 + 2);
     p.drawLine(x0 + 17, y0 + 5, rect.width(), y0 + 5);
     p.drawLine(x0 + 17, y0, 17, y0 + 1);
@@ -1249,108 +1671,36 @@ void ColumnArea::drawFoldedColumnHead(QPainter &p, int col) {
 }
 
 void ColumnArea::drawLevelColumnHead(QPainter &p, int col) {
-  TColumnSelection *selection = m_viewer->getColumnSelection();
-  const Orientation *o        = m_viewer->orientation();
-
-  // Preparing painter
-  QString fontName = Preferences::instance()->getInterfaceFont();
-  if (fontName == "") {
-#ifdef _WIN32
-    fontName = "Arial";
-#else
-    fontName       = "Helvetica";
-#endif
-  }
-  static QFont font(fontName, -1, QFont::Normal);
-  font.setPixelSize(XSHEET_FONT_PX_SIZE);
-
-  p.setFont(font);
-  p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-
-  // Retrieve reference coordinates
-  int currentColumnIndex = m_viewer->getCurrentColumn();
-  int layerAxis          = m_viewer->columnToLayerAxis(col);
-
-  QPoint orig = m_viewer->positionToXY(CellPosition(0, col));
-  QRect rect  = o->rect(PredefinedRect::LAYER_HEADER).translated(orig);
-
-  TApp *app    = TApp::instance();
-  TXsheet *xsh = m_viewer->getXsheet();
-
-  TStageObjectId columnId        = m_viewer->getObjectId(col);
-  TStageObjectId currentColumnId = app->getCurrentObject()->getObjectId();
-  TStageObjectId parentId        = xsh->getStageObjectParent(columnId);
-
-  // Retrieve column properties
-  // Check if the column is empty
-  bool isEmpty       = col >= 0 && xsh->isColumnEmpty(col);
-  TXshColumn *column = col >= 0 ? xsh->getColumn(col) : 0;
-
-  bool isEditingSpline = app->getCurrentObject()->isSpline();
-
-  // check if the column is current
-  bool isCurrent = false;
-  if (currentColumnId == TStageObjectId::CameraId(0))  // CAMERA
-    isCurrent = col == -1;
-  else
-    isCurrent = m_viewer->getCurrentColumn() == col;
-
-  bool isSelected =
-      m_viewer->getColumnSelection()->isColumnSelected(col) && !isEditingSpline;
-  bool isCameraSelected = col == -1 && isCurrent && !isEditingSpline;
-
+  TXshColumn *column = col >= 0 ? m_viewer->getXsheet()->getColumn(col) : 0;
   // Draw column
   DrawHeader drawHeader(this, p, col);
   drawHeader.prepare();
   QColor columnColor, dragColor;
   drawHeader.levelColors(columnColor, dragColor);
   drawHeader.drawBaseFill(columnColor, dragColor);
-  drawHeader.drawEye();
-  drawHeader.drawPreviewToggle(column ? column->getOpacity() : 0);
+  if (Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled())
+    drawHeader.drawUnifiedViewToggle(column ? column->getOpacity() : 0);
+  else {
+    drawHeader.drawEye();
+    drawHeader.drawPreviewToggle(column ? column->getOpacity() : 0);
+  }
   drawHeader.drawLock();
-  drawHeader.drawConfig();
   drawHeader.drawColumnName();
   drawHeader.drawColumnNumber();
   QPixmap iconPixmap = getColumnIcon(col);
   drawHeader.drawThumbnail(iconPixmap);
+  drawHeader.drawFilterColor();
+  drawHeader.drawConfig();
   drawHeader.drawPegbarName();
   drawHeader.drawParentHandleName();
-  drawHeader.drawFilterColor();
 }
 
 //-----------------------------------------------------------------------------
 
 void ColumnArea::drawSoundColumnHead(QPainter &p, int col) {  // AREA
-  TColumnSelection *selection = m_viewer->getColumnSelection();
-  const Orientation *o        = m_viewer->orientation();
-
-  int x = m_viewer->columnToLayerAxis(col);
-
-  p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-  QString fontName = Preferences::instance()->getInterfaceFont();
-  if (fontName == "") {
-#ifdef _WIN32
-    fontName = "Arial";
-#else
-    fontName       = "Helvetica";
-#endif
-  }
-  static QFont font(fontName, -1, QFont::Normal);
-  font.setPixelSize(XSHEET_FONT_PX_SIZE);
-  p.setFont(font);
-
   TXsheet *xsh = m_viewer->getXsheet();
   TXshSoundColumn *sc =
       xsh->getColumn(col) ? xsh->getColumn(col)->getSoundColumn() : 0;
-
-  QPoint orig = m_viewer->positionToXY(CellPosition(0, col));
-  QRect rect  = m_viewer->orientation()
-                   ->rect(PredefinedRect::LAYER_HEADER)
-                   .translated(orig);
-
-  QPoint columnNamePos = orig + QPoint(12, o->cellHeight());
-
-  bool isCurrent = m_viewer->getCurrentColumn() == col;
 
   DrawHeader drawHeader(this, p, col);
   drawHeader.prepare();
@@ -1359,53 +1709,23 @@ void ColumnArea::drawSoundColumnHead(QPainter &p, int col) {  // AREA
   drawHeader.levelColors(columnColor, dragColor);
   drawHeader.drawBaseFill(columnColor, dragColor);
   drawHeader.drawEye();
-  drawHeader.drawPreviewToggle(255);
+  drawHeader.drawPreviewToggle(sc ? (troundp(255.0 * sc->getVolume())) : 0);
   drawHeader.drawLock();
   drawHeader.drawConfig();
   drawHeader.drawColumnName();
   drawHeader.drawColumnNumber();
   // Sound columns don't have an image. Passing in an image
-  // for arguement, but it will be ignored.
+  // for argument, but it will be ignored.
   static QPixmap iconignored;
   drawHeader.drawThumbnail(iconignored);
   drawHeader.drawPegbarName();
   drawHeader.drawParentHandleName();
-  drawHeader.drawFilterColor();
+  // drawHeader.drawFilterColor();
 }
 
 //-----------------------------------------------------------------------------
 
 void ColumnArea::drawPaletteColumnHead(QPainter &p, int col) {  // AREA
-  TColumnSelection *selection = m_viewer->getColumnSelection();
-  const Orientation *o        = m_viewer->orientation();
-
-  QPoint orig = m_viewer->positionToXY(CellPosition(0, max(col, 0)));
-
-  QString fontName = Preferences::instance()->getInterfaceFont();
-  if (fontName == "") {
-#ifdef _WIN32
-    fontName = "Arial";
-#else
-    fontName       = "Helvetica";
-#endif
-  }
-  static QFont font(fontName, -1, QFont::Normal);
-  font.setPixelSize(XSHEET_FONT_PX_SIZE);
-
-  p.setFont(font);
-  p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-
-  int currentColumnIndex = m_viewer->getCurrentColumn();
-  int x                  = m_viewer->columnToLayerAxis(col);
-
-  QRect rect(x, 0, o->cellWidth(), height());
-
-  TXsheet *xsh = m_viewer->getXsheet();
-
-  bool isEmpty = false;
-  if (col >= 0)  // Verifico se la colonna e' vuota
-    isEmpty = xsh->isColumnEmpty(col);
-
   DrawHeader drawHeader(this, p, col);
   drawHeader.prepare();
   QColor columnColor, dragColor;
@@ -1421,7 +1741,7 @@ void ColumnArea::drawPaletteColumnHead(QPainter &p, int col) {  // AREA
   drawHeader.drawThumbnail(iconPixmap);
   drawHeader.drawPegbarName();
   drawHeader.drawParentHandleName();
-  drawHeader.drawFilterColor();
+  // drawHeader.drawFilterColor();
 }
 
 //-----------------------------------------------------------------------------
@@ -1438,7 +1758,7 @@ void ColumnArea::drawSoundTextColumnHead(QPainter &p, int col) {  // AREA
 #ifdef _WIN32
     fontName = "Arial";
 #else
-    fontName       = "Helvetica";
+    fontName = "Helvetica";
 #endif
   }
   static QFont font(fontName, -1, QFont::Normal);
@@ -1473,11 +1793,11 @@ void ColumnArea::drawSoundTextColumnHead(QPainter &p, int col) {  // AREA
   drawHeader.drawConfig();
   drawHeader.drawColumnName();
   drawHeader.drawColumnNumber();
-  static QPixmap iconPixmap(svgToPixmap(":Resources/magpie.svg"));
+  static QPixmap iconPixmap(svgToPixmap(getIconPath("notelevel")));
   drawHeader.drawThumbnail(iconPixmap);
   drawHeader.drawPegbarName();
   drawHeader.drawParentHandleName();
-  drawHeader.drawFilterColor();
+  // drawHeader.drawFilterColor();
 }
 
 //-----------------------------------------------------------------------------
@@ -1486,9 +1806,13 @@ QPixmap ColumnArea::getColumnIcon(int columnIndex) {
   const Orientation *o = m_viewer->orientation();
 
   if (columnIndex == -1) {  // Indice colonna = -1 -> CAMERA
-    TApp *app             = TApp::instance();
-    static QPixmap camera = QPixmap(":Resources/camera.png");
-    return camera;
+    if (o->isVerticalTimeline()) {
+      static QPixmap camera = svgToPixmap(":Resources/camera_small.svg");
+      return camera;
+    } else {
+      static QPixmap camera = svgToPixmap(":Resources/camera.svg");
+      return camera;
+    }
   }
   TXsheet *xsh = m_viewer->getXsheet();
   if (!xsh) return QPixmap();
@@ -1501,21 +1825,26 @@ QPixmap ColumnArea::getColumnIcon(int columnIndex) {
   if (!xl)
     return QPixmap();
   else {
-    bool onDemand = false;
+    TXshColumn *column          = xsh->getColumn(columnIndex);
+    TXshZeraryFxColumn *zColumn = dynamic_cast<TXshZeraryFxColumn *>(column);
+    bool onDemand               = false;
     if (Preferences::instance()->getColumnIconLoadingPolicy() ==
         Preferences::LoadOnDemand) {
       onDemand = m_viewer->getCurrentColumn() != columnIndex;
       if (!onDemand) {
-        TXshColumn *column           = xsh->getColumn(columnIndex);
         TXshLevelColumn *levelColumn = column->getLevelColumn();
         TXshMeshColumn *meshColumn   = column->getMeshColumn();
         if ((levelColumn && !levelColumn->isIconVisible()) ||
-            (meshColumn && !meshColumn->isIconVisible()))
+            (meshColumn && !meshColumn->isIconVisible()) ||
+            (zColumn && !zColumn->isIconVisible()))
           return QPixmap();
       }
     }
     QPixmap icon =
-        IconGenerator::instance()->getIcon(xl, cell.m_frameId, false, onDemand);
+        zColumn ? FxIconPixmapManager::instance()->getFxIconPm(
+                      zColumn->getZeraryColumnFx()->getZeraryFx()->getFxType())
+                : IconGenerator::instance()->getIcon(xl, cell.m_frameId, false,
+                                                     onDemand);
     QRect thumbnailImageRect = o->rect(PredefinedRect::THUMBNAIL);
     if (thumbnailImageRect.isEmpty()) return QPixmap();
     return scalePixmapKeepingAspectRatio(icon, thumbnailImageRect.size());
@@ -1536,8 +1865,7 @@ void ColumnArea::paintEvent(QPaintEvent *event) {  // AREA
   c0 = cellRange.from().layer();
   c1 = cellRange.to().layer();
   if (!m_viewer->orientation()->isVerticalTimeline()) {
-    int colCount = qMax(1, xsh->getColumnCount());
-    c1           = qMin(c1, colCount - 1);
+    c1 = std::min(c1, xsh->getColumnCount());
   }
 
   ColumnFan *columnFan = xsh->getColumnFan(m_viewer->orientation());
@@ -1546,7 +1874,7 @@ void ColumnArea::paintEvent(QPaintEvent *event) {  // AREA
     // draw column fan (collapsed columns)
     if (!columnFan->isActive(col)) {
       drawFoldedColumnHead(p, col);
-    } else if (col >= 0) {
+    } else {
       TXshColumn *column = m_viewer->getXsheet()->getColumn(col);
 
       int colType = (column && !column->isEmpty()) ? column->getColumnType()
@@ -1563,28 +1891,65 @@ void ColumnArea::paintEvent(QPaintEvent *event) {  // AREA
         drawSoundTextColumnHead(p, col);
         break;
       default:
-        drawLevelColumnHead(p, col);
+        drawLevelColumnHead(p, col);  // camera column is also painted here
         break;
       }
     }
   }
 
-  p.setPen(grey150);
+  p.setPen(m_viewer->getVerticalLineHeadColor());
   p.setBrush(Qt::NoBrush);
   if (m_viewer->orientation()->isVerticalTimeline())
-    p.drawRect(toBeUpdated.adjusted(0, 0, -1, -3));
+    p.drawRect(toBeUpdated.adjusted(-1, 0, -1, -3));
   else
-    p.drawRect(toBeUpdated.adjusted(0, 0, -3, -1));
+    p.drawRect(toBeUpdated.adjusted(0, 0, -2, -1));
+
+  drawCurrentColumnFocus(p, m_viewer->getCurrentColumn());
 
   if (getDragTool()) getDragTool()->drawColumnsArea(p);
+}
+
+void ColumnArea::drawCurrentColumnFocus(QPainter &p, int col) {
+  const Orientation *o = m_viewer->orientation();
+  TXsheet *xsh         = m_viewer->getXsheet();
+  if (!xsh || (col >= 0 && !xsh->getColumnFan(o)->isActive(col))) return;
+
+  QPoint origin = m_viewer->positionToXY(CellPosition(0, col));
+  QRect rect    = o->rect((col < 0) ? PredefinedRect::CAMERA_LAYER_NAME
+                                    : PredefinedRect::LAYER_NAME)
+                   .translated(origin);
+  if (rect.isEmpty()) return;
+
+  QColor color = m_viewer->getColumnFocusColor();
+  if (color.alpha() == 0) return;
+  // 2px frame inside rect, drawn as 1px lines with the same kind of pen as the
+  // header separators around it, so that at fractional ratios it is
+  // rasterized like them and meets them without gaps or overlaps.
+  // drawRect() is not used: with a 1px pen it spills one pixel past the
+  // right and bottom edges. The vertical sides stop at the horizontal ones so
+  // corners are not drawn twice when the color is translucent.
+  const int w = 2;
+  p.save();
+  p.setRenderHint(QPainter::Antialiasing, false);
+  p.setPen(color);  // default 1px pen, as used for the separators
+  for (int i = 0; i < w; ++i) {
+    p.drawLine(rect.left(), rect.top() + i, rect.right(), rect.top() + i);
+    p.drawLine(rect.left(), rect.bottom() - i, rect.right(), rect.bottom() - i);
+    p.drawLine(rect.left() + i, rect.top() + w, rect.left() + i,
+               rect.bottom() - w);
+    p.drawLine(rect.right() - i, rect.top() + w, rect.right() - i,
+               rect.bottom() - w);
+  }
+  p.restore();
 }
 
 //-----------------------------------------------------------------------------
 using namespace DVGui;
 
-ColumnTransparencyPopup::ColumnTransparencyPopup(QWidget *parent)
-    : QWidget(parent, Qt::Popup) {
-  setFixedWidth(8 + 30 + 8 + 100 + 8 + 8 + 8 + 7);
+ColumnTransparencyPopup::ColumnTransparencyPopup(XsheetViewer *viewer,
+                                                 QWidget *parent)
+    : QWidget(parent, Qt::Popup), m_viewer(viewer), m_lockBtn(nullptr) {
+  setFixedWidth(8 + 78 + 8 + 100 + 8 + 8 + 8 + 7);
 
   m_slider = new QSlider(Qt::Horizontal, this);
   m_slider->setMinimum(1);
@@ -1599,53 +1964,79 @@ m_value->setFixedWidth(30);
 static QFont font("Helvetica", 7, QFont::Normal);
 m_value->setFont(font);*/
 
+  // contents of the combo box will be updated in setColumn
   m_filterColorCombo = new QComboBox(this);
-  for (int f = 0; f < (int)TXshColumn::FilterAmount; f++) {
-    QPair<QString, TPixel32> info =
-        TXshColumn::getFilterInfo((TXshColumn::FilterColor)f);
-    if ((TXshColumn::FilterColor)f == TXshColumn::FilterNone)
-      m_filterColorCombo->addItem(info.first, f);
-    else
-      m_filterColorCombo->addItem(getColorChipIcon(info.second), info.first, f);
+
+  // Lock button is moved in the popup for Minimum layout
+  QPushButton *lockExtraBtn = nullptr;
+  if (m_viewer->getXsheetLayout() == "Minimum") {
+    m_lockBtn = new QPushButton(tr("Lock Column"), this);
+    m_lockBtn->setCheckable(true);
+    m_lockBtn->setIcon(createLockIcon(m_viewer));
+    lockExtraBtn = new QPushButton(this);
+    QMenu *menu  = new QMenu();
+    menu->setObjectName("xsheetColumnAreaMenu_Lock");
+    CommandManager *cmdManager = CommandManager::instance();
+    menu->addAction(cmdManager->getAction("MI_LockThisColumnOnly"));
+    menu->addAction(cmdManager->getAction("MI_LockSelectedColumns"));
+    menu->addAction(cmdManager->getAction("MI_LockAllColumns"));
+    menu->addAction(cmdManager->getAction("MI_UnlockSelectedColumns"));
+    menu->addAction(cmdManager->getAction("MI_UnlockAllColumns"));
+    menu->addAction(cmdManager->getAction("MI_ToggleColumnLocks"));
+    lockExtraBtn->setMenu(menu);
+    lockExtraBtn->setFixedSize(20, 20);
   }
 
-  QLabel *filterLabel = new QLabel(tr("Filter:"), this);
-
-  QVBoxLayout *mainLayout = new QVBoxLayout();
-  mainLayout->setMargin(3);
-  mainLayout->setSpacing(3);
+  QGridLayout *mainLayout = new QGridLayout();
+  mainLayout->setContentsMargins(3, 3, 3, 3);
+  mainLayout->setHorizontalSpacing(6);
+  mainLayout->setVerticalSpacing(6);
   {
+    mainLayout->addWidget(new QLabel(tr("Opacity:"), this), 0, 0,
+                          Qt::AlignRight | Qt::AlignVCenter);
     QHBoxLayout *hlayout = new QHBoxLayout;
-    // hlayout->setContentsMargins(0, 3, 0, 3);
-    hlayout->setMargin(0);
+    hlayout->setContentsMargins(0, 0, 0, 0);
     hlayout->setSpacing(3);
-    hlayout->addWidget(m_slider);
-    hlayout->addWidget(m_value);
-    hlayout->addWidget(new QLabel("%"));
-    mainLayout->addLayout(hlayout, 0);
-
-    QHBoxLayout *filterColorLay = new QHBoxLayout();
-    filterColorLay->setMargin(0);
-    filterColorLay->setSpacing(2);
     {
-      filterColorLay->addWidget(filterLabel, 0);
-      filterColorLay->addWidget(m_filterColorCombo, 1);
+      hlayout->addWidget(m_slider);
+      hlayout->addWidget(m_value);
+      hlayout->addWidget(new QLabel("%"));
     }
-    mainLayout->addLayout(filterColorLay, 0);
+    mainLayout->addLayout(hlayout, 0, 1);
+
+    mainLayout->addWidget(new QLabel(tr("Filter:"), this), 1, 0,
+                          Qt::AlignRight | Qt::AlignVCenter);
+    mainLayout->addWidget(m_filterColorCombo, 1, 1,
+                          Qt::AlignLeft | Qt::AlignVCenter);
+
+    if (m_lockBtn) {
+      QHBoxLayout *lockLay = new QHBoxLayout();
+      lockLay->setContentsMargins(0, 0, 0, 0);
+      lockLay->setSpacing(3);
+      {
+        lockLay->addWidget(m_lockBtn, 0);
+        lockLay->addWidget(lockExtraBtn, 0);
+      }
+      mainLayout->addLayout(lockLay, 2, 1, Qt::AlignLeft | Qt::AlignVCenter);
+    }
   }
   setLayout(mainLayout);
 
   bool ret = connect(m_slider, SIGNAL(sliderReleased()), this,
                      SLOT(onSliderReleased()));
-  ret = ret && connect(m_slider, SIGNAL(sliderMoved(int)), this,
-                       SLOT(onSliderChange(int)));
-  ret = ret && connect(m_slider, SIGNAL(valueChanged(int)), this,
-                       SLOT(onSliderValueChanged(int)));
-  ret = ret && connect(m_value, SIGNAL(textChanged(const QString &)), this,
-                       SLOT(onValueChanged(const QString &)));
+  ret      = ret && connect(m_slider, SIGNAL(sliderMoved(int)), this,
+                            SLOT(onSliderChange(int)));
+  ret      = ret && connect(m_slider, SIGNAL(valueChanged(int)), this,
+                            SLOT(onSliderValueChanged(int)));
+  ret      = ret && connect(m_value, SIGNAL(textChanged(const QString &)), this,
+                            SLOT(onValueChanged(const QString &)));
 
   ret = ret && connect(m_filterColorCombo, SIGNAL(activated(int)), this,
-                       SLOT(onFilterColorChanged(int)));
+                       SLOT(onFilterColorChanged()));
+  if (m_lockBtn)
+    ret = ret && connect(m_lockBtn, SIGNAL(clicked(bool)), this,
+                         SLOT(onLockButtonClicked(bool)));
+
   assert(ret);
 }
 
@@ -1686,9 +2077,22 @@ void ColumnTransparencyPopup::onValueChanged(const QString &str) {
 }
 
 //----------------------------------------------------------------
+// TODO : UNDO
+void ColumnTransparencyPopup::onFilterColorChanged() {
+  int id = m_filterColorCombo->currentData().toInt();
+  if (m_column->getColorFilterId() == id) return;
+  m_column->setColorFilterId(id);
+  TApp::instance()->getCurrentScene()->notifySceneChanged();
+  TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+  ((ColumnArea *)parent())->update();
+}
 
-void ColumnTransparencyPopup::onFilterColorChanged(int id) {
-  m_column->setFilterColorId((TXshColumn::FilterColor)id);
+//----------------------------------------------------------------
+
+void ColumnTransparencyPopup::onLockButtonClicked(bool on) {
+  assert(m_lockBtn);
+  if (!m_lockBtn) return;
+  m_column->lock(on);
   TApp::instance()->getCurrentScene()->notifySceneChanged();
   TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
   ((ColumnArea *)parent())->update();
@@ -1706,7 +2110,27 @@ void ColumnTransparencyPopup::setColumn(TXshColumn *column) {
   connect(m_value, SIGNAL(textChanged(const QString &)), this,
           SLOT(onValueChanged(const QString &)));
 
-  m_filterColorCombo->setCurrentIndex(m_column->getFilterColorId());
+  m_filterColorCombo->clear();
+  // initialize color filter combo box
+  QList<TSceneProperties::ColorFilter> filters = TApp::instance()
+                                                     ->getCurrentScene()
+                                                     ->getScene()
+                                                     ->getProperties()
+                                                     ->getColorFilters();
+
+  for (int f = 0; f < filters.size(); f++) {
+    TSceneProperties::ColorFilter filter = filters.at(f);
+    if (f == 0)
+      m_filterColorCombo->addItem(filter.name, f);
+    else if (!filter.name.isEmpty())
+      m_filterColorCombo->addItem(getColorChipIcon(filter.color), filter.name,
+                                  f);
+  }
+
+  m_filterColorCombo->setCurrentIndex(
+      m_filterColorCombo->findData(m_column->getColorFilterId()));
+
+  if (m_lockBtn) m_lockBtn->setChecked(m_column->isLocked());
 }
 
 /*void ColumnTransparencyPopup::mouseMoveEvent ( QMouseEvent * e )
@@ -1721,6 +2145,106 @@ void ColumnTransparencyPopup::mouseReleaseEvent(QMouseEvent *e) {
 }
 
 //------------------------------------------------------------------------------
+
+SoundColumnPopup::SoundColumnPopup(QWidget *parent)
+    : QWidget(parent, Qt::Popup) {
+  setFixedWidth(8 + 78 + 8 + 100 + 8 + 8 + 8 + 7);
+
+  m_slider = new QSlider(Qt::Horizontal, this);
+  m_slider->setMinimum(0);
+  m_slider->setMaximum(100);
+  m_slider->setFixedHeight(14);
+  m_slider->setFixedWidth(100);
+
+  m_value = new DVGui::IntLineEdit(this, 1, 1, 100);
+
+  QLabel *sliderLabel = new QLabel(tr("Volume:"), this);
+
+  QVBoxLayout *mainLayout = new QVBoxLayout();
+  mainLayout->setContentsMargins(3, 3, 3, 3);
+  mainLayout->setSpacing(3);
+  {
+    QHBoxLayout *hlayout = new QHBoxLayout;
+    // hlayout->setContentsMargins(0, 3, 0, 3);
+    hlayout->setContentsMargins(0, 0, 0, 0);
+    hlayout->setSpacing(3);
+    hlayout->addWidget(sliderLabel, 0);
+    hlayout->addWidget(m_slider);
+    hlayout->addWidget(m_value);
+    hlayout->addWidget(new QLabel("%"));
+    mainLayout->addLayout(hlayout, 0);
+  }
+  setLayout(mainLayout);
+
+  bool ret = connect(m_slider, SIGNAL(sliderReleased()), this,
+                     SLOT(onSliderReleased()));
+  ret      = ret && connect(m_slider, SIGNAL(sliderMoved(int)), this,
+                            SLOT(onSliderChange(int)));
+  ret      = ret && connect(m_slider, SIGNAL(valueChanged(int)), this,
+                            SLOT(onSliderValueChanged(int)));
+  ret      = ret && connect(m_value, SIGNAL(textChanged(const QString &)), this,
+                            SLOT(onValueChanged(const QString &)));
+  assert(ret);
+}
+
+//----------------------------------------------------------------
+
+void SoundColumnPopup::onSliderValueChanged(int val) {
+  if (m_slider->isSliderDown()) return;
+  m_value->setText(QString::number(val));
+  onSliderReleased();
+}
+
+void SoundColumnPopup::onSliderReleased() {
+  int val = m_slider->value();
+  m_column->getSoundColumn()->setVolume(((double)val / 100.0));
+  TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
+  TApp::instance()->getCurrentScene()->notifySceneChanged();
+  TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+  ((ColumnArea *)parent())->update();
+}
+
+//-----------------------------------------------------------------------
+
+void SoundColumnPopup::onSliderChange(int val) {
+  disconnect(m_value, SIGNAL(textChanged(const QString &)), 0, 0);
+  m_value->setText(QString::number(val));
+  connect(m_value, SIGNAL(textChanged(const QString &)), this,
+          SLOT(onValueChanged(const QString &)));
+}
+
+//----------------------------------------------------------------
+
+void SoundColumnPopup::onValueChanged(const QString &str) {
+  int val = str.toInt();
+  m_slider->setValue(val);
+  m_column->getSoundColumn()->setVolume(((double)val / 100.0));
+
+  TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
+  TApp::instance()->getCurrentScene()->notifySceneChanged();
+  TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+  ((ColumnArea *)parent())->update();
+}
+
+//----------------------------------------------------------------
+
+void SoundColumnPopup::setColumn(TXshColumn *column) {
+  m_column = column;
+  assert(m_column);
+  double volume = m_column->getSoundColumn()->getVolume();
+  int val       = (int)troundp(100.0 * volume);
+  m_slider->setValue(val);
+  disconnect(m_value, SIGNAL(textChanged(const QString &)), 0, 0);
+  m_value->setText(QString::number(val));
+  connect(m_value, SIGNAL(textChanged(const QString &)), this,
+          SLOT(onValueChanged(const QString &)));
+}
+
+void SoundColumnPopup::mouseReleaseEvent(QMouseEvent *e) {
+  // hide();
+}
+
+//----------------------------------------------------------------
 
 void ColumnArea::openTransparencyPopup() {
   if (m_transparencyPopupTimer) m_transparencyPopupTimer->stop();
@@ -1739,12 +2263,85 @@ void ColumnArea::openTransparencyPopup() {
   m_columnTransparencyPopup->show();
 }
 
+void ColumnArea::openSoundColumnPopup() {
+  if (m_col < 0) return;
+  TXshColumn *column = m_viewer->getXsheet()->getColumn(m_col);
+  if (!column || column->isEmpty()) return;
+
+  if (!column->isCamstandVisible()) {
+    column->setCamstandVisible(true);
+    TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
+    TApp::instance()->getCurrentScene()->notifySceneChanged();
+    TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
+    update();
+  }
+
+  m_soundColumnPopup->setColumn(column);
+  m_soundColumnPopup->show();
+}
+
+void ColumnArea::openCameraColumnPopup(QPoint pos) {
+  QMenu menu(this);
+
+  TXsheet *xsh           = TApp::instance()->getCurrentXsheet()->getXsheet();
+  TStageObjectTree *tree = xsh->getStageObjectTree();
+  int i, objCount = tree->getStageObjectCount();
+  for (i = 0; i < objCount; i++) {
+    TStageObject *obj = tree->getStageObject(i);
+    if (!obj || !obj->getId().isCamera()) continue;
+    TStageObjectId objId = obj->getId();
+    std::string objName  = obj->getName();
+    QAction *action      = new QAction(QString::fromStdString(objName), this);
+    action->setData(objId.getIndex());
+    connect(action, SIGNAL(triggered()), this,
+            SLOT(onCameraColumnChangedTriggered()));
+    menu.addAction(action);
+  }
+  // Lock button is moved in this menu for Minimum layout
+  if (m_viewer->getXsheetLayout() == "Minimum") {
+    menu.addSeparator();
+    bool isLocked = m_viewer->getXsheet()->getColumn(-1)->isLocked();
+    QAction *lockAction =
+        new QAction((isLocked) ? tr("Unlock") : tr("Lock"), this);
+    lockAction->setCheckable(true);
+    lockAction->setChecked(isLocked);
+    lockAction->setIcon(createLockIcon(m_viewer));
+    menu.addAction(lockAction);
+    connect(lockAction, SIGNAL(toggled(bool)), this,
+            SLOT(onCameraColumnLockToggled(bool)));
+  }
+
+  menu.exec(pos);
+}
+
+void ColumnArea::onCameraColumnChangedTriggered() {
+  int newIndex = qobject_cast<QAction *>(sender())->data().toInt();
+  onXsheetCameraChange(newIndex);
+}
+
+void ColumnArea::onCameraColumnLockToggled(bool lock) {
+  m_viewer->getXsheet()->getColumn(-1)->lock(lock);
+}
+
+//----------------------------------------------------------------
+
+void ColumnArea::onXsheetCameraChange(int newIndex) {
+  int oldIndex = m_viewer->getXsheet()->getCameraColumnIndex();
+  if (newIndex == oldIndex) return;
+
+  TXsheetHandle *xsheetHandle = TApp::instance()->getCurrentXsheet();
+
+  CameraColumnSwitchUndo *undo =
+      new CameraColumnSwitchUndo(oldIndex, newIndex, xsheetHandle);
+  undo->redo();
+  TUndoManager::manager()->add(undo);
+}
+
 //----------------------------------------------------------------
 
 void ColumnArea::startTransparencyPopupTimer(QMouseEvent *e) {  // AREA
   if (!m_columnTransparencyPopup)
-    m_columnTransparencyPopup = new ColumnTransparencyPopup(
-        this);  // Qt::ToolTip|Qt::MSWindowsFixedSizeDialogHint);//Qt::MSWindowsFixedSizeDialogHint|Qt::Tool);
+    m_columnTransparencyPopup = new ColumnTransparencyPopup(m_viewer, this);
 
   m_columnTransparencyPopup->move(e->globalPos().x(), e->globalPos().y());
 
@@ -1765,6 +2362,8 @@ void ColumnArea::mousePressEvent(QMouseEvent *event) {
   const Orientation *o = m_viewer->orientation();
 
   m_doOnRelease = 0;
+  m_doOnMove    = 0;
+
   m_viewer->setQtModifiers(event->modifiers());
   assert(getDragTool() == 0);
 
@@ -1775,27 +2374,18 @@ void ColumnArea::mousePressEvent(QMouseEvent *event) {
     TXsheet *xsh   = m_viewer->getXsheet();
     ColumnFan *fan = xsh->getColumnFan(o);
     m_col          = m_viewer->xyToPosition(event->pos()).layer();
-    // do nothing for the camera column
-    if (m_col < 0)  // CAMERA
-    {
-      TApp::instance()->getCurrentSelection()->getSelection()->makeNotCurrent();
-      m_viewer->getColumnSelection()->selectNone();
-    }
     // when clicking the column fan
-    else if (m_col >= 0 && !fan->isActive(m_col))  // column Fan
+    if (!fan->isActive(m_col))  // column Fan
     {
       for (auto o : Orientations::all()) {
         fan = xsh->getColumnFan(o);
-        for (int i = m_col; i >= 0 && !fan->isActive(i); i--) fan->activate(i);
+        for (int i = m_col; !fan->isActive(i); i--) fan->activate(i);
       }
 
       TApp::instance()->getCurrentScene()->setDirtyFlag(true);
       TApp::instance()->getCurrentXsheet()->notifyXsheetChanged();
       return;
     }
-    // set the clicked column to current
-    else
-      m_viewer->setCurrentColumn(m_col);
 
     TXshColumn *column = xsh->getColumn(m_col);
     bool isEmpty       = !column || column->isEmpty();
@@ -1809,7 +2399,51 @@ void ColumnArea::mousePressEvent(QMouseEvent *event) {
     // QPoint mouseInCell(x, y);
     int x = mouseInCell.x(), y = mouseInCell.y();
 
-    if (!isEmpty && m_col >= 0) {
+    // don't make column current when click on some of its toggle buttons
+    bool needMakeColumnCurrent = true;
+    if (o->rect(PredefinedRect::LOCK_AREA).contains(mouseInCell) ||
+        o->rect(PredefinedRect::CONFIG_AREA).contains(mouseInCell))
+      needMakeColumnCurrent = false;
+    if (Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled()) {
+      if (o->rect(PredefinedRect::UNIFIEDVIEW_LAYER_AREA).contains(mouseInCell))
+        needMakeColumnCurrent = false;
+    } else {
+      if (o->rect(PredefinedRect::EYE_AREA).contains(mouseInCell) ||
+          o->rect(PredefinedRect::PREVIEW_LAYER_AREA).contains(mouseInCell))
+        needMakeColumnCurrent = false;
+    }
+
+    // set the clicked column to current
+    if (needMakeColumnCurrent) m_viewer->setCurrentColumn(m_col);
+
+    // clicking on the camera column
+    if (m_col < 0) {
+      // lock button
+      if (o->rect(PredefinedRect::CAMERA_LOCK_AREA).contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
+        if (isCtrlPressed)
+          m_doOnRelease = ToggleAllLock;
+        else {
+          m_doOnRelease = isCtrlPressed ? ToggleAllLock : 0;
+          column->lock(!column->isLocked());
+        }
+      }
+      // config button
+      else if (o->rect(PredefinedRect::CAMERA_CONFIG_AREA)
+                   .contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
+        m_doOnRelease = OpenSettings;
+      }
+      // clicking another area means column selection
+      else {
+        if (m_viewer->getColumnSelection()->isColumnSelected(m_col) &&
+            event->button() == Qt::RightButton)
+          return;
+        setDragTool(XsheetGUI::DragTool::makeColumnSelectionTool(m_viewer));
+      }
+    }
+    // clicking on the normal columns
+    else if (!isEmpty) {
       // grabbing the left side of the column enables column move
       if (o->rect(PredefinedRect::DRAG_LAYER).contains(mouseInCell) ||
           (!o->flag(PredefinedFlag::DRAG_LAYER_VISIBLE)  // If dragbar hidden,
@@ -1820,44 +2454,85 @@ void ColumnArea::mousePressEvent(QMouseEvent *event) {
         setDragTool(XsheetGUI::DragTool::makeColumnMoveTool(m_viewer));
       }
       // lock button
-      else if (o->rect(PredefinedRect::LOCK_AREA).contains(mouseInCell) &&
-               event->button() == Qt::LeftButton) {
-        m_doOnRelease = isCtrlPressed ? ToggleAllLock : ToggleLock;
+      else if (o->rect(PredefinedRect::LOCK_AREA).contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
+        if (isCtrlPressed)
+          m_doOnRelease = ToggleAllLock;
+        else {
+          m_doOnMove = column->isLocked() ? ToggleOffLock : ToggleOnLock;
+          column->lock(!column->isLocked());
+        }
       }
-      // preview button
-      else if (o->rect(PredefinedRect::EYE_AREA).contains(mouseInCell) &&
-               event->button() == Qt::LeftButton) {
+      // unified view button
+      else if (Preferences::instance()
+                   ->isUnifyColumnVisibilityTogglesEnabled() &&
+               o->rect(PredefinedRect::UNIFIEDVIEW_LAYER_AREA)
+                   .contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
         if (column->getSoundTextColumn()) {
           // do nothing
         } else {
-          m_doOnRelease =
-              isCtrlPressed ? ToggleAllPreviewVisible : TogglePreviewVisible;
+          // sync eye button on release
+          if (isCtrlPressed)
+            m_doOnRelease = isCtrlPressed ? ToggleAllTransparency : 0;
+          else {
+            m_doOnMove = column->isCamstandVisible() ? ToggleOffTransparency
+                                                     : ToggleOnTransparency;
+            column->setCamstandVisible(!column->isCamstandVisible());
+          }
+          if (!o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE) &&
+              !column->getSoundColumn())
+            startTransparencyPopupTimer(event);
+        }
+      }
+      // separated view - preview button
+      else if (!Preferences::instance()
+                    ->isUnifyColumnVisibilityTogglesEnabled() &&
+               o->rect(PredefinedRect::EYE_AREA).contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
+        if (column->getSoundTextColumn()) {
+          // do nothing
+        } else {
+          if (isCtrlPressed)
+            m_doOnRelease = ToggleAllPreviewVisible;
+          else {
+            m_doOnMove = column->isPreviewVisible() ? ToggleOffPreviewVisible
+                                                    : ToggleOnPreviewVisible;
+            column->setPreviewVisible(!column->isPreviewVisible());
+          }
           if (column->getSoundColumn())
             TApp::instance()->getCurrentXsheet()->notifyXsheetSoundChanged();
         }
       }
-      // camstand button
-      else if (o->rect(PredefinedRect::PREVIEW_LAYER_AREA)
-                   .contains(mouseInCell) &&
-               event->button() == Qt::LeftButton) {
+      // separated view - camstand button
+      else if (!Preferences::instance()
+                    ->isUnifyColumnVisibilityTogglesEnabled() &&
+               o->rect(PredefinedRect::PREVIEW_LAYER_AREA)
+                   .contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
         if (column->getPaletteColumn() || column->getSoundTextColumn()) {
           // do nothing
         } else {
-          m_doOnRelease =
-              isCtrlPressed ? ToggleAllTransparency : ToggleTransparency;
+          if (isCtrlPressed)
+            m_doOnRelease = ToggleAllTransparency;
+          else {
+            m_doOnMove = column->isCamstandVisible() ? ToggleOffTransparency
+                                                     : ToggleOnTransparency;
+            column->setCamstandVisible(!column->isCamstandVisible());
+          }
           if (!o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE) &&
               !column->getSoundColumn())
             startTransparencyPopupTimer(event);
         }
       }
       // config button
-      else if (o->rect(PredefinedRect::CONFIG_AREA).contains(mouseInCell) &&
-               event->button() == Qt::LeftButton) {
+      else if (o->rect(PredefinedRect::CONFIG_AREA).contains(mouseInCell)) {
+        if (event->button() != Qt::LeftButton) return;
         TXshZeraryFxColumn *zColumn =
             dynamic_cast<TXshZeraryFxColumn *>(column);
 
-        if (zColumn || column->getSoundColumn() || column->getPaletteColumn() ||
-            column->getSoundTextColumn()) {
+        if (column && (zColumn || column->getPaletteColumn() ||
+                       column->getSoundTextColumn())) {
           // do nothing
         } else
           m_doOnRelease = OpenSettings;
@@ -1880,49 +2555,82 @@ void ColumnArea::mousePressEvent(QMouseEvent *event) {
               TSoundTrackP sTrack = s->getCurrentPlaySoundTruck();
               interval            = sTrack->getDuration() * 1000 + 300;
             }
-            if (s->isPlaying() && interval > 0)
-              QTimer::singleShot(interval, this, SLOT(update()));
+            if (s->isPlaying() && interval > 0) {
+              QTimer::singleShot(interval, this, [this, s] {
+                if (s && s->isPlaying()) s->stop();
+                update();
+              });
+            }
           }
           update();
-        } else if (o->rect(PredefinedRect::VOLUME_AREA).contains(mouseInCell))
+        } else if (!o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE) &&
+                   o->rect(PredefinedRect::VOLUME_AREA).contains(mouseInCell))
           setDragTool(XsheetGUI::DragTool::makeVolumeDragTool(m_viewer));
         else
           setDragTool(XsheetGUI::DragTool::makeColumnSelectionTool(m_viewer));
       }
       // clicking another area means column selection
       else {
-        if (m_viewer->getColumnSelection()->isColumnSelected(m_col) &&
-            event->button() == Qt::RightButton)
+        if (event->button() != Qt::LeftButton) return;
+        if (xsh->getColumn(m_col)->getSoundTextColumn()) return;
+
+        int y = Preferences::instance()->isShowXSheetToolbarEnabled() ? 30 : 0;
+        if (o->rect(PredefinedRect::PEGBAR_NAME)
+                .adjusted(0, 0, -20, 0)
+                .contains(mouseInCell)) {
+          m_changeObjectParent->refresh();
+          m_changeObjectParent->show(
+              QPoint(o->rect(PredefinedRect::PARENT_HANDLE_NAME).bottomLeft() +
+                     QPoint(o->rect(PredefinedRect::CAMERA_CELL).width(), 0) +
+                     m_viewer->positionToXY(CellPosition(0, m_col)) +
+                     QPoint(-m_viewer->getColumnScrollValue(), y)));
           return;
+        }
+        if (o->rect(PredefinedRect::PARENT_HANDLE_NAME).contains(mouseInCell)) {
+          m_changeObjectHandle->refresh();
+          m_changeObjectHandle->show(
+              QPoint(o->rect(PredefinedRect::PARENT_HANDLE_NAME).bottomLeft() +
+                     m_viewer->positionToXY(CellPosition(0, m_col + 1)) +
+                     QPoint(-m_viewer->getColumnScrollValue() + 2, y)));
+          return;
+        }
 
         setDragTool(XsheetGUI::DragTool::makeColumnSelectionTool(m_viewer));
 
-        // toggle columnIcon visibility with alt+click
-        TXshLevelColumn *levelColumn = column->getLevelColumn();
-        TXshMeshColumn *meshColumn   = column->getMeshColumn();
-        if (Preferences::instance()->getColumnIconLoadingPolicy() ==
-                Preferences::LoadOnDemand &&
-            (event->modifiers() & Qt::AltModifier)) {
-          if (levelColumn)
-            levelColumn->setIconVisible(!levelColumn->isIconVisible());
-          else if (meshColumn)
-            meshColumn->setIconVisible(!meshColumn->isIconVisible());
+        if (column) {
+          // toggle columnIcon visibility with alt+click
+          TXshLevelColumn *levelColumn = column->getLevelColumn();
+          TXshMeshColumn *meshColumn   = column->getMeshColumn();
+          TXshZeraryFxColumn *zColumn =
+              dynamic_cast<TXshZeraryFxColumn *>(column);
+          if (Preferences::instance()->getColumnIconLoadingPolicy() ==
+                  Preferences::LoadOnDemand &&
+              (event->modifiers() & Qt::AltModifier)) {
+            if (levelColumn)
+              levelColumn->setIconVisible(!levelColumn->isIconVisible());
+            else if (meshColumn)
+              meshColumn->setIconVisible(!meshColumn->isIconVisible());
+            else if (zColumn)
+              zColumn->setIconVisible(!zColumn->isIconVisible());
+          }
         }
       }
-      // synchronize the current column and the current fx
-      TApp::instance()->getCurrentFx()->setFx(column->getFx());
-    } else if (m_col >= 0) {
+      // update the current fx when zerary fx column is clicked
+      if (column && column->getZeraryFxColumn()) {
+        TFx *fx = column->getZeraryFxColumn()->getZeraryColumnFx();
+        TApp::instance()->getCurrentFx()->setFx(fx);
+      }
+    } else {
       if (m_viewer->getColumnSelection()->isColumnSelected(m_col) &&
           event->button() == Qt::RightButton)
         return;
       setDragTool(XsheetGUI::DragTool::makeColumnSelectionTool(m_viewer));
-      TApp::instance()->getCurrentFx()->setFx(0);
     }
 
     m_viewer->dragToolClick(event);
     update();
 
-  } else if (event->button() == Qt::MidButton) {
+  } else if (event->button() == Qt::MiddleButton) {
     m_pos       = event->pos();
     m_isPanning = true;
   }
@@ -1946,12 +2654,41 @@ void ColumnArea::mouseMoveEvent(QMouseEvent *event) {
     return;
   }
 
-  int col            = m_viewer->xyToPosition(pos).layer();
-  if (col < -1) col  = 0;
+  int col = m_viewer->xyToPosition(pos).layer();
+  if (col < -1) col = 0;
   TXsheet *xsh       = m_viewer->getXsheet();
   TXshColumn *column = xsh->getColumn(col);
   QPoint mouseInCell = pos - m_viewer->positionToXY(CellPosition(0, col));
   int x = mouseInCell.x(), y = mouseInCell.y();
+
+  if ((event->buttons() & Qt::LeftButton) != 0 && m_doOnMove != 0 && column) {
+    switch (m_doOnMove) {
+    case ToggleOnTransparency:
+      column->setCamstandVisible(true);
+      // sync eye button
+      if (Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled())
+        column->setPreviewVisible(true);
+      break;
+    case ToggleOffTransparency:
+      column->setCamstandVisible(false);
+      // sync eye button
+      if (Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled())
+        column->setPreviewVisible(false);
+      break;
+    case ToggleOnPreviewVisible:
+      column->setPreviewVisible(true);
+      break;
+    case ToggleOffPreviewVisible:
+      column->setPreviewVisible(false);
+      break;
+    case ToggleOnLock:
+      column->lock(true);
+      break;
+    case ToggleOffLock:
+      column->lock(false);
+      break;
+    }
+  }
 
 #ifdef LINETEST
   // Ensure that the menu of the motion path is hidden
@@ -1999,7 +2736,8 @@ void ColumnArea::mouseMoveEvent(QMouseEvent *event) {
       // sound column
       if (o->rect(PredefinedRect::SOUND_ICON).contains(mouseInCell))
         m_tooltip = tr("Click to play the soundtrack back");
-      else if (o->rect(PredefinedRect::VOLUME_AREA).contains(mouseInCell))
+      else if (!o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE) &&
+               o->rect(PredefinedRect::VOLUME_AREA).contains(mouseInCell))
         m_tooltip = tr("Set the volume of the soundtrack");
     } else
       m_tooltip = tr("Click to select column, double-click to edit");
@@ -2012,12 +2750,18 @@ void ColumnArea::mouseMoveEvent(QMouseEvent *event) {
   } else if (o->rect(PredefinedRect::PREVIEW_LAYER_AREA)
                  .contains(mouseInCell)) {
     m_tooltip = tr("Camera Stand Visibility Toggle");
+  } else if (o->rect(PredefinedRect::PARENT_HANDLE_NAME)
+                 .contains(mouseInCell)) {
+    m_tooltip = tr("Click to select parent handle");
+  } else if (o->rect(PredefinedRect::PEGBAR_NAME).contains(mouseInCell)) {
+    m_tooltip = tr("Click to select parent object");
   } else {
     if (column && column->getSoundColumn()) {
       // sound column
       if (o->rect(PredefinedRect::SOUND_ICON).contains(mouseInCell))
         m_tooltip = tr("Click to play the soundtrack back");
-      else if (o->rect(PredefinedRect::VOLUME_AREA).contains(mouseInCell))
+      else if (!o->flag(PredefinedFlag::CONFIG_AREA_VISIBLE) &&
+               o->rect(PredefinedRect::VOLUME_AREA).contains(mouseInCell))
         m_tooltip = tr("Set the volume of the soundtrack");
     } else if (Preferences::instance()->getColumnIconLoadingPolicy() ==
                Preferences::LoadOnDemand)
@@ -2046,25 +2790,15 @@ void ColumnArea::mouseReleaseEvent(QMouseEvent *event) {
   TApp *app    = TApp::instance();
   TXsheet *xsh = m_viewer->getXsheet();
   int col, totcols = xsh->getColumnCount();
-  if (m_doOnRelease != 0 && m_col != -1) {
+  if (m_doOnRelease != 0) {
     TXshColumn *column = xsh->getColumn(m_col);
-    if (m_doOnRelease == ToggleTransparency) {
-      column->setCamstandVisible(!column->isCamstandVisible());
-      if (column->getSoundColumn())
-        app->getCurrentXsheet()->notifyXsheetSoundChanged();
-    } else if (m_doOnRelease == TogglePreviewVisible)
-      column->setPreviewVisible(!column->isPreviewVisible());
-    else if (m_doOnRelease == ToggleLock)
-      column->lock(!column->isLocked());
-    else if (m_doOnRelease == OpenSettings) {
-      if (!m_columnTransparencyPopup)
-        m_columnTransparencyPopup = new ColumnTransparencyPopup(this);
-
-      // Align popup to be below to CONFIG button
-      QRect configRect =
-          m_viewer->orientation()->rect(PredefinedRect::CONFIG_AREA);
+    if (m_doOnRelease == OpenSettings) {
       QPoint pos = event->pos();
       int col    = m_viewer->xyToPosition(pos).layer();
+      // Align popup to be below to CONFIG button
+      QRect configRect = m_viewer->orientation()->rect(
+          (col < 0) ? PredefinedRect::CAMERA_CONFIG_AREA
+                    : PredefinedRect::CONFIG_AREA);
       CellPosition cellPosition(0, col);
       QPoint topLeft     = m_viewer->positionToXY(cellPosition);
       QPoint mouseInCell = pos - topLeft;
@@ -2073,10 +2807,44 @@ void ColumnArea::mouseReleaseEvent(QMouseEvent *event) {
       int y =
           mouseInCell.y() -
           configRect.bottom();  // distance from bottum edge of CONFIG button
-      m_columnTransparencyPopup->move(event->globalPos().x() + x,
-                                      event->globalPos().y() - y);
 
-      openTransparencyPopup();
+      if (col < 0) {
+        openCameraColumnPopup(
+            QPoint(event->globalPos().x() + x, event->globalPos().y() - y));
+      } else if (column->getSoundColumn()) {
+        if (!m_soundColumnPopup)
+          m_soundColumnPopup = new SoundColumnPopup(this);
+
+        m_soundColumnPopup->move(event->globalPos().x() + x,
+                                 event->globalPos().y() - y);
+
+        openSoundColumnPopup();
+      } else {
+        if (!m_columnTransparencyPopup)
+          m_columnTransparencyPopup =
+              new ColumnTransparencyPopup(m_viewer, this);
+
+        m_columnTransparencyPopup->move(event->globalPos().x() + x,
+                                        event->globalPos().y() - y);
+
+        // make sure the popup doesn't go off the screen to the right
+        QDesktopWidget *desktop = qApp->desktop();
+        QRect screenRect        = desktop->screenGeometry(app->getMainWindow());
+
+        int popupLeft  = event->globalPos().x() + x;
+        int popupRight = popupLeft + m_columnTransparencyPopup->width();
+
+        // first condition checks if popup is on same monitor as main app;
+        // if popup is on different monitor, leave as is
+        if (popupLeft < screenRect.right() && popupRight > screenRect.right()) {
+          int distance = popupRight - screenRect.right();
+          m_columnTransparencyPopup->move(
+              m_columnTransparencyPopup->x() - distance,
+              m_columnTransparencyPopup->y());
+        }
+
+        openTransparencyPopup();
+      }
     } else if (m_doOnRelease == ToggleAllPreviewVisible) {
       for (col = 0; col < totcols; col++) {
         TXshColumn *column = xsh->getColumn(col);
@@ -2092,6 +2860,9 @@ void ColumnArea::mouseReleaseEvent(QMouseEvent *event) {
         if (!xsh->isColumnEmpty(col) && !column->getPaletteColumn() &&
             !column->getSoundTextColumn()) {
           column->setCamstandVisible(!column->isCamstandVisible());
+          // sync eye button
+          if (Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled())
+            column->setPreviewVisible(column->isCamstandVisible());
           if (column->getSoundColumn()) sound_changed = true;
         }
       }
@@ -2100,7 +2871,9 @@ void ColumnArea::mouseReleaseEvent(QMouseEvent *event) {
         app->getCurrentXsheet()->notifyXsheetSoundChanged();
       }
     } else if (m_doOnRelease == ToggleAllLock) {
-      for (col = 0; col < totcols; col++) {
+      int startCol =
+          Preferences::instance()->isXsheetCameraColumnVisible() ? -1 : 0;
+      for (col = startCol; col < totcols; col++) {
         TXshColumn *column = xsh->getColumn(col);
         if (!xsh->isColumnEmpty(col)) {
           column->lock(!column->isLocked());
@@ -2108,16 +2881,40 @@ void ColumnArea::mouseReleaseEvent(QMouseEvent *event) {
       }
     } else
       assert(false);
-
+  }
+  if (m_doOnRelease != 0 || m_doOnMove != 0) {
     app->getCurrentScene()->notifySceneChanged();
-    app->getCurrentXsheet()->notifyXsheetChanged();
+    // signal XsheetChanged will invoke PreviewFxManager to all rendered frames,
+    // if necessary. it causes slowness when opening preview flipbook of large
+    // scene.
+    // KNOWN BUG: Side effect, transparency doesn't sync in schematic if false.
+    bool isTransparencyRendered =
+        app->getCurrentScene()
+            ->getScene()
+            ->getProperties()
+            ->isColumnColorFilterOnRenderEnabled() ||
+        Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled();
+    bool isStateChanged = m_doOnMove == ToggleOnPreviewVisible ||
+                          m_doOnMove == ToggleOffPreviewVisible ||
+                          m_doOnRelease == ToggleAllPreviewVisible ||
+                          m_doOnMove == ToggleOnLock ||
+                          m_doOnMove == ToggleOffLock ||
+                          m_doOnRelease == ToggleAllLock;
+    if (isStateChanged ||
+        (isTransparencyRendered && (m_doOnMove == ToggleOnTransparency ||
+                                    m_doOnMove == ToggleOffTransparency ||
+                                    m_doOnRelease == ToggleAllTransparency ||
+                                    m_doOnRelease == OpenSettings))) {
+      app->getCurrentXsheet()->notifyXsheetChanged();
+    }
     update();
     m_doOnRelease = 0;
+    m_doOnMove    = 0;
   }
 
   if (m_transparencyPopupTimer) m_transparencyPopupTimer->stop();
 
-  m_viewer->setQtModifiers(0);
+  m_viewer->setQtModifiers(Qt::KeyboardModifiers());
   m_viewer->dragToolRelease(event);
   m_isPanning = false;
   m_viewer->stopAutoPan();
@@ -2134,17 +2931,20 @@ void ColumnArea::mouseDoubleClickEvent(QMouseEvent *event) {
   QPoint topLeft     = m_viewer->positionToXY(cellPosition);
   QPoint mouseInCell = pos - topLeft;
 
-#ifdef LINETEST
-  // Camera column
-  if (col == -1) return;
-#endif
-
-  if (!o->rect(PredefinedRect::LAYER_NAME).contains(mouseInCell)) return;
+  QRect nameRect = o->rect((col < 0) ? PredefinedRect::CAMERA_LAYER_NAME
+                                     : PredefinedRect::LAYER_NAME);
+  if (!nameRect.contains(mouseInCell)) return;
 
   TXsheet *xsh = m_viewer->getXsheet();
-  if (col >= 0 && xsh->isColumnEmpty(col)) return;
+  // enable to rename empty column when the column name is linked to the level
+  if (!Preferences::instance()->isLinkColumnNameWithLevelEnabled() &&
+      col >= 0 && xsh->isColumnEmpty(col))
+    return;
 
-  QRect renameRect = o->rect(PredefinedRect::RENAME_COLUMN).translated(topLeft);
+  QPoint fieldPos =
+      (col < 0 && o->isVerticalTimeline()) ? nameRect.topLeft() : topLeft;
+  QRect renameRect =
+      o->rect(PredefinedRect::RENAME_COLUMN).translated(fieldPos);
   m_renameColumnField->show(renameRect, col);
 }
 
@@ -2163,8 +2963,9 @@ void ColumnArea::contextMenuEvent(QContextMenuEvent *event) {
   const Orientation *o = m_viewer->orientation();
 
   int col = m_viewer->xyToPosition(event->pos()).layer();
-  if (col < 0)  // CAMERA
-    return;
+
+  bool isCamera = col < 0;
+
   m_viewer->setCurrentColumn(col);
   TXsheet *xsh       = m_viewer->getXsheet();
   QPoint topLeft     = m_viewer->positionToXY(CellPosition(0, col));
@@ -2173,9 +2974,10 @@ void ColumnArea::contextMenuEvent(QContextMenuEvent *event) {
   QMenu menu(this);
   CommandManager *cmdManager = CommandManager::instance();
 
-  //---- Preview
-  if (!xsh->isColumnEmpty(col) &&
-      o->rect(PredefinedRect::EYE_AREA).contains(mouseInCell)) {
+  //---- Unified
+  if (((isCamera && !o->isVerticalTimeline()) || !xsh->isColumnEmpty(col)) &&
+      o->rect(PredefinedRect::UNIFIEDVIEW_LAYER_AREA).contains(mouseInCell) &&
+      Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled()) {
     menu.setObjectName("xsheetColumnAreaMenu_Preview");
 
     menu.addAction(cmdManager->getAction("MI_EnableThisColumnOnly"));
@@ -2185,21 +2987,25 @@ void ColumnArea::contextMenuEvent(QContextMenuEvent *event) {
     menu.addAction(cmdManager->getAction("MI_DisableSelectedColumns"));
     menu.addAction(cmdManager->getAction("MI_SwapEnabledColumns"));
   }
-  //---- Lock
-  else if (!xsh->isColumnEmpty(col) &&
-           o->rect(PredefinedRect::LOCK_AREA).contains(mouseInCell)) {
-    menu.setObjectName("xsheetColumnAreaMenu_Lock");
+  //---- Preview
+  else if (((isCamera && !o->isVerticalTimeline()) ||
+            !xsh->isColumnEmpty(col)) &&
+           o->rect(PredefinedRect::EYE_AREA).contains(mouseInCell) &&
+           !Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled()) {
+    menu.setObjectName("xsheetColumnAreaMenu_Preview");
 
-    menu.addAction(cmdManager->getAction("MI_LockThisColumnOnly"));
-    menu.addAction(cmdManager->getAction("MI_LockSelectedColumns"));
-    menu.addAction(cmdManager->getAction("MI_LockAllColumns"));
-    menu.addAction(cmdManager->getAction("MI_UnlockSelectedColumns"));
-    menu.addAction(cmdManager->getAction("MI_UnlockAllColumns"));
-    menu.addAction(cmdManager->getAction("MI_ToggleColumnLocks"));
+    menu.addAction(cmdManager->getAction("MI_EnableThisColumnOnly"));
+    menu.addAction(cmdManager->getAction("MI_EnableSelectedColumns"));
+    menu.addAction(cmdManager->getAction("MI_EnableAllColumns"));
+    menu.addAction(cmdManager->getAction("MI_DisableAllColumns"));
+    menu.addAction(cmdManager->getAction("MI_DisableSelectedColumns"));
+    menu.addAction(cmdManager->getAction("MI_SwapEnabledColumns"));
   }
   //---- Camstand
-  else if (!xsh->isColumnEmpty(col) &&
-           o->rect(PredefinedRect::PREVIEW_LAYER_AREA).contains(mouseInCell)) {
+  else if (((isCamera && !o->isVerticalTimeline()) ||
+            !xsh->isColumnEmpty(col)) &&
+           o->rect(PredefinedRect::PREVIEW_LAYER_AREA).contains(mouseInCell) &&
+           !Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled()) {
     menu.setObjectName("xsheetColumnAreaMenu_Camstand");
 
     menu.addAction(cmdManager->getAction("MI_ActivateThisColumnOnly"));
@@ -2211,44 +3017,78 @@ void ColumnArea::contextMenuEvent(QContextMenuEvent *event) {
     // hide all columns placed on the left
     menu.addAction(cmdManager->getAction("MI_DeactivateUpperColumns"));
   }
+  //---- Lock
+  else if ((isCamera || !xsh->isColumnEmpty(col)) &&
+           o->rect((isCamera) ? PredefinedRect::CAMERA_LOCK_AREA
+                              : PredefinedRect::LOCK_AREA)
+               .contains(mouseInCell)) {
+    menu.setObjectName("xsheetColumnAreaMenu_Lock");
+
+    menu.addAction(cmdManager->getAction("MI_LockThisColumnOnly"));
+    menu.addAction(cmdManager->getAction("MI_LockSelectedColumns"));
+    menu.addAction(cmdManager->getAction("MI_LockAllColumns"));
+    menu.addAction(cmdManager->getAction("MI_UnlockSelectedColumns"));
+    menu.addAction(cmdManager->getAction("MI_UnlockAllColumns"));
+    menu.addAction(cmdManager->getAction("MI_ToggleColumnLocks"));
+  }
   // right clicking another area / right clicking empty column head
   else {
-    int r0, r1;
-    xsh->getCellRange(col, r0, r1);
-    TXshCell cell = xsh->getCell(r0, col);
-    menu.addAction(cmdManager->getAction(MI_Cut));
-    menu.addAction(cmdManager->getAction(MI_Copy));
-    menu.addAction(cmdManager->getAction(MI_Paste));
-    menu.addAction(cmdManager->getAction(MI_PasteAbove));
-    menu.addAction(cmdManager->getAction(MI_Clear));
-    menu.addAction(cmdManager->getAction(MI_Insert));
-    menu.addAction(cmdManager->getAction(MI_InsertAbove));
-    menu.addSeparator();
-    menu.addAction(cmdManager->getAction(MI_InsertFx));
-    menu.addAction(cmdManager->getAction(MI_NewNoteLevel));
-    menu.addAction(cmdManager->getAction(MI_RemoveEmptyColumns));
-    menu.addSeparator();
-    if (m_viewer->getXsheet()->isColumnEmpty(col) ||
-        (cell.m_level && cell.m_level->getChildLevel()))
-      menu.addAction(cmdManager->getAction(MI_OpenChild));
+    if (!isCamera) {
+      int r0, r1;
+      xsh->getCellRange(col, r0, r1);
+      TXshCell cell = xsh->getCell(r0, col);
+      menu.addAction(cmdManager->getAction(MI_Cut));
+      menu.addAction(cmdManager->getAction(MI_Copy));
+      menu.addAction(cmdManager->getAction(MI_Paste));
+      menu.addAction(cmdManager->getAction(MI_PasteAbove));
+      menu.addAction(cmdManager->getAction(MI_Clear));
+      menu.addAction(cmdManager->getAction(MI_Insert));
+      menu.addAction(cmdManager->getAction(MI_InsertAbove));
+      menu.addSeparator();
+      menu.addAction(cmdManager->getAction(MI_InsertFx));
+      menu.addAction(cmdManager->getAction(MI_NewNoteLevel));
+      menu.addAction(cmdManager->getAction(MI_RemoveEmptyColumns));
+      menu.addSeparator();
+      if (m_viewer->getXsheet()->isColumnEmpty(col) ||
+          (cell.m_level && cell.m_level->getChildLevel()))
+        menu.addAction(cmdManager->getAction(MI_OpenChild));
 
-    // Close sub xsheet and move to parent sheet
-    ToonzScene *scene      = TApp::instance()->getCurrentScene()->getScene();
-    ChildStack *childStack = scene->getChildStack();
-    if (childStack && childStack->getAncestorCount() > 0) {
-      menu.addAction(cmdManager->getAction(MI_CloseChild));
-    }
+      // Close sub xsheet and move to parent sheet
+      ToonzScene *scene      = TApp::instance()->getCurrentScene()->getScene();
+      ChildStack *childStack = scene->getChildStack();
+      if (childStack && childStack->getAncestorCount() > 0) {
+        menu.addAction(cmdManager->getAction(MI_CloseChild));
+      }
 
-    menu.addAction(cmdManager->getAction(MI_Collapse));
-    if (cell.m_level && cell.m_level->getChildLevel()) {
-      menu.addAction(cmdManager->getAction(MI_Resequence));
-      menu.addAction(cmdManager->getAction(MI_CloneChild));
-      menu.addAction(cmdManager->getAction(MI_ExplodeChild));
+      menu.addAction(cmdManager->getAction(MI_Collapse));
+      if (cell.m_level && cell.m_level->getChildLevel()) {
+        menu.addAction(cmdManager->getAction(MI_Resequence));
+        menu.addAction(cmdManager->getAction(MI_CloneChild));
+        menu.addAction(cmdManager->getAction(MI_FullCloneChild));
+        menu.addAction(cmdManager->getAction(MI_ExplodeChild));
+      }
+      menu.addSeparator();
     }
-    menu.addSeparator();
     menu.addAction(cmdManager->getAction(MI_FoldColumns));
+    if (Preferences::instance()->isShowKeyframesOnXsheetCellAreaEnabled()) {
+      QAction *cameraToggle =
+          cmdManager->getAction(MI_ToggleXsheetCameraColumn);
+      bool cameraVisible =
+          Preferences::instance()->isXsheetCameraColumnVisible();
+      if (cameraVisible)
+        cameraToggle->setText(tr("Hide Camera Column"));
+      else
+        cameraToggle->setText(tr("Show Camera Column"));
+      menu.addAction(cameraToggle);
+    }
     menu.addSeparator();
     menu.addAction(cmdManager->getAction(MI_ToggleXSheetToolbar));
+    menu.addAction(cmdManager->getAction(MI_ToggleXsheetBreadcrumbs));
+
+    if (isCamera) {
+      menu.exec(event->globalPos());
+      return;
+    }
 
     // force the selected cells placed in n-steps
     if (!xsh->isColumnEmpty(col)) {
@@ -2280,6 +3120,25 @@ void ColumnArea::contextMenuEvent(QContextMenuEvent *event) {
     if (!xsh->isColumnEmpty(col)) {
       menu.addAction(cmdManager->getAction(MI_ReplaceLevel));
       menu.addAction(cmdManager->getAction(MI_ReplaceParentDirectory));
+    }
+
+    if (o->isVerticalTimeline()) {
+      menu.addSeparator();
+      QAction *showParentColors =
+          new QAction(tr("Show Column Parent Colors"), this);
+      showParentColors->setCheckable(true);
+      showParentColors->setChecked(
+          Preferences::instance()->isParentColorsInXsheetColumnEnabled());
+      showParentColors->setToolTip(
+          tr("Show the column parent's color in the Xsheet"));
+
+      connect(showParentColors, &QAction::toggled, [=]() {
+        Preferences::instance()->setValue(
+            parentColorsInXsheetColumn,
+            showParentColors->isChecked() ? true : false);
+      });
+      menu.addAction(showParentColors);
+   
     }
   }
 
@@ -2313,6 +3172,20 @@ void ColumnArea::contextMenuEvent(QContextMenuEvent *event) {
 
 //-----------------------------------------------------------------------------
 
+void ColumnArea::onSetMask(int col) {
+  TXshColumn *column = m_viewer->getXsheet()->getColumn(m_col);
+
+  std::string name = m_viewer->getXsheet()
+                         ->getStageObject(TStageObjectId::ColumnId(col))
+                         ->getName();
+  ColumnMaskUndo *undo = new ColumnMaskUndo(col, column->isMask(), name);
+  undo->redo();
+  TUndoManager::manager()->add(undo);
+  update();
+}
+
+//-----------------------------------------------------------------------------
+
 void ColumnArea::onSubSampling(QAction *action) {
   int subsampling;
   if (action == m_subsampling1)
@@ -2327,17 +3200,17 @@ void ColumnArea::onSubSampling(QAction *action) {
   TColumnSelection *selection = m_viewer->getColumnSelection();
   TXsheet *xsh                = m_viewer->getXsheet();
   assert(selection && xsh);
-  const set<int> indexes = selection->getIndices();
-  set<int>::const_iterator it;
-  for (it = indexes.begin(); it != indexes.end(); it++) {
-    TXshColumn *column          = xsh->getColumn(*it);
+  const std::set<int> indexes = selection->getIndices();
+  for (auto const &e : indexes) {
+    if (e < 0) continue;  // Ignore camera column
+    TXshColumn *column          = xsh->getColumn(e);
     TXshColumn::ColumnType type = column->getColumnType();
     if (type != TXshColumn::eLevelType) continue;
-    const QSet<TXshSimpleLevel *> levels = getLevels(column);
-    QSet<TXshSimpleLevel *>::const_iterator it2;
+    const QSet<TXshLevel *> levels = getLevels(column);
+    QSet<TXshLevel *>::const_iterator it2;
     for (it2 = levels.begin(); it2 != levels.end(); it2++) {
-      TXshSimpleLevel *sl = *it2;
-      if (sl->getProperties()->getDirtyFlag()) continue;
+      TXshSimpleLevel *sl = (*it2)->getSimpleLevel();
+      if (!sl || sl->getProperties()->getDirtyFlag()) continue;
       int type = sl->getType();
       if (type == TZI_XSHLEVEL || type == TZP_XSHLEVEL ||
           type == OVL_XSHLEVEL) {

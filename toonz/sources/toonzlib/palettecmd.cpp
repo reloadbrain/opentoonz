@@ -13,11 +13,9 @@
 #include "toonz/txshlevelcolumn.h"
 #include "toonz/txshsimplelevel.h"
 #include "toonz/cleanupcolorstyles.h"
-#include "toonz/studiopalette.h"
 #include "toonz/txshlevel.h"
 #include "toonz/toonzscene.h"
 #include "toonz/toonzimageutils.h"
-#include "toonz/cleanupcolorstyles.h"
 #include "toonz/preferences.h"
 
 // TnzCore includes
@@ -41,7 +39,6 @@
 #include "tcg/boost/range_utility.h"
 
 // boost includes
-#include <boost/bind.hpp>
 #include <boost/range/counting_range.hpp>
 #include <boost/range/adaptor/transformed.hpp>
 #include <boost/range/adaptor/filtered.hpp>
@@ -50,7 +47,7 @@
 
 //===================================================================
 
-void findPaletteLevels(set<TXshSimpleLevel *> &levels, int &rowIndex,
+void findPaletteLevels(std::set<TXshSimpleLevel *> &levels, int &rowIndex,
                        int &columnIndex, TPalette *palette, TXsheet *xsheet) {
   rowIndex = columnIndex = -1;
   int columnCount        = xsheet->getColumnCount();
@@ -93,7 +90,7 @@ bool isStyleUsed(const TVectorImageP vi, int styleId) {
   int regionCount = vi->getRegionCount();
   for (i = 0; i < regionCount; i++) {
     TRegion *region = vi->getRegion(i);
-    if (region || region->getStyle() != styleId) return true;
+    if (region && region->getStyle() == styleId) return true;
   }
   return false;
 }
@@ -138,7 +135,7 @@ bool isStyleUsed(const TImageP image, int styleId) {
 //===================================================================
 
 /*! Return true if one style is used. */
-bool areStylesUsed(const set<TXshSimpleLevel *> levels,
+bool areStylesUsed(const std::set<TXshSimpleLevel *> levels,
                    const std::vector<int> styleIds) {
   for (auto const level : levels) {
     std::vector<TFrameId> fids;
@@ -499,7 +496,7 @@ void PaletteCmd::addStyles(TPaletteHandle *paletteHandle, int pageIndex,
 
 namespace {
 
-void eraseStylesInLevels(const set<TXshSimpleLevel *> &levels,
+void eraseStylesInLevels(const std::set<TXshSimpleLevel *> &levels,
                          const std::vector<int> styleIds) {
   for (auto const level : levels) {
     std::vector<TFrameId> fids;
@@ -514,6 +511,7 @@ void eraseStylesInLevels(const set<TXshSimpleLevel *> &levels,
       else if (ti)
         TRop::eraseStyleIds(ti.getPointer(), styleIds);
     }
+    level->setDirtyFlag(true);
   }
 }
 
@@ -585,8 +583,9 @@ void PaletteCmd::eraseStyles(const std::set<TXshSimpleLevel *> &levels,
       tcg::substitute(
           levelImages.second,
           boost::counting_range(0, levelImages.first->getFrameCount()) |
-              boost::adaptors::transformed(boost::bind(
-                  cloneImage, boost::cref(*levelImages.first), _1)));
+              boost::adaptors::transformed([&levelImages](int f) {
+                return cloneImage(*levelImages.first, f);
+              }));
     }
 
     static void restoreImage(const TXshSimpleLevelP &level, int f,
@@ -720,7 +719,7 @@ public:
     assert(page);
     m_pageName = page->getName();
     m_styles.resize(page->getStyleCount());
-    for (int i    = 0; i < page->getStyleCount(); i++)
+    for (int i = 0; i < page->getStyleCount(); i++)
       m_styles[i] = page->getStyleId(i);
   }
   void undo() const override {
@@ -842,7 +841,7 @@ int loadRefImage(TPaletteHandle *paletteHandle,
         }
       }
     }
-    levelPalette->setRefLevelFids(fids);
+    levelPalette->setRefLevelFids(fids, !frames.empty());
 
     const TLevel::Table *table = level->getTable();
 
@@ -923,7 +922,7 @@ int loadRefImage(TPaletteHandle *paletteHandle,
           // values
           std::set<TPixel32> colors;
           if (config.rasterPickType == PaletteCmd::PickEveryColors) {
-            // different colors will become sparate styles
+            // different colors will become separate styles
             TColorUtils::buildPrecisePalette(colors, raster,
                                              availableColorCount);
           } else {  //  config.rasterPickType ==
@@ -1020,7 +1019,7 @@ void PaletteCmd::removeReferenceImage(TPaletteHandle *paletteHandle) {
   levelPalette->setRefImgPath(TFilePath());
 
   std::vector<TFrameId> fids;
-  levelPalette->setRefLevelFids(fids);
+  levelPalette->setRefLevelFids(fids, false);
 
   levelPalette->setDirtyFlag(true);
   paletteHandle->notifyPaletteChanged();
@@ -1244,24 +1243,58 @@ public:
   }
   int getHistoryType() override { return HistoryType::Palette; }
 };
-}
+class setCurrentStyleUndo final : public TUndo {
+  TPaletteHandle *m_paletteHandle;  // Used in undo and redo to notify change
+  TPalette *m_palette;
+  int m_styleId, m_oldStyleId;
 
-void PaletteCmd::organizePaletteStyle(
-    TPaletteHandle *paletteHandle, int styleId,
-    const TColorStyle::PickedPosition &point) {
+public:
+  setCurrentStyleUndo(TPaletteHandle *paletteHandle, int styleId,
+                      int oldStyleId)
+      : m_paletteHandle(paletteHandle)
+      , m_palette(paletteHandle->getPalette())
+      , m_styleId(styleId)
+      , m_oldStyleId(oldStyleId) {};
+  void undo() const override {
+    if (m_paletteHandle && m_palette) m_paletteHandle->setPalette(m_palette);
+    if (m_paletteHandle) m_paletteHandle->setStyleIndex(m_oldStyleId);
+  }
+  void redo() const override {
+    if (m_paletteHandle && m_palette) m_paletteHandle->setPalette(m_palette);
+    if (m_paletteHandle) m_paletteHandle->setStyleIndex(m_styleId);
+  }
+  int getSize() const override { return sizeof *this; }
+
+  QString getHistoryString() override {
+    return QObject::tr("Set Current Style from #%1 to %2")
+        .arg(QString::number(m_oldStyleId))
+        .arg(QString::number(m_styleId));
+  }
+  int getHistoryType() override { return HistoryType::Palette; }
+};
+}  // namespace
+
+void PaletteCmd::organizePaletteStyle(TPaletteHandle *paletteHandle,
+                                      int styleId,
+                                      const TColorStyle::PickedPosition &point,
+                                      int oldStyleId) {
   if (!paletteHandle) return;
   TPalette *palette = paletteHandle->getPalette();
-  if (!palette) return;
-  // if the style is already in the first page, then do nothing
-  TPalette::Page *page = palette->getStylePage(styleId);
-  if (!page || page->getIndex() == 0) return;
+  if (!palette || styleId == 0 || styleId == 1) return;
+  auto style = palette->getStyle(styleId);
+  if (style->getFlags() != 0) return;
+
+  // if the style in the same page of old style, then do nothing
+  TPalette::Page *page    = palette->getStylePage(styleId);
+  TPalette::Page *oldPage = palette->getStylePage(oldStyleId);
+
+  if (!page || !oldPage || page->getIndex() == oldPage->getIndex()) return;
 
   int indexInPage = page->search(styleId);
-
   TUndoManager::manager()->beginBlock();
 
-  // call arrangeStyles() to move style to the first page
-  arrangeStyles(paletteHandle, 0, palette->getPage(0)->getStyleCount(),
+  // call arrangeStyles() to move style to the oldStyle page
+  arrangeStyles(paletteHandle, oldPage->getIndex(), oldPage->getStyleCount(),
                 page->getIndex(), {indexInPage});
   // then set the picked position
   setStylePickedPositionUndo *undo =
@@ -1269,7 +1302,14 @@ void PaletteCmd::organizePaletteStyle(
   undo->redo();
   TUndoManager::manager()->add(undo);
 
+  setCurrentStyleUndo *undo2 =
+      new setCurrentStyleUndo(paletteHandle, styleId, oldStyleId);
+  undo2->redo();
+  TUndoManager::manager()->add(undo2);
+
   TUndoManager::manager()->endBlock();
+
+  return;
 }
 
 //=============================================================================
@@ -1337,7 +1377,7 @@ TPixel32 pickColor(TRasterImageP ri, const TPoint &rasterPoint) {
 
   return TPixel32::Transparent;
 }
-}
+}  // namespace
 
 void PaletteCmd::pickColorByUsingPickedPosition(TPaletteHandle *paletteHandle,
                                                 TImageP img, int frame) {

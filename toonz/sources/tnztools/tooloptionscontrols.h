@@ -24,6 +24,9 @@
 #include "toonz/tstageobject.h"
 #include "toonz/stageobjectutil.h"
 
+// ToonzTools
+#include "vectorselectiontool.h"
+
 // STD includes
 #include <string>
 
@@ -73,7 +76,7 @@ public:
   const std::string &propertyName() const { return m_propertyName; }
 
   void onPropertyChanged() override { updateStatus(); }
-  void notifyTool(bool addToUndo = false);
+  void notifyTool(bool addToUndo = true);
   // return true if the control is belonging to the visible viewer
   bool isInVisibleViewer(QWidget *widget);
 
@@ -84,8 +87,8 @@ public:
 //    ToolOptionControl derivative  declarations
 //***********************************************************************************
 
-class ToolOptionCheckbox final : public DVGui::CheckBox,
-                                 public ToolOptionControl {
+class DVAPI ToolOptionCheckbox final : public DVGui::CheckBox,
+                                       public ToolOptionControl {
   Q_OBJECT
 
 protected:
@@ -94,9 +97,8 @@ protected:
 public:
   ToolOptionCheckbox(TTool *tool, TBoolProperty *property,
                      ToolHandle *toolHandle = 0, QWidget *parent = 0);
+  ~ToolOptionCheckbox() override;
   void updateStatus() override;
-public slots:
-  void doClick(bool);
 
 protected:
   void nextCheckState() override;
@@ -117,10 +119,7 @@ public:
   void updateStatus() override;
 
 protected slots:
-
   void onValueChanged(bool isDragging);
-  void increase();
-  void decrease();
 };
 
 //-----------------------------------------------------------------------------
@@ -139,12 +138,7 @@ public:
   void updateStatus() override;
 
 protected slots:
-
   void onValuesChanged(bool isDragging);
-  void increaseMaxValue();
-  void decreaseMaxValue();
-  void increaseMinValue();
-  void decreaseMinValue();
 };
 
 //-----------------------------------------------------------------------------
@@ -163,12 +157,7 @@ public:
   void updateStatus() override;
 
 protected slots:
-
   void onValuesChanged(bool isDragging);
-  void increaseMaxValue();
-  void decreaseMaxValue();
-  void increaseMinValue();
-  void decreaseMinValue();
 };
 
 //-----------------------------------------------------------------------------
@@ -186,15 +175,12 @@ public:
   void updateStatus() override;
 
 protected slots:
-
   void onValueChanged(bool isDragging);
-  void increase();
-  void decrease();
 };
 
 //-----------------------------------------------------------------------------
 
-class ToolOptionCombo final : public QComboBox, public ToolOptionControl {
+class DVAPI ToolOptionCombo final : public QComboBox, public ToolOptionControl {
   Q_OBJECT
 
 protected:
@@ -203,6 +189,7 @@ protected:
 public:
   ToolOptionCombo(TTool *tool, TEnumProperty *property,
                   ToolHandle *toolHandle = 0);
+  ~ToolOptionCombo();
   void updateStatus() override;
 
   TEnumProperty *getProperty() const { return m_property; }
@@ -211,14 +198,12 @@ public slots:
   void reloadComboBoxList(std::string);
   void loadEntries();
   void onActivated(int);
-  void doShowPopup();
-  void doOnActivated(int);
 };
 
 //-----------------------------------------------------------------------------
 
-class ToolOptionFontCombo final : public QFontComboBox,
-                                  public ToolOptionControl {
+class DVAPI ToolOptionFontCombo final : public QFontComboBox,
+                                        public ToolOptionControl {
   Q_OBJECT
 
 protected:
@@ -227,14 +212,13 @@ protected:
 public:
   ToolOptionFontCombo(TTool *tool, TEnumProperty *property,
                       ToolHandle *toolHandle = 0);
+  ~ToolOptionFontCombo();
   void updateStatus() override;
 
   TEnumProperty *getProperty() const { return m_property; }
 
 public slots:
-
   void onActivated(int);
-  void doShowPopup();
 };
 
 //-----------------------------------------------------------------------------
@@ -252,28 +236,27 @@ public:
   TEnumProperty *getProperty() { return m_property; }
 
 public slots:
-
   void onActivated(int);
-  void doShowPopup();
   void doSetCurrentIndex(int);
-  void doOnActivated(int);
 };
 
 //-----------------------------------------------------------------------------
 
-class ToolOptionTextField final : public DVGui::LineEdit,
-                                  public ToolOptionControl {
+class DVAPI ToolOptionTextField final : public DVGui::LineEdit,
+                                        public ToolOptionControl {
   Q_OBJECT
 
 protected:
   TStringProperty *m_property;
 
 public:
-  ToolOptionTextField(TTool *tool, TStringProperty *property);
+  ToolOptionTextField(TTool *tool, TStringProperty *property,
+                      ToolHandle *toolHandle = 0);
   void updateStatus() override;
 
 public slots:
 
+  void onLiveTextChanged(const QString &);
   void onValueChanged();
 };
 
@@ -312,8 +295,9 @@ public slots:
   the edited one)
   \li Undo/Redo of user interactions.
 */
-class ToolOptionParamRelayField final : public DVGui::MeasuredDoubleLineEdit,
-                                        public ToolOptionControl {
+class DVAPI ToolOptionParamRelayField final
+    : public DVGui::MeasuredDoubleLineEdit,
+      public ToolOptionControl {
   Q_OBJECT
 
   TDoubleParamP m_param;  //!< Cached property param
@@ -383,6 +367,8 @@ public:
   void setValue(double v);
   double getValue() const;
 
+  bool isLabelClicked() const { return m_labelClicked; }
+
   void setPrecision(int precision);
   int getPrecision() { return m_precision; }
 
@@ -404,8 +390,8 @@ signals:
 };
 //-----------------------------------------------------------------------------
 
-class PegbarChannelField final : public MeasuredValueField,
-                                 public ToolOptionControl {
+class DVAPI PegbarChannelField final : public MeasuredValueField,
+                                       public ToolOptionControl {
   Q_OBJECT
 
   const enum TStageObject::Channel m_actionId;
@@ -465,7 +451,8 @@ protected slots:
 
 //-----------------------------------------------------------------------------
 
-class NoScaleField final : public MeasuredValueField, public ToolOptionControl {
+class DVAPI NoScaleField final : public MeasuredValueField,
+                                 public ToolOptionControl {
   Q_OBJECT
 
 public:
@@ -507,7 +494,7 @@ signals:
 
 //-----------------------------------------------------------------------------
 
-class SelectionScaleField final : public MeasuredValueField {
+class DVAPI SelectionScaleField final : public MeasuredValueField {
   Q_OBJECT
 
   int m_id;
@@ -533,7 +520,7 @@ signals:
 
 //-----------------------------------------------------------------------------
 
-class SelectionRotationField final : public MeasuredValueField {
+class DVAPI SelectionRotationField final : public MeasuredValueField {
   Q_OBJECT
 
   SelectionTool *m_tool;
@@ -544,6 +531,7 @@ public:
   ~SelectionRotationField() {}
 
   void updateStatus();
+  bool applyChange(bool addToUndo = true);
 
 protected slots:
   // add to undo is only false if mouse dragging to change the value
@@ -553,7 +541,7 @@ protected slots:
 
 //-----------------------------------------------------------------------------
 
-class SelectionMoveField final : public MeasuredValueField {
+class DVAPI SelectionMoveField final : public MeasuredValueField {
   Q_OBJECT
 
   int m_id;
@@ -574,10 +562,12 @@ protected slots:
 
 //-----------------------------------------------------------------------------
 
-class ThickChangeField final : public MeasuredValueField {
+class DVAPI ThickChangeField final : public MeasuredValueField {
   Q_OBJECT
 
   SelectionTool *m_tool;
+  std::unique_ptr<DragSelectionTool::VectorChangeThicknessTool>
+      m_changeThickTool;
 
 public:
   ThickChangeField(SelectionTool *tool, QString name);
@@ -594,7 +584,7 @@ protected slots:
 
 // The ClickableLabel class is used to allow click and dragging
 // on a label to change the value of a linked field
-class ClickableLabel : public QLabel {
+class DVAPI ClickableLabel : public QLabel {
   Q_OBJECT
 
 protected:

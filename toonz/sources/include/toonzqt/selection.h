@@ -19,6 +19,8 @@
 class QMenu;
 class QWidget;
 
+#include <QMap>
+
 //=============================================================================
 // TSelection
 //-----------------------------------------------------------------------------
@@ -65,6 +67,7 @@ public:
 
   virtual bool isEmpty() const = 0;
   virtual void selectNone()    = 0;
+  virtual bool keepItemsWhenFocusMovesTo(TSelection *) const { return false; }
 
   virtual bool addMenuActions(QMenu *menu) { return false; }
   void addMenuAction(QMenu *menu, CommandId cmdId);
@@ -74,8 +77,17 @@ public:
 
   void notifyView();
 
+  // specify alternative command name when the selection is current.
+  // the commands must be "Edit" category.
+  const QMap<CommandId, QString> &alternativeCommandNames() {
+    return m_alternativeCommandNames;
+  }
+
 private:
   View *m_view;
+
+protected:
+  QMap<CommandId, QString> m_alternativeCommandNames;
 };
 
 #endif  // TSELECTION_H

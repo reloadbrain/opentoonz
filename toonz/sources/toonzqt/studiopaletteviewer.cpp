@@ -5,7 +5,6 @@
 // TnzQt includes
 #include "toonzqt/menubarcommand.h"
 #include "toonzqt/paletteviewer.h"
-#include "toonzqt/dvdialog.h"
 #include "toonzqt/trepetitionguard.h"
 #include "toonzqt/gutil.h"
 #include "toonzqt/icongenerator.h"
@@ -21,15 +20,19 @@
 #include "toonz/sceneproperties.h"
 #include "toonz/txsheethandle.h"
 #include "toonz/txshlevelhandle.h"
+#include "toonz/preferences.h"
 
 // TnzCore includes
+#include "saveloadqsettings.h"
 #include "tconvert.h"
 #include "tundo.h"
 #include "tsystem.h"
+#include "tcolorstyles.h"
 
 #include "../toonz/menubarcommandids.h"
 
 // Qt includes
+#include <QSettings>
 #include <QHeaderView>
 #include <QContextMenuEvent>
 #include <QMenu>
@@ -40,10 +43,18 @@
 #include <QInputDialog>
 #include <QPushButton>
 #include <QDrag>
+#include <QApplication>
+#include <QLabel>
+#include <QButtonGroup>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QRadioButton>
+#include <QCheckBox>
+#include <QVBoxLayout>
+#include <QButtonGroup>
 
-#include <time.h>
+#include <ctime>
 
-using namespace std;
 using namespace PaletteViewerGUI;
 using namespace DVGui;
 
@@ -51,7 +62,7 @@ using namespace DVGui;
 namespace {
 //-----------------------------------------------------------------------------
 /*! Return true if path is in folder \b rootPath of \b StudioPalette.
-*/
+ */
 bool isInStudioPaletteFolder(TFilePath path, TFilePath rootPath) {
   if (path.getType() != "tpl") return false;
   StudioPalette *studioPalette = StudioPalette::instance();
@@ -69,7 +80,7 @@ bool isInStudioPaletteFolder(TFilePath path, TFilePath rootPath) {
 
 //-----------------------------------------------------------------------------
 /*! Return true if path is in a \b StudioPalette folder.
-*/
+ */
 bool isInStudioPalette(TFilePath path) {
   if (path.getType() != "tpl") return false;
   StudioPalette *studioPalette = StudioPalette::instance();
@@ -93,32 +104,23 @@ StudioPaletteTreeViewer::StudioPaletteTreeViewer(
     TPaletteHandle *levelPaletteHandle, TXsheetHandle *xsheetHandle,
     TXshLevelHandle *currentLevelHandle)
     : QTreeWidget(parent)
-    , m_dropItem(0)
+    , m_dropItem(nullptr)
     , m_studioPaletteHandle(studioPaletteHandle)
     , m_levelPaletteHandle(levelPaletteHandle)
     , m_currentLevelHandle(currentLevelHandle)
     , m_xsheetHandle(xsheetHandle)
     , m_folderIcon(QIcon())
-    , m_levelPaletteIcon(QIcon())
-    , m_studioPaletteIcon(QIcon()) {
+    , m_levelPaletteIcon(QIcon(":Resources/palette.svg"))
+    , m_studioPaletteIcon(QIcon(":Resources/studiopalette.svg"))
+    , m_startPos() {
   setIndentation(14);
   setAlternatingRowColors(true);
 
   header()->close();
   setUniformRowHeights(true);
-  setIconSize(QSize(21, 17));
+  setIconSize(QSize(21, 18));
 
   QList<QTreeWidgetItem *> paletteItems;
-
-  QString open  = QString(":Resources/folder_close.svg");
-  QString close = QString(":Resources/folder_open.svg");
-  m_folderIcon.addFile(close, QSize(21, 17), QIcon::Normal, QIcon::On);
-  m_folderIcon.addFile(open, QSize(21, 17), QIcon::Normal, QIcon::Off);
-
-  QString levelPaletteIcon = QString(":Resources/palette.svg");
-  m_levelPaletteIcon.addPixmap(levelPaletteIcon, QIcon::Normal, QIcon::On);
-  QString studioPaletteIcon = QString(":Resources/studiopalette.svg");
-  m_studioPaletteIcon.addPixmap(studioPaletteIcon, QIcon::Normal, QIcon::On);
 
   StudioPalette *studioPalette = StudioPalette::instance();
 
@@ -131,37 +133,30 @@ StudioPaletteTreeViewer::StudioPaletteTreeViewer(
 
   insertTopLevelItems(0, paletteItems);
 
-  bool ret = connect(this, SIGNAL(itemChanged(QTreeWidgetItem *, int)),
-                     SLOT(onItemChanged(QTreeWidgetItem *, int)));
-  ret = ret && connect(this, SIGNAL(itemClicked(QTreeWidgetItem *, int)),
-                       SLOT(onItemClicked(QTreeWidgetItem *, int)));
-  ret =
-      ret &&
-      connect(this,
-              SIGNAL(currentItemChanged(QTreeWidgetItem *, QTreeWidgetItem *)),
-              SLOT(onCurrentItemChanged(QTreeWidgetItem *, QTreeWidgetItem *)));
-  ret = ret && connect(this, SIGNAL(itemClicked(QTreeWidgetItem *, int)), this,
-                       SLOT(onTreeItemExpanded(QTreeWidgetItem *)));
+  connect(this, &QTreeWidget::itemChanged, this,
+          &StudioPaletteTreeViewer::onItemChanged);
+  connect(this, &QTreeWidget::itemClicked, this,
+          &StudioPaletteTreeViewer::onItemClicked);
+  connect(this, &QTreeWidget::currentItemChanged, this,
+          &StudioPaletteTreeViewer::onCurrentItemChanged);
 
   // refresh tree with shortcut key
   QAction *refreshAct = CommandManager::instance()->getAction(MI_RefreshTree);
-  ret                 = ret && connect(refreshAct, SIGNAL(triggered()), this,
-                       SLOT(onRefreshTreeShortcutTriggered()));
+  connect(refreshAct, &QAction::triggered, this,
+          &StudioPaletteTreeViewer::onRefreshTreeShortcutTriggered);
   addAction(refreshAct);
 
   m_palettesScanPopup = new PalettesScanPopup();
 
   setAcceptDrops(true);
 
-  // Per la selezione multipla
+  // For multiple selection
   setSelectionMode(QAbstractItemView::ExtendedSelection);
 
   StudioPalette::instance()->addListener(this);
   TProjectManager::instance()->addListener(this);
 
   refresh();
-
-  assert(ret);
 }
 
 //-----------------------------------------------------------------------------
@@ -197,8 +192,8 @@ QTreeWidgetItem *StudioPaletteTreeViewer::createRootItem(TFilePath path) {
   QString rootName = QString::fromStdWString(path.getWideName());
   if (rootName != "Global Palettes") rootName = "Project Palettes";
   QTreeWidgetItem *rootItem =
-      new QTreeWidgetItem((QTreeWidget *)0, QStringList(rootName));
-  rootItem->setIcon(0, m_folderIcon);
+      new QTreeWidgetItem((QTreeWidget *)nullptr, QStringList(rootName));
+  rootItem->setIcon(0, createQIcon("folder", true));
   rootItem->setData(1, Qt::UserRole, toQString(path));
 
   refreshItem(rootItem);
@@ -226,7 +221,7 @@ QTreeWidgetItem *StudioPaletteTreeViewer::createItem(const TFilePath path) {
   StudioPalette *studioPalette = StudioPalette::instance();
   QString itemName             = toQString(TFilePath(path.getWideName()));
   QTreeWidgetItem *item =
-      new QTreeWidgetItem((QTreeWidget *)0, QStringList(itemName));
+      new QTreeWidgetItem((QTreeWidget *)nullptr, QStringList(itemName));
   item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEditable |
                  Qt::ItemIsDragEnabled | Qt::ItemIsEnabled);
   if (studioPalette->isPalette(path)) {
@@ -236,7 +231,7 @@ QTreeWidgetItem *StudioPaletteTreeViewer::createItem(const TFilePath path) {
       item->setIcon(0, m_levelPaletteIcon);
     item->setFlags(item->flags() | Qt::ItemNeverHasChildren);
   } else if (studioPalette->isFolder(path)) {
-    item->setIcon(0, m_folderIcon);
+    item->setIcon(0, createQIcon("folder", true));
     item->setFlags(item->flags() | Qt::ItemIsDropEnabled);
   }
   item->setData(1, Qt::UserRole, toQString(path));
@@ -264,7 +259,7 @@ TFilePath StudioPaletteTreeViewer::getCurrentFolderPath() {
 QTreeWidgetItem *StudioPaletteTreeViewer::getItem(const TFilePath path) {
   QList<QTreeWidgetItem *> oldItems =
       findItems(QString(""), Qt::MatchContains, 0);
-  if (oldItems.isEmpty()) return 0;
+  if (oldItems.isEmpty()) return nullptr;
   int i;
   for (i = 0; i < (int)oldItems.size(); i++) {
     TFilePath oldItemPath(
@@ -276,7 +271,7 @@ QTreeWidgetItem *StudioPaletteTreeViewer::getItem(const TFilePath path) {
       if (item) return item;
     }
   }
-  return 0;
+  return nullptr;
 }
 
 //-----------------------------------------------------------------------------
@@ -294,15 +289,14 @@ QTreeWidgetItem *StudioPaletteTreeViewer::getFolderItem(QTreeWidgetItem *parent,
       if (item) return item;
     }
   }
-  return 0;
+  return nullptr;
 }
 
 //-----------------------------------------------------------------------------
 
 void StudioPaletteTreeViewer::resetDropItem() {
   if (!m_dropItem) return;
-  m_dropItem->setTextColor(0, Qt::black);
-  m_dropItem = 0;
+  m_dropItem = nullptr;
 }
 
 //-----------------------------------------------------------------------------
@@ -329,28 +323,16 @@ void StudioPaletteTreeViewer::refresh() {
 }
 
 //-----------------------------------------------------------------------------
-/*!When expand a tree, prepare the child items of it
-*/
-void StudioPaletteTreeViewer::onTreeItemExpanded(QTreeWidgetItem *item) {
-  if (!item) return;
 
-  // if this item was not yet opened, then get the children of this item
-  if (!m_openedItems.contains(item)) refreshItem(item);
-
-  // expand the item
-  item->setExpanded(!item->isExpanded());
-}
-
-//-----------------------------------------------------------------------------
 /*! Refresh tree only when this widget has focus
-*/
+ */
 void StudioPaletteTreeViewer::onRefreshTreeShortcutTriggered() {
   if (hasFocus()) refresh();
 }
 
 //-----------------------------------------------------------------------------
 /*! Update the content of item
-*/
+ */
 
 void StudioPaletteTreeViewer::refreshItem(QTreeWidgetItem *item) {
   struct Locals {
@@ -383,7 +365,7 @@ void StudioPaletteTreeViewer::refreshItem(QTreeWidgetItem *item) {
         (pathIndex < childrenPathCount) ? childrenPath[pathIndex] : TFilePath();
 
     QTreeWidgetItem *currentItem =
-        (itemIndex < currentChildCount) ? currentChildren[itemIndex] : 0;
+        (itemIndex < currentChildCount) ? currentChildren[itemIndex] : nullptr;
     TFilePath currentItemPath = getItemPath(currentItem);
 
     if (path == currentItemPath) {
@@ -410,24 +392,23 @@ void StudioPaletteTreeViewer::resetProjectPaletteFolder() {
   int projectPaletteIndex = 1;
   TFilePath projectPalettePath =
       StudioPalette::instance()->getProjectPalettesRoot();
-  // Prendo l'item del project palette.
+  // Get the project palette item
   QTreeWidgetItem *projectPaletteItem = topLevelItem(projectPaletteIndex);
   if (projectPaletteItem) {
-    // Se il path dell'item e' uguale a quello del project palette corrente
-    // ritorno.
+    // If the item's path equals the current project palette path, return
     if (getItemPath(projectPaletteItem) == projectPalettePath) return;
-    // Altrimenti lo rimuovo.
+    // Otherwise remove it
     removeItemWidget(projectPaletteItem, 0);
     delete projectPaletteItem;
-    // clear the item list in order to search the folder from scratch
+    // clear the item list to search the folder from scratch
     m_openedItems.clear();
     // Toonz Palette is not changed, so resurrect the ToonzPaletteRoot
     m_openedItems.insert(topLevelItem(0));
   }
   if (!TSystem::doesExistFileOrLevel(projectPalettePath)) return;
-  // Creo il nuovo item con il nuovo project folder e lo inserisco nell'albero.
+  // Create the new item with the new project folder and insert it into the tree
   // Items in the ProjectPaletteRoot are refreshed here. Stored in openedItems
-  // as well.
+  // as well
   QTreeWidgetItem *newProjectPaletteItem = createRootItem(projectPalettePath);
   insertTopLevelItem(projectPaletteIndex, newProjectPaletteItem);
 
@@ -436,10 +417,33 @@ void StudioPaletteTreeViewer::resetProjectPaletteFolder() {
 
 //-----------------------------------------------------------------------------
 
+/*! Unified click handler for both folders and palettes */
 void StudioPaletteTreeViewer::onItemClicked(QTreeWidgetItem *item, int column) {
-  if (currentItem() && m_studioPaletteHandle && m_currentPalette.getPointer()) {
-    // if(m_studioPaletteHandle->getPalette() != m_currentPalette.getPointer())
-    {
+  if (!item || !m_studioPaletteHandle) return;
+
+  TFilePath path               = getItemPath(item);
+  StudioPalette *studioPalette = StudioPalette::instance();
+
+  if (studioPalette->isFolder(path)) {
+    // Handle folder click: toggle expansion with lazy loading
+    if (!m_openedItems.contains(item)) {
+      refreshItem(item);
+      m_openedItems.insert(item);
+    }
+
+    // Toggle expansion state
+    bool wasExpanded = item->isExpanded();
+    item->setExpanded(!wasExpanded);
+
+  } else if (studioPalette->isPalette(path)) {
+    // Handle palette click: load palette
+    if (m_currentPalette && getItemPath(currentItem()) == path) {
+      return;  // Already current, no need to reload
+    }
+
+    m_currentPalette = studioPalette->getPalette(path, false);
+
+    if (m_currentPalette && m_currentPalette.getPointer()) {
       m_studioPaletteHandle->setPalette(m_currentPalette.getPointer());
       m_studioPaletteHandle->notifyPaletteSwitched();
       StudioPaletteCmd::updateAllLinkedStyles(m_levelPaletteHandle,
@@ -447,12 +451,11 @@ void StudioPaletteTreeViewer::onItemClicked(QTreeWidgetItem *item, int column) {
     }
   }
 }
-
 //-----------------------------------------------------------------------------
 
 void StudioPaletteTreeViewer::onItemChanged(QTreeWidgetItem *item, int column) {
   if (item != currentItem() || isRootItem(item)) return;
-  wstring name      = item->text(column).toStdWString();
+  std::wstring name = item->text(column).toStdWString();
   TFilePath oldPath = getCurrentFolderPath();
   if (oldPath.isEmpty() || name.empty() || oldPath.getWideName() == name)
     return;
@@ -473,7 +476,7 @@ void StudioPaletteTreeViewer::onItemChanged(QTreeWidgetItem *item, int column) {
 
 //-----------------------------------------------------------------------------
 /*! Called when the current palette is switched
-*/
+ */
 void StudioPaletteTreeViewer::onCurrentItemChanged(QTreeWidgetItem *current,
                                                    QTreeWidgetItem *previous) {
   TFilePath oldPath = getItemPath(previous);
@@ -484,26 +487,39 @@ void StudioPaletteTreeViewer::onCurrentItemChanged(QTreeWidgetItem *current,
     TFilePath oldPath = StudioPalette::instance()->getPalettePath(
         m_currentPalette->getGlobalName());
     if (oldPath == newPath) return;
-    wstring gname = m_currentPalette->getGlobalName();
-    QString question;
-    question = "The current palette " +
-               QString::fromStdWString(oldPath.getWideString()) +
-               " \nin the studio palette has been modified. Do you want to "
-               "save your changes?";
-    int ret = DVGui::MsgBox(question, QObject::tr("Save"),
-                            QObject::tr("Discard"), QObject::tr("Cancel"), 0);
+    std::wstring gname = m_currentPalette->getGlobalName();
+    QString question =
+        tr("The current palette %1\nin the studio palette has been modified. "
+           "Do you want to "
+           "save your changes?")
+            .arg(QString::fromStdWString(oldPath.getWideString()));
+    int ret =
+        DVGui::MsgBox(question, tr("Save"), tr("Discard"), tr("Cancel"), 0);
     if (ret == 3) {
       setCurrentItem(getItem(oldPath));
       return;
     }
     if (ret == 1) {
-      // If the palette is level palette (i.e. NOT stdio palette), just
-      // overwrite it
-      if (gname.empty())
-        StudioPalette::instance()->save(oldPath, m_currentPalette.getPointer());
-      else
-        StudioPalette::instance()->setPalette(
-            oldPath, m_currentPalette.getPointer(), false);
+      try {
+        // If the palette is level palette (i.e. NOT stdio palette), just
+        // overwrite it
+        if (gname.empty())
+          StudioPalette::instance()->save(oldPath,
+                                          m_currentPalette.getPointer());
+        else
+          StudioPalette::instance()->setPalette(
+              oldPath, m_currentPalette.getPointer(), false);
+      } catch (TSystemException se) {
+        DVGui::warning(QString::fromStdWString(se.getMessage()));
+        setCurrentItem(previous);
+        return;
+      } catch (...) {
+        DVGui::warning(
+            QString::fromStdWString(oldPath.getWideString() + L"\n") +
+            tr("Failed to save palette."));
+        setCurrentItem(previous);
+        return;
+      }
     }
     m_currentPalette->setDirtyFlag(false);
   }
@@ -556,7 +572,7 @@ void StudioPaletteTreeViewer::addNewFolder() {
 
 //-----------------------------------------------------------------------------
 /*! Convert level palette to studio palette.
-*/
+ */
 void StudioPaletteTreeViewer::convertToStudioPalette() {
   TFilePath path               = getItemPath(currentItem());
   StudioPalette *studioPalette = StudioPalette::instance();
@@ -573,17 +589,17 @@ void StudioPaletteTreeViewer::convertToStudioPalette() {
       return;
     }
 
-    QString question;
-    question = QString::fromStdWString(
-        L"Convert " + path.getWideString() +
-        L" to Studio Palette and Overwrite. \nAre you sure ?");
-    int ret = DVGui::MsgBox(question, QObject::tr("Yes"), QObject::tr("No"));
+    QString question =
+        tr("Convert %1 to Studio Palette and Overwrite. \nAre you sure ?")
+            .arg(QString::fromStdWString(path.getWideString()));
+    int ret = DVGui::MsgBox(question, tr("Convert"), tr("Cancel"));
     if (ret == 0 || ret == 2) return;
 
     // apply global name
     time_t ltime;
     time(&ltime);
-    wstring gname = std::to_wstring(ltime) + L"_" + std::to_wstring(rand());
+    std::wstring gname =
+        std::to_wstring(ltime) + L"_" + std::to_wstring(rand());
     m_currentPalette->setGlobalName(gname);
     studioPalette->setStylesGlobalNames(m_currentPalette.getPointer());
     studioPalette->save(path, m_currentPalette.getPointer());
@@ -604,7 +620,7 @@ void StudioPaletteTreeViewer::deleteItem(QTreeWidgetItem *item) {
   if (item->childCount() > 0) {
     QString question;
     question = tr("This folder is not empty. Delete anyway?");
-    int ret  = DVGui::MsgBox(question, QObject::tr("Yes"), QObject::tr("No"));
+    int ret  = DVGui::MsgBox(question, tr("Delete"), tr("Cancel"));
     if (ret == 0 || ret == 2) return;
   }
 
@@ -658,6 +674,133 @@ void StudioPaletteTreeViewer::searchForPalette() {
   if (ret == QDialog::Accepted) refresh();
 }
 
+void StudioPaletteTreeViewer::setAsDefault() {
+  TFilePath srcPath = getCurrentItemPath();
+  if (srcPath.isEmpty()) return;
+
+  StudioPalette *studioPalette = StudioPalette::instance();
+
+  struct DialogResult {
+    int paletteType;     // 1-4: ToonzRaster/Vector/Raster/Cleanup
+    bool keepLink;       // true: maintain StudioPalette link, false: break link
+    bool applyToGlobal;  // true: save to global directory as well
+  };
+
+  DialogResult result;
+
+  QDialog dialog(this);
+  dialog.setWindowTitle(tr("Set As Default Palette"));
+
+  QVBoxLayout *layout = new QVBoxLayout(&dialog);
+
+  QLabel *infoLabel = new QLabel(tr("Select default palette type:"), &dialog);
+  layout->addWidget(infoLabel);
+
+  QButtonGroup *typeGroup = new QButtonGroup(&dialog);
+  QRadioButton *rasterBtn =
+      new QRadioButton(tr("Default Toonz Raster Palette"), &dialog);
+  QRadioButton *vectorBtn =
+      new QRadioButton(tr("Default Toonz Vector Palette"), &dialog);
+  QRadioButton *drawingBtn =
+      new QRadioButton(tr("Default Raster Palette"), &dialog);
+  QRadioButton *cleanupBtn =
+      new QRadioButton(tr("Default Cleanup Palette"), &dialog);
+
+  typeGroup->addButton(rasterBtn, 1);
+  typeGroup->addButton(vectorBtn, 2);
+  typeGroup->addButton(drawingBtn, 3);
+  typeGroup->addButton(cleanupBtn, 4);
+  rasterBtn->setChecked(true);
+
+  layout->addWidget(rasterBtn);
+  layout->addWidget(vectorBtn);
+  layout->addWidget(drawingBtn);
+  layout->addWidget(cleanupBtn);
+
+  layout->addSpacing(10);
+
+  QCheckBox *keepLinkCheckBox =
+      new QCheckBox(tr("Keep Link to StudioPalette"), &dialog);
+  // keepLinkCheckBox->setToolTip(tr(""));
+  keepLinkCheckBox->setChecked(true);
+  layout->addWidget(keepLinkCheckBox);
+
+  layout->addSpacing(10);
+
+  QCheckBox *globalCheckBox = new QCheckBox(tr("Apply to Global"), &dialog);
+  // globalCheckBox->setToolTip(tr(""));
+  globalCheckBox->setChecked(true);
+  layout->addWidget(globalCheckBox);
+
+  layout->addSpacing(20);
+
+  QDialogButtonBox *buttonBox =
+      new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  connect(buttonBox, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+  connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  layout->addWidget(buttonBox);
+
+  if (dialog.exec() != QDialog::Accepted) return;
+
+  result.paletteType   = typeGroup->checkedId();
+  result.keepLink      = keepLinkCheckBox->isChecked();
+  result.applyToGlobal = globalCheckBox->isChecked();
+
+  std::string fileName;
+  TFilePath folderPath;
+  TFilePath dstPath;
+
+  switch (result.paletteType) {
+  case 1:
+    fileName = "Toonz_Raster_Palette.tpl";
+    break;
+  case 2:
+    fileName = "Toonz_Vector_Palette.tpl";
+    break;
+  case 3:
+    fileName = "Raster_Drawing_Palette.tpl";
+    break;
+  case 4:
+    fileName   = "Cleanup_Palette.tpl";
+    folderPath = studioPalette->getLevelPalettesRoot() + "Default Palettes";
+    TSystem::copyFile(folderPath + fileName, srcPath, true);
+    return;
+  default:
+    return;
+  }
+
+  TPalette *srcPalette = studioPalette->getPalette(srcPath);
+  if (!srcPalette) return;
+
+  for (int i = 0; i < srcPalette->getPageCount(); ++i) {
+    TPalette::Page *page = srcPalette->getPage(i);
+    for (int j = 0; j < page->getStyleCount(); ++j) {
+      TColorStyle *cs = page->getStyle(j);
+      if (result.keepLink)
+        // Keep link to StudioPalette
+        cs->setOriginalName(cs->getName());
+      else
+        cs->setGlobalName(L"");
+    }
+  }
+
+  folderPath = studioPalette->getProjectPalettesRoot();
+  dstPath    = folderPath + fileName;
+  if (TSystem::doesExistFileOrLevel(dstPath))
+    TSystem::removeFileOrLevel(dstPath);
+  TOStream os(dstPath);
+  if (srcPalette) os << srcPalette;
+
+  if (result.applyToGlobal) {
+    folderPath = studioPalette->getLevelPalettesRoot() + "Default Palettes";
+    dstPath    = folderPath + fileName;
+    TOStream os(dstPath);
+    if (srcPalette) os << srcPalette;
+  }
+
+  delete srcPalette;
+  refresh();
+}
 //-----------------------------------------------------------------------------
 
 class InvalidateIconsUndo final : public TUndo {
@@ -685,35 +828,28 @@ public:
 
 //-----------------------------------------------------------------------------
 
-class AdjustPaletteDialog final : public DVGui::Dialog {
-private:
-  IntField *m_tolerance;
+AdjustPaletteDialog::AdjustPaletteDialog()
+    : Dialog(nullptr, true, true, "Adjust Current Level to This Palette") {
+  setWindowTitle(tr("Adjust Current Level to This Palette"));
 
-public:
-  int getTolerance() { return m_tolerance->getValue(); }
+  beginVLayout();
+  m_tolerance = new IntField(this);
+  m_tolerance->setRange(0, 255);
+  m_tolerance->setValue(0);
+  addWidget(tr("Tolerance"), m_tolerance);
+  endVLayout();
 
-  AdjustPaletteDialog()
-      : Dialog(0, true, true, "Adjust Current Level to This Palette") {
-    setWindowTitle(tr("Adjust Current Level to This Palette"));
+  QPushButton *okBtn = new QPushButton(tr("Apply"), this);
+  okBtn->setDefault(true);
+  QPushButton *cancelBtn = new QPushButton(tr("Cancel"), this);
+  bool ret1 = connect(okBtn, &QPushButton::clicked, this, &QDialog::accept);
+  bool ret2 = connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+  assert(ret1 && ret2);
 
-    beginVLayout();
-    m_tolerance = new IntField(this);
-    m_tolerance->setRange(0, 255);
-    m_tolerance->setValue(0);
-    addWidget(tr("Tolerance"), m_tolerance);
-    endVLayout();
+  addButtonBarWidget(okBtn, cancelBtn);
+}
 
-    QPushButton *okBtn = new QPushButton(tr("Apply"), this);
-    okBtn->setDefault(true);
-    QPushButton *cancelBtn = new QPushButton(tr("Cancel"), this);
-    bool ret = connect(okBtn, SIGNAL(clicked()), this, SLOT(accept()));
-    ret = ret && connect(cancelBtn, SIGNAL(clicked()), this, SLOT(reject()));
-    assert(ret);
-
-    addButtonBarWidget(okBtn, cancelBtn);
-  }
-};
-
+int AdjustPaletteDialog::getTolerance() { return m_tolerance->getValue(); }
 //-------------------------------------------------------------------------------------------------
 
 void StudioPaletteTreeViewer::loadInCurrentPaletteAndAdaptLevel() {
@@ -722,6 +858,9 @@ void StudioPaletteTreeViewer::loadInCurrentPaletteAndAdaptLevel() {
 
   TPalette *palette = m_levelPaletteHandle->getPalette();
   if (!palette) return;
+
+  // prevent crash when the command is applied to the palette level
+  if (!m_currentLevelHandle->getSimpleLevel()) return;
 
   TPalette *newPalette =
       StudioPalette::instance()->getPalette(getItemPath(items[0]), true);
@@ -746,6 +885,11 @@ that the last operation is the icon refresh...
   StudioPaletteCmd::loadIntoCurrentPalette(m_levelPaletteHandle, newPalette,
                                            m_currentLevelHandle,
                                            apd.getTolerance());
+
+  m_currentLevelHandle->getSimpleLevel()->setDirtyFlag(true);
+
+  // TApp::instance()->getCurrentLevel()->notifyLevelChange();
+  // No need to notice user
 
   TUndoManager::manager()->add(new InvalidateIconsUndo(m_currentLevelHandle));
 
@@ -810,21 +954,20 @@ void StudioPaletteTreeViewer::replaceCurrentPalette() {
 
   QString label;
   if (count != 1)  // replacing to multiple palettes
-    label = QString::fromStdWString(
-        L"Replacing all selected palettes with the palette \"" +
-        current->getPaletteName() + L"\". \nAre you sure ?");
+    label = tr("Replacing all selected palettes with the palette \"%1\". \nAre "
+               "you sure ?")
+                .arg(QString::fromStdWString(current->getPaletteName()));
   else {
     TPalette *dstPalette =
         StudioPalette::instance()->getPalette(getItemPath(items[0]));
     if (!dstPalette) return;
-    label = QString::fromStdWString(
-        L"Replacing the palette \"" + dstPalette->getPaletteName() +
-        L"\" with the palette \"" + current->getPaletteName() +
-        L"\". \nAre you sure ?");
+    label = tr("Replacing the palette \"%1\" with the palette \"%2\". \nAre "
+               "you sure ?")
+                .arg(QString::fromStdWString(dstPalette->getPaletteName()))
+                .arg(QString::fromStdWString(current->getPaletteName()));
   }
 
-  int ret =
-      DVGui::MsgBox(label, QObject::tr("Replace"), QObject::tr("Cancel"), 1);
+  int ret = DVGui::MsgBox(label, tr("Replace"), tr("Cancel"), 1);
   if (ret == 0 || ret == 2) return;
 
   TUndoManager::manager()->beginBlock();
@@ -872,7 +1015,7 @@ void StudioPaletteTreeViewer::contextMenuEvent(QContextMenuEvent *event) {
 
   StudioPalette *studioPalette = StudioPalette::instance();
 
-  // Menu' per la selezione singola
+  // Menu for single selection
   QList<QTreeWidgetItem *> items = selectedItems();
   int count                      = items.size();
   if (count == 1) {
@@ -885,53 +1028,81 @@ void StudioPaletteTreeViewer::contextMenuEvent(QContextMenuEvent *event) {
 
     QMenu menu(this);
     if (isFolder) {
-      createMenuAction(menu, "", tr("New Palette"), "addNewPalette()");
-      createMenuAction(menu, "", tr("New Folder"), "addNewFolder()");
+      QAction *newPaletteAct = menu.addAction(tr("New Palette"));
+      connect(newPaletteAct, &QAction::triggered, this,
+              &StudioPaletteTreeViewer::addNewPalette);
+
+      QAction *newFolderAct = menu.addAction(tr("New Folder"));
+      connect(newFolderAct, &QAction::triggered, this,
+              &StudioPaletteTreeViewer::addNewFolder);
     }
 
     if (studioPalette->isFolder(path) &&
         studioPalette->getLevelPalettesRoot() != path &&
         studioPalette->getProjectPalettesRoot() != path) {
       menu.addSeparator();
-      createMenuAction(menu, "", tr("Delete Folder"), "deleteItems()");
+      QAction *deleteFolderAct = menu.addAction(tr("Delete Folder"));
+      connect(deleteFolderAct, &QAction::triggered, this,
+              &StudioPaletteTreeViewer::deleteItems);
     } else if (studioPalette->isPalette(path)) {
       if (m_studioPaletteHandle->getPalette()) {
-        createMenuAction(menu, "MI_LoadIntoCurrentPalette",
-                         tr("Load into Current Palette"),
-                         "loadInCurrentPalette()");
-        createMenuAction(menu, "MI_AdjustCurrentLevelToPalette",
-                         tr("Adjust Current Level to This Palette"),
-                         "loadInCurrentPaletteAndAdaptLevel()");
-        createMenuAction(menu, "MI_MergeToCurrentPalette",
-                         tr("Merge to Current Palette"),
-                         "mergeToCurrentPalette()");
+        QAction *setAsDefaultAct = menu.addAction(tr("Set As..."));
+        connect(setAsDefaultAct, &QAction::triggered, this,
+                &StudioPaletteTreeViewer::setAsDefault);
+
+        menu.addSeparator();
+
+        QAction *loadIntoCurrentAct =
+            menu.addAction(tr("Load into Current Palette"));
+        connect(loadIntoCurrentAct, &QAction::triggered, this,
+                &StudioPaletteTreeViewer::loadInCurrentPalette);
+
+        QAction *adjustLevelAct =
+            menu.addAction(tr("Adjust Current Level to This Palette"));
+        connect(adjustLevelAct, &QAction::triggered, this,
+                &StudioPaletteTreeViewer::loadInCurrentPaletteAndAdaptLevel);
+
+        QAction *mergeToCurrentAct =
+            menu.addAction(tr("Merge to Current Palette"));
+        connect(mergeToCurrentAct, &QAction::triggered, this,
+                &StudioPaletteTreeViewer::mergeToCurrentPalette);
+
         if (!m_studioPaletteHandle->getPalette()->isLocked()) {
-          createMenuAction(menu, "MI_ReplaceWithCurrentPalette",
-                           tr("Replace with Current Palette"),
-                           "replaceCurrentPalette()");
+          QAction *replaceWithCurrentAct =
+              menu.addAction(tr("Replace with Current Palette"));
+          connect(replaceWithCurrentAct, &QAction::triggered, this,
+                  &StudioPaletteTreeViewer::replaceCurrentPalette);
+
           menu.addSeparator();
-          createMenuAction(menu, "MI_DeletePalette", tr("Delete Palette"),
-                           "deleteItems()");
+          QAction *deletePaletteAct = menu.addAction(tr("Delete Palette"));
+          connect(deletePaletteAct, &QAction::triggered, this,
+                  &StudioPaletteTreeViewer::deleteItems);
         }
       }
       if (!studioPalette->hasGlobalName(path)) {
         menu.addSeparator();
-        createMenuAction(menu, "",
-                         tr("Convert to Studio Palette and Overwrite"),
-                         "convertToStudioPalette()");
+        QAction *convertAct =
+            menu.addAction(tr("Convert to Studio Palette and Overwrite"));
+        connect(convertAct, &QAction::triggered, this,
+                &StudioPaletteTreeViewer::convertToStudioPalette);
       }
     }
 
     if (isFolder) {
       menu.addSeparator();
-      createMenuAction(menu, "", tr("Search for Palettes"),
-                       "searchForPalette()");
+      QAction *searchAct = menu.addAction(tr("Search for Palettes"));
+      connect(searchAct, &QAction::triggered, this,
+              &StudioPaletteTreeViewer::searchForPalette);
+
+      QAction *refreshAct = menu.addAction(tr("Refresh"));
+      connect(refreshAct, &QAction::triggered, this,
+              &StudioPaletteTreeViewer::refresh);
     }
     menu.exec(event->globalPos());
     return;
   }
 
-  // Menu' per la selezione multipla
+  // Menu for multiple selection
   // Verify if click position is in a row containing an item.
   bool areAllPalette      = true;
   bool isClickInSelection = false;
@@ -940,35 +1111,42 @@ void StudioPaletteTreeViewer::contextMenuEvent(QContextMenuEvent *event) {
     QTreeWidgetItem *item = items[i];
     QRect rect            = visualItemRect(item);
     if (QRect(0, rect.y(), width(), rect.height()).contains(event->pos()))
-      isClickInSelection                             = true;
-    TFilePath path                                   = getItemPath(item);
+      isClickInSelection = true;
+    TFilePath path = getItemPath(item);
     if (studioPalette->isFolder(path)) areAllPalette = false;
   }
   if (!isClickInSelection) return;
 
   QMenu menu(this);
   if (areAllPalette) {
-    createMenuAction(menu, "", tr("Load into Current Palette"),
-                     "loadInCurrentPalette()");
-    createMenuAction(menu, "", tr("Merge to Current Palette"),
-                     "mergeToCurrentPalette()");
-    createMenuAction(menu, "", tr("Replace with Current Palette"),
-                     "replaceCurrentPalette()");
+    QAction *loadAct = menu.addAction(tr("Load into Current Palette"));
+    connect(loadAct, &QAction::triggered, this,
+            &StudioPaletteTreeViewer::loadInCurrentPalette);
+
+    QAction *mergeAct = menu.addAction(tr("Merge to Current Palette"));
+    connect(mergeAct, &QAction::triggered, this,
+            &StudioPaletteTreeViewer::mergeToCurrentPalette);
+
+    QAction *replaceAct = menu.addAction(tr("Replace with Current Palette"));
+    connect(replaceAct, &QAction::triggered, this,
+            &StudioPaletteTreeViewer::replaceCurrentPalette);
+
     menu.addSeparator();
   }
-  createMenuAction(menu, "", tr("Delete"), "deleteItems()");
+
+  QAction *deleteAct = menu.addAction(tr("Delete"));
+  connect(deleteAct, &QAction::triggered, this,
+          &StudioPaletteTreeViewer::deleteItems);
 
   menu.exec(event->globalPos());
 }
 
 //-----------------------------------------------------------------------------
 
-void StudioPaletteTreeViewer::createMenuAction(QMenu &menu, const char *id,
-                                               QString name, const char *slot) {
-  QAction *act = menu.addAction(name);
-  string slotName(slot);
-  slotName = string("1") + slotName;
-  connect(act, SIGNAL(triggered()), slotName.c_str());
+void StudioPaletteTreeViewer::mousePressEvent(QMouseEvent *event) {
+  QTreeWidget::mousePressEvent(event);
+  // If left button is not pressed return
+  if (event->button() == Qt::LeftButton) m_startPos = event->pos();
 }
 
 //-----------------------------------------------------------------------------
@@ -976,7 +1154,16 @@ void StudioPaletteTreeViewer::createMenuAction(QMenu &menu, const char *id,
 void StudioPaletteTreeViewer::mouseMoveEvent(QMouseEvent *event) {
   // If left button is not pressed return; is not drag event.
   if (!(event->buttons() & Qt::LeftButton)) return;
-  startDragDrop();
+  if (!m_startPos.isNull() && (m_startPos - event->pos()).manhattanLength() >=
+                                  QApplication::startDragDistance())
+    startDragDrop();
+}
+
+//-----------------------------------------------------------------------------
+
+void StudioPaletteTreeViewer::mouseReleaseEvent(QMouseEvent *event) {
+  QTreeWidget::mouseReleaseEvent(event);
+  if (event->button() == Qt::LeftButton) m_startPos = QPoint();
 }
 
 //-----------------------------------------------------------------------------
@@ -985,26 +1172,24 @@ void StudioPaletteTreeViewer::startDragDrop() {
   TRepetitionGuard guard;
   if (!guard.hasLock()) return;
 
-  QDrag *drag         = new QDrag(this);
-  QMimeData *mimeData = new QMimeData;
   QList<QUrl> urls;
-
-  QList<QTreeWidgetItem *> items = selectedItems();
-  int i;
-
-  for (i = 0; i < items.size(); i++) {
-    // Sposto solo le palette.
-    TFilePath path = getItemPath(items[i]);
+  for (QTreeWidgetItem *item : selectedItems()) {
+    TFilePath path = getItemPath(item);
     if (!path.isEmpty() &&
         (path.getType() == "tpl" || path.getType() == "pli" ||
-         path.getType() == "tlv" || path.getType() == "tnz"))
-      urls.append(pathToUrl(path));
+         path.getType() == "tlv" || path.getType() == "tnz")) {
+      urls << pathToUrl(path);
+    }
   }
+
   if (urls.isEmpty()) return;
+
+  QMimeData *mimeData = new QMimeData;
   mimeData->setUrls(urls);
+
+  QDrag *drag = new QDrag(this);
   drag->setMimeData(mimeData);
-  Qt::DropAction dropAction = drag->exec(Qt::CopyAction | Qt::MoveAction);
-  viewport()->update();
+  drag->exec(Qt::CopyAction | Qt::MoveAction);
 }
 
 //-----------------------------------------------------------------------------
@@ -1018,13 +1203,13 @@ void StudioPaletteTreeViewer::dragEnterEvent(QDragEnterEvent *event) {
     int count        = urls.size();
     if (count == 0) return;
 
-    // Controllo che almeno un url del drag sia una palette da spostare.
+    // Check that at least one url in the drag is a palette to move.
     bool isPalette = false;
     int i;
     for (i = 0; i < count; i++) {
       QUrl url = urls[i];
       TFilePath path(url.toLocalFile().toStdWString());
-      if (!path.isEmpty() &&
+      if (!path.isEmpty() && isInStudioPalette(path) &&
           (path.getType() == "tpl" || path.getType() == "pli" ||
            path.getType() == "tlv" || path.getType() == "tnz")) {
         isPalette = true;
@@ -1045,8 +1230,6 @@ void StudioPaletteTreeViewer::dragMoveEvent(QDragMoveEvent *event) {
   QTreeWidgetItem *item = itemAt(event->pos());
   TFilePath newPath     = getItemPath(item);
 
-  if (m_dropItem) m_dropItem->setTextColor(0, Qt::black);
-
   if (item) {
     // drop will not be executed on the same item
     const QMimeData *mimeData = event->mimeData();
@@ -1054,7 +1237,7 @@ void StudioPaletteTreeViewer::dragMoveEvent(QDragMoveEvent *event) {
       TFilePath path =
           TFilePath(mimeData->urls()[0].toLocalFile().toStdWString());
       if (path == getItemPath(item)) {
-        m_dropItem = 0;
+        m_dropItem = nullptr;
         event->ignore();
         viewport()->update();
         return;
@@ -1068,7 +1251,7 @@ void StudioPaletteTreeViewer::dragMoveEvent(QDragMoveEvent *event) {
     m_dropItem = item;
     event->acceptProposedAction();
   } else {
-    m_dropItem = 0;
+    m_dropItem = nullptr;
     event->ignore();
   }
   viewport()->update();
@@ -1122,7 +1305,7 @@ void StudioPaletteTreeViewer::dropEvent(QDropEvent *event) {
     pltName = tr("the palette \"%1\"")
                   .arg(QString::fromStdWString(palettePaths[0].getWideName()));
   else
-    pltName       = tr("the selected palettes");
+    pltName = tr("the selected palettes");
   QString dstName = QString::fromStdWString(newPath.getWideName());
 
   QString question =
@@ -1130,6 +1313,7 @@ void StudioPaletteTreeViewer::dropEvent(QDropEvent *event) {
   int ret = DVGui::MsgBox(question, tr("Move"), tr("Cancel"));
   if (ret == 0 || ret == 2) return;
 
+  bool paletteMoved = false;
   TUndoManager::manager()->beginBlock();
   for (int i = 0; i < palettePaths.size(); i++) {
     TFilePath path = palettePaths[i];
@@ -1139,6 +1323,7 @@ void StudioPaletteTreeViewer::dropEvent(QDropEvent *event) {
           TFilePath(path.getWideName() + ::to_wstring(path.getDottedType()));
       try {
         StudioPaletteCmd::movePalette(newPalettePath, path);
+        paletteMoved = true;
       } catch (TException &e) {
         error("Can't rename palette: " +
               QString(::to_string(e.getMessage()).c_str()));
@@ -1148,8 +1333,10 @@ void StudioPaletteTreeViewer::dropEvent(QDropEvent *event) {
     }
   }
   TUndoManager::manager()->endBlock();
-  event->setDropAction(Qt::MoveAction);
-  event->accept();
+  if (paletteMoved) {
+    event->setDropAction(Qt::MoveAction);
+    event->accept();
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -1180,7 +1367,7 @@ StudioPaletteViewer::StudioPaletteViewer(QWidget *parent,
   // First Splitter Widget
   QWidget *treeWidget      = new QWidget(this);
   QVBoxLayout *treeVLayout = new QVBoxLayout(treeWidget);
-  treeVLayout->setMargin(0);
+  treeVLayout->setContentsMargins(0, 0, 0, 0);
   treeVLayout->setSpacing(0);
 
   m_studioPaletteTreeViewer = new StudioPaletteTreeViewer(
@@ -1191,17 +1378,17 @@ StudioPaletteViewer::StudioPaletteViewer(QWidget *parent,
   treeWidget->setLayout(treeVLayout);
 
   // Second Splitter Widget
-  PaletteViewer *studioPaletteViewer =
+  m_studioPaletteViewer =
       new PaletteViewer(this, PaletteViewerGUI::STUDIO_PALETTE);
-  studioPaletteViewer->setObjectName("PaletteViewerInStudioPalette");
-  studioPaletteViewer->setXsheetHandle(xsheetHandle);
-  studioPaletteViewer->setPaletteHandle(studioPaletteHandle);
-  studioPaletteViewer->setFrameHandle(frameHandle);
+  m_studioPaletteViewer->setObjectName("PaletteViewerInStudioPalette");
+  m_studioPaletteViewer->setXsheetHandle(xsheetHandle);
+  m_studioPaletteViewer->setPaletteHandle(studioPaletteHandle);
+  m_studioPaletteViewer->setFrameHandle(frameHandle);
 
   addWidget(treeWidget);
-  addWidget(studioPaletteViewer);
+  addWidget(m_studioPaletteViewer);
 
-  setFocusProxy(studioPaletteViewer);
+  setFocusProxy(m_studioPaletteViewer);
 }
 
 //-----------------------------------------------------------------------------
@@ -1210,7 +1397,30 @@ StudioPaletteViewer::~StudioPaletteViewer() {}
 
 //-----------------------------------------------------------------------------
 /*! In order to save current palette from the tool button in the PageViewer.
-*/
+ */
 TFilePath StudioPaletteViewer::getCurrentItemPath() {
   return m_studioPaletteTreeViewer->getCurrentItemPath();
+}
+
+//-----------------------------------------------------------------------------
+
+int StudioPaletteViewer::getViewMode() const {
+  return m_studioPaletteViewer->getViewMode();
+}
+
+//-----------------------------------------------------------------------------
+
+void StudioPaletteViewer::setViewMode(int mode) {
+  m_studioPaletteViewer->setViewMode(
+      (PaletteViewerGUI::PageViewer::ViewMode)mode);
+}
+
+//-----------------------------------------------------------------------------
+
+void StudioPaletteViewer::save(QSettings &settings) const {
+  m_studioPaletteViewer->save(settings);
+}
+
+void StudioPaletteViewer::load(QSettings &settings) {
+  m_studioPaletteViewer->load(settings);
 }

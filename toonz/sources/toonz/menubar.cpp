@@ -1,6 +1,7 @@
 
 
 #include "menubar.h"
+#include "customhelplink.h"
 
 // Tnz6 includes
 #include "menubarcommandids.h"
@@ -35,6 +36,7 @@
 #include "tsystem.h"
 
 // Qt includes
+#include <QCoreApplication>
 #include <QIcon>
 #include <QPainter>
 #include <QMouseEvent>
@@ -52,6 +54,89 @@ UrlOpener dvHome(QUrl("http://www.toonz.com/"));
 UrlOpener manual(QUrl("file:///C:/gmt/butta/M&C in EU.pdf"));
 
 TEnv::IntVar LockRoomTabToggle("LockRoomTabToggle", 0);
+
+namespace {
+
+void ensureQuicklinkAction(QMenu *helpMenu) {
+  QAction *quicklink = CommandManager::instance()->getAction(MI_Quicklink);
+  if (!quicklink || helpMenu->actions().contains(quicklink)) return;
+
+  const QList<QAction *> actions = helpMenu->actions();
+  QAction *whatsNew = CommandManager::instance()->getAction(MI_OpenWhatsNew);
+  int whatsNewIndex = actions.indexOf(whatsNew);
+  if (whatsNewIndex >= 0) {
+    QAction *before = whatsNewIndex + 1 < actions.size()
+                          ? actions.at(whatsNewIndex + 1)
+                          : nullptr;
+    if (before)
+      helpMenu->insertAction(before, quicklink);
+    else
+      helpMenu->addAction(quicklink);
+    return;
+  }
+
+  QAction *about = CommandManager::instance()->getAction(MI_About);
+  if (actions.contains(about))
+    helpMenu->insertAction(about, quicklink);
+  else
+    helpMenu->addAction(quicklink);
+}
+
+void enableQuicklinkEditing(QMenu *helpMenu) {
+  const char *propertyName = "quicklinkEditingEnabled";
+  if (helpMenu->property(propertyName).toBool()) return;
+  helpMenu->setProperty(propertyName, true);
+  helpMenu->setContextMenuPolicy(Qt::CustomContextMenu);
+
+  QObject::connect(
+      helpMenu, &QWidget::customContextMenuRequested, helpMenu,
+      [helpMenu](const QPoint &pos) {
+        QAction *quicklink =
+            CommandManager::instance()->getAction(MI_Quicklink);
+        if (helpMenu->actionAt(pos) != quicklink) return;
+
+        QMenu editMenu(helpMenu);
+        QAction *editLink = editMenu.addAction(
+            QCoreApplication::translate("MainWindow", "Edit Link..."));
+        if (editMenu.exec(helpMenu->mapToGlobal(pos)) != editLink) return;
+
+        bool ok      = false;
+        QString link = DVGui::getText(
+            QCoreApplication::translate("MainWindow", "Edit Quicklink"),
+            QCoreApplication::translate("MainWindow", "Link:"),
+            CustomHelpLink::current(), &ok);
+        if (ok) CustomHelpLink::set(link);
+      });
+}
+
+void ensureHelpActions(QMenu *helpMenu) {
+  ensureQuicklinkAction(helpMenu);
+  enableQuicklinkEditing(helpMenu);
+}
+
+bool menuContainsAction(QMenu *menu, QAction *target) {
+  for (QAction *action : menu->actions()) {
+    if (action == target) return true;
+    if (action->menu() && menuContainsAction(action->menu(), target))
+      return true;
+  }
+  return false;
+}
+
+void ensureAlignmentPanelAction(QMenu *windowsMenu) {
+  QAction *alignment =
+      CommandManager::instance()->getAction(MI_OpenAlignmentPanel);
+  if (!alignment || menuContainsAction(windowsMenu, alignment)) return;
+
+  QAction *customPanels =
+      CommandManager::instance()->getAction(MI_OpenCustomPanels);
+  if (windowsMenu->actions().contains(customPanels))
+    windowsMenu->insertAction(customPanels, alignment);
+  else
+    windowsMenu->addAction(alignment);
+}
+
+}  // namespace
 
 //=============================================================================
 // RoomTabWidget
@@ -117,7 +202,7 @@ void RoomTabWidget::mouseReleaseEvent(QMouseEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! Set a text field with focus in event position to edit tab name.
-*/
+ */
 void RoomTabWidget::mouseDoubleClickEvent(QMouseEvent *event) {
   if (m_isLocked) return;
   int index = tabAt(event->pos());
@@ -242,6 +327,14 @@ void StackedMenuBar::createMenuBarByName(const QString &roomName) {
   /* OSX では stacked menu が動いていないのでとりあえず full のみ作成する */
   addWidget(createFullMenuBar());
 #endif
+  // Legacy room menus also need the panel when no saved menu is available.
+  QMenuBar *menuBar = qobject_cast<QMenuBar *>(widget(count() - 1));
+  if (menuBar) {
+    for (QAction *action : menuBar->actions()) {
+      if (action->menu() && action->menu()->title() == tr("Windows"))
+        ensureAlignmentPanelAction(action->menu());
+    }
+  }
 }
 
 //---------------------------------------------------------------------------------
@@ -269,8 +362,8 @@ QMenuBar *StackedMenuBar::loadMenuBar(const TFilePath &fp) {
   }
 
   QXmlStreamReader reader(&file);
-
   QMenuBar *menuBar = new QMenuBar(this);
+
   if (reader.readNextStartElement()) {
     if (reader.name() == "menubar") {
       while (reader.readNextStartElement()) {
@@ -279,32 +372,47 @@ QMenuBar *StackedMenuBar::loadMenuBar(const TFilePath &fp) {
           /*- Menu title will be translated if the title is registered in
            * translation file -*/
           QMenu *menu = new QMenu(tr(title.toStdString().c_str()));
-
-          if (readMenuRecursive(reader, menu))
+          menu->setToolTipsVisible(true);
+          if (readMenuRecursive(reader, menu)) {
+            // Older Windows profiles keep private menu XML files. Add the new
+            // built-in command without replacing the user's customized menu.
+            if (title == QStringLiteral("Help")) ensureHelpActions(menu);
+            if (title == QStringLiteral("Windows"))
+              ensureAlignmentPanelAction(menu);
             menuBar->addMenu(menu);
-          else {
+          } else {
             reader.raiseError(tr("Failed to load menu %1").arg(title));
             delete menu;
           }
-
         } else if (reader.name() == "command") {
-          QString cmdName = reader.readElementText();
+          // Read the optional 'label' attribute for display
+          QString displayLabel = reader.attributes().value("label").toString();
+          QString cmdName      = reader.readElementText();
 
           QAction *action = CommandManager::instance()->getAction(
               cmdName.toStdString().c_str());
-          if (action)
+          if (action) {
+            // Override the QAction text if a custom 'label' attribute is
+            // provided
+            if (!displayLabel.isEmpty()) {
+              action->setText(tr(displayLabel.toStdString().c_str()));
+            }
             menuBar->addAction(action);
-          else
+          } else {
             reader.raiseError(tr("Failed to add command %1").arg(cmdName));
-        } else
+          }
+        } else {
           reader.skipCurrentElement();
+        }
       }
-    } else
+    } else {
       reader.raiseError(QObject::tr("Incorrect file"));
+    }
   }
 
   if (reader.hasError()) {
     delete menuBar;
+    qDebug() << "XML error:" << reader.errorString();
     return 0;
   }
   return menuBar;
@@ -325,23 +433,47 @@ bool StackedMenuBar::readMenuRecursive(QXmlStreamReader &reader, QMenu *menu) {
         delete subMenu;
         return false;
       }
-
     } else if (reader.name() == "command") {
-      QString cmdName = reader.readElementText();
-      addMenuItem(menu, cmdName.toStdString().c_str());
+      QString displayLabel = reader.attributes().value("label").toString();
+      QString cmdName      = reader.readElementText();
+      QAction *action =
+          CommandManager::instance()->getAction(cmdName.toStdString().c_str());
+      if (action) {
+        if (!displayLabel.isEmpty()) {
+          action->setText(tr(displayLabel.toStdString().c_str()));
+        }
+        menu->addAction(action);
+      }
     } else if (reader.name() == "command_debug") {
 #ifndef NDEBUG
-      QString cmdName = reader.readElementText();
-      addMenuItem(menu, cmdName.toStdString().c_str());
+      QString displayLabel = reader.attributes().value("label").toString();
+      QString cmdName      = reader.readElementText();
+      QAction *action =
+          CommandManager::instance()->getAction(cmdName.toStdString().c_str());
+      if (action) {
+        if (!displayLabel.isEmpty()) {
+          action->setText(tr(displayLabel.toStdString().c_str()));
+        }
+        menu->addAction(action);
+      }
 #else
       reader.skipCurrentElement();
 #endif
     } else if (reader.name() == "separator") {
       menu->addSeparator();
       reader.skipCurrentElement();
-    } else
+    } else {
       reader.skipCurrentElement();
+    }
   }
+
+  QAction *safeArea  = CommandManager::instance()->getAction(MI_SafeArea);
+  QAction *guide     = CommandManager::instance()->getAction(MI_CenterCutGuide);
+  const auto actions = menu->actions();
+  const int index    = actions.indexOf(safeArea);
+  if (guide && index >= 0 && !actions.contains(guide))
+    menu->insertAction(
+        index + 1 < actions.size() ? actions.at(index + 1) : nullptr, guide);
 
   return !reader.hasError();
 }
@@ -360,10 +492,10 @@ QMenuBar *StackedMenuBar::createCleanupMenuBar() {
   addMenuItem(filesMenu, MI_OpenRecentLevel);
   filesMenu->addSeparator();
   addMenuItem(filesMenu, MI_LoadScene);
-  addMenuItem(filesMenu, MI_SaveScene);
-  addMenuItem(filesMenu, MI_SaveSceneAs);
   addMenuItem(filesMenu, MI_SaveAll);
   addMenuItem(filesMenu, MI_OpenRecentScene);
+  addMenuItem(filesMenu, MI_SaveScene);
+  addMenuItem(filesMenu, MI_SaveSceneAs);
   addMenuItem(filesMenu, MI_RevertScene);
   filesMenu->addSeparator();
   addMenuItem(filesMenu, MI_ConvertFileWithInput);
@@ -412,6 +544,7 @@ QMenuBar *StackedMenuBar::createCleanupMenuBar() {
   addMenuItem(editMenu, MI_PasteInto);
   editMenu->addSeparator();
   addMenuItem(editMenu, MI_Clear);
+  addMenuItem(editMenu, MI_ClearViewerContent);
   addMenuItem(editMenu, MI_Insert);
   addMenuItem(editMenu, MI_InsertAbove);
   addMenuItem(editMenu, MI_SelectAll);
@@ -420,6 +553,7 @@ QMenuBar *StackedMenuBar::createCleanupMenuBar() {
   //----Windows Menu
   QMenu *windowsMenu = addMenu(tr("Windows"), cleanupMenuBar);
   addMenuItem(windowsMenu, MI_OpenFileBrowser);
+  addMenuItem(windowsMenu, MI_OpenPreproductionBoard);
   addMenuItem(windowsMenu, MI_OpenStyleControl);
   addMenuItem(windowsMenu, MI_OpenComboViewer);
   addMenuItem(windowsMenu, MI_OpenXshView);
@@ -440,6 +574,8 @@ QMenuBar *StackedMenuBar::createCleanupMenuBar() {
     addMenuItem(otherWindowsMenu, MI_OpenToolbar);
     addMenuItem(otherWindowsMenu, MI_OpenToolOptionBar);
     addMenuItem(otherWindowsMenu, MI_OpenHistoryPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenBrushPresetPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenToolPropertiesPanel);
     addMenuItem(otherWindowsMenu, MI_OpenTMessage);
   }
 
@@ -455,6 +591,7 @@ QMenuBar *StackedMenuBar::createCleanupMenuBar() {
     addMenuItem(viewPartsMenu, MI_ViewTable);
     addMenuItem(viewPartsMenu, MI_FieldGuide);
     addMenuItem(viewPartsMenu, MI_SafeArea);
+    addMenuItem(viewPartsMenu, MI_CenterCutGuide);
     addMenuItem(viewPartsMenu, MI_ViewBBox);
     addMenuItem(viewPartsMenu, MI_ViewColorcard);
   }
@@ -470,6 +607,7 @@ QMenuBar *StackedMenuBar::createCleanupMenuBar() {
   //----Help Menu
   QMenu *helpMenu = addMenu(tr("Help"), cleanupMenuBar);
   addMenuItem(helpMenu, MI_About);
+  ensureHelpActions(helpMenu);
 
   return cleanupMenuBar;
 }
@@ -495,10 +633,10 @@ QMenuBar *StackedMenuBar::createPltEditMenuBar() {
   addMenuItem(filesMenu, MI_SavePaletteAs);
   filesMenu->addSeparator();
   addMenuItem(filesMenu, MI_LoadScene);
-  addMenuItem(filesMenu, MI_SaveScene);
-  addMenuItem(filesMenu, MI_SaveSceneAs);
   addMenuItem(filesMenu, MI_SaveAll);
   addMenuItem(filesMenu, MI_OpenRecentScene);
+  addMenuItem(filesMenu, MI_SaveScene);
+  addMenuItem(filesMenu, MI_SaveSceneAs);
   addMenuItem(filesMenu, MI_RevertScene);
   filesMenu->addSeparator();
   addMenuItem(filesMenu, MI_ConvertFileWithInput);
@@ -561,6 +699,7 @@ QMenuBar *StackedMenuBar::createPltEditMenuBar() {
   addMenuItem(editMenu, MI_PasteInto);
   editMenu->addSeparator();
   addMenuItem(editMenu, MI_Clear);
+  addMenuItem(editMenu, MI_ClearViewerContent);
   addMenuItem(editMenu, MI_Insert);
   addMenuItem(editMenu, MI_InsertAbove);
   addMenuItem(editMenu, MI_SelectAll);
@@ -586,6 +725,7 @@ QMenuBar *StackedMenuBar::createPltEditMenuBar() {
   //---Windows Menu
   QMenu *windowsMenu = addMenu(tr("Windows"), pltEditMenuBar);
   addMenuItem(windowsMenu, MI_OpenFileBrowser);
+  addMenuItem(windowsMenu, MI_OpenPreproductionBoard);
   addMenuItem(windowsMenu, MI_OpenFileViewer);
   addMenuItem(windowsMenu, MI_OpenFilmStrip);
   addMenuItem(windowsMenu, MI_OpenPalette);
@@ -607,6 +747,8 @@ QMenuBar *StackedMenuBar::createPltEditMenuBar() {
     addMenuItem(otherWindowsMenu, MI_OpenToolbar);
     addMenuItem(otherWindowsMenu, MI_OpenToolOptionBar);
     addMenuItem(otherWindowsMenu, MI_OpenHistoryPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenBrushPresetPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenToolPropertiesPanel);
     addMenuItem(otherWindowsMenu, MI_OpenTMessage);
   }
 
@@ -622,6 +764,7 @@ QMenuBar *StackedMenuBar::createPltEditMenuBar() {
     addMenuItem(viewPartsMenu, MI_ViewTable);
     addMenuItem(viewPartsMenu, MI_FieldGuide);
     addMenuItem(viewPartsMenu, MI_SafeArea);
+    addMenuItem(viewPartsMenu, MI_CenterCutGuide);
     addMenuItem(viewPartsMenu, MI_ViewColorcard);
   }
   customizeMenu->addSeparator();
@@ -636,6 +779,7 @@ QMenuBar *StackedMenuBar::createPltEditMenuBar() {
   //---Help Menu
   QMenu *helpMenu = addMenu(tr("Help"), pltEditMenuBar);
   addMenuItem(helpMenu, MI_About);
+  ensureHelpActions(helpMenu);
 
   return pltEditMenuBar;
 }
@@ -670,10 +814,10 @@ QMenuBar *StackedMenuBar::createInknPaintMenuBar() {
   addMenuItem(filesMenu, MI_MergeColumns);
   filesMenu->addSeparator();
   addMenuItem(filesMenu, MI_LoadScene);
-  addMenuItem(filesMenu, MI_SaveScene);
-  addMenuItem(filesMenu, MI_SaveSceneAs);
   addMenuItem(filesMenu, MI_SaveAll);
   addMenuItem(filesMenu, MI_OpenRecentScene);
+  addMenuItem(filesMenu, MI_SaveScene);
+  addMenuItem(filesMenu, MI_SaveSceneAs);
   filesMenu->addSeparator();
   addMenuItem(filesMenu, MI_NewScene);
   filesMenu->addSeparator();
@@ -743,6 +887,7 @@ QMenuBar *StackedMenuBar::createInknPaintMenuBar() {
   addMenuItem(editMenu, MI_PasteInto);
   editMenu->addSeparator();
   addMenuItem(editMenu, MI_Clear);
+  addMenuItem(editMenu, MI_ClearViewerContent);
   addMenuItem(editMenu, MI_Insert);
   addMenuItem(editMenu, MI_InsertAbove);
   addMenuItem(editMenu, MI_SelectAll);
@@ -770,6 +915,7 @@ QMenuBar *StackedMenuBar::createInknPaintMenuBar() {
   addMenuItem(windowsMenu, MI_OpenTimelineView);
   addMenuItem(windowsMenu, MI_OpenColorModel);
   addMenuItem(windowsMenu, MI_OpenFileBrowser);
+  addMenuItem(windowsMenu, MI_OpenPreproductionBoard);
   addMenuItem(windowsMenu, MI_OpenFilmStrip);
   addMenuItem(windowsMenu, MI_OpenToolbar);
   addMenuItem(windowsMenu, MI_OpenToolOptionBar);
@@ -783,6 +929,8 @@ QMenuBar *StackedMenuBar::createInknPaintMenuBar() {
     addMenuItem(otherWindowsMenu, MI_OpenSchematic);
     addMenuItem(otherWindowsMenu, MI_OpenTasks);
     addMenuItem(otherWindowsMenu, MI_OpenHistoryPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenBrushPresetPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenToolPropertiesPanel);
     addMenuItem(otherWindowsMenu, MI_OpenTMessage);
   }
 
@@ -798,6 +946,7 @@ QMenuBar *StackedMenuBar::createInknPaintMenuBar() {
     addMenuItem(viewPartsMenu, MI_ViewTable);
     addMenuItem(viewPartsMenu, MI_FieldGuide);
     addMenuItem(viewPartsMenu, MI_SafeArea);
+    addMenuItem(viewPartsMenu, MI_CenterCutGuide);
     addMenuItem(viewPartsMenu, MI_ViewColorcard);
   }
   customizeMenu->addSeparator();
@@ -812,6 +961,7 @@ QMenuBar *StackedMenuBar::createInknPaintMenuBar() {
   //---Help Menu
   QMenu *helpMenu = addMenu(tr("Help"), inknPaintMenuBar);
   addMenuItem(helpMenu, MI_About);
+  ensureHelpActions(helpMenu);
 
   return inknPaintMenuBar;
 }
@@ -823,10 +973,10 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
   //----Xsheet Menu
   QMenu *xsheetMenu = addMenu(tr("Xsheet"), xsheetMenuBar);
   addMenuItem(xsheetMenu, MI_LoadScene);
-  addMenuItem(xsheetMenu, MI_SaveScene);
-  addMenuItem(xsheetMenu, MI_SaveSceneAs);
   addMenuItem(xsheetMenu, MI_SaveAll);
   addMenuItem(xsheetMenu, MI_OpenRecentScene);
+  addMenuItem(xsheetMenu, MI_SaveScene);
+  addMenuItem(xsheetMenu, MI_SaveSceneAs);
   addMenuItem(xsheetMenu, MI_RevertScene);
   xsheetMenu->addSeparator();
   addMenuItem(xsheetMenu, MI_NewScene);
@@ -846,6 +996,7 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
   addMenuItem(subxsheetMenu, MI_SaveSubxsheetAs);
   addMenuItem(subxsheetMenu, MI_LoadSubSceneFile);
   addMenuItem(subxsheetMenu, MI_CloneChild);
+  addMenuItem(subxsheetMenu, MI_FullCloneChild);
   addMenuItem(subxsheetMenu, MI_ExplodeChild);
 
   //----Levels Menu
@@ -871,6 +1022,7 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
   addMenuItem(levelsMenu, MI_Renumber);
   addMenuItem(levelsMenu, MI_RevertToCleanedUp);
   addMenuItem(levelsMenu, MI_ConvertToVectors);
+  addMenuItem(levelsMenu, MI_ConvertToToonzRaster);
   addMenuItem(levelsMenu, MI_ConvertFileWithInput);
   addMenuItem(levelsMenu, MI_Tracking);
   addMenuItem(levelsMenu, MI_ExposeResource);
@@ -919,6 +1071,7 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
   addMenuItem(editMenu, MI_PasteInto);
   editMenu->addSeparator();
   addMenuItem(editMenu, MI_Clear);
+  addMenuItem(editMenu, MI_ClearViewerContent);
   addMenuItem(editMenu, MI_Insert);
   addMenuItem(editMenu, MI_InsertAbove);
   addMenuItem(editMenu, MI_SelectAll);
@@ -945,6 +1098,7 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
   addMenuItem(windowsMenu, MI_OpenSchematic);
   addMenuItem(windowsMenu, MI_OpenComboViewer);
   addMenuItem(windowsMenu, MI_OpenFileBrowser);
+  addMenuItem(windowsMenu, MI_OpenPreproductionBoard);
   addMenuItem(windowsMenu, MI_OpenFunctionEditor);
   addMenuItem(windowsMenu, MI_OpenFileViewer);
   addMenuItem(windowsMenu, MI_OpenFilmStrip);
@@ -964,6 +1118,8 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
     addMenuItem(otherWindowsMenu, MI_OpenToolbar);
     addMenuItem(otherWindowsMenu, MI_OpenToolOptionBar);
     addMenuItem(otherWindowsMenu, MI_OpenHistoryPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenBrushPresetPanel);
+    addMenuItem(otherWindowsMenu, MI_OpenToolPropertiesPanel);
     addMenuItem(otherWindowsMenu, MI_OpenTMessage);
   }
 
@@ -979,6 +1135,7 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
     addMenuItem(viewPartsMenu, MI_ViewTable);
     addMenuItem(viewPartsMenu, MI_FieldGuide);
     addMenuItem(viewPartsMenu, MI_SafeArea);
+    addMenuItem(viewPartsMenu, MI_CenterCutGuide);
     addMenuItem(viewPartsMenu, MI_ViewBBox);
     addMenuItem(viewPartsMenu, MI_ViewColorcard);
   }
@@ -994,6 +1151,7 @@ QMenuBar *StackedMenuBar::createXsheetMenuBar() {
   //---Help Menu
   QMenu *helpMenu = addMenu(tr("Help"), xsheetMenuBar);
   addMenuItem(helpMenu, MI_About);
+  ensureHelpActions(helpMenu);
 
   return xsheetMenuBar;
 }
@@ -1010,6 +1168,7 @@ QMenuBar *StackedMenuBar::createBatchesMenuBar() {
   //----Windows Menu
   QMenu *windowsMenu = addMenu(tr("Windows"), batchesMenuBar);
   addMenuItem(windowsMenu, MI_OpenFileBrowser);
+  addMenuItem(windowsMenu, MI_OpenPreproductionBoard);
   addMenuItem(windowsMenu, MI_OpenBatchServers);
   addMenuItem(windowsMenu, MI_OpenTasks);
 
@@ -1029,6 +1188,7 @@ QMenuBar *StackedMenuBar::createBatchesMenuBar() {
   //---Help Menu
   QMenu *helpMenu = addMenu(tr("Help"), batchesMenuBar);
   addMenuItem(helpMenu, MI_About);
+  ensureHelpActions(helpMenu);
 
   return batchesMenuBar;
 }
@@ -1066,6 +1226,7 @@ QMenuBar *StackedMenuBar::createBrowserMenuBar() {
   //---Help Menu
   QMenu *helpMenu = addMenu(tr("Help"), browserMenuBar);
   addMenuItem(helpMenu, MI_About);
+  ensureHelpActions(helpMenu);
 
   return browserMenuBar;
 }
@@ -1079,61 +1240,62 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(fileMenu, MI_NewScene);
   addMenuItem(fileMenu, MI_LoadScene);
   addMenuItem(fileMenu, MI_SaveAll);
+  addMenuItem(fileMenu, MI_OpenRecentScene);
   addMenuItem(fileMenu, MI_SaveScene);
   addMenuItem(fileMenu, MI_SaveSceneAs);
-  addMenuItem(fileMenu, MI_OpenRecentScene);
   addMenuItem(fileMenu, MI_RevertScene);
   fileMenu->addSeparator();
   addMenuItem(fileMenu, MI_LoadFolder);
   addMenuItem(fileMenu, MI_LoadSubSceneFile);
   fileMenu->addSeparator();
-  addMenuItem(fileMenu, MI_NewLevel);
-  addMenuItem(fileMenu, MI_LoadLevel);
-  addMenuItem(fileMenu, MI_SaveAllLevels);
-  addMenuItem(fileMenu, MI_SaveLevel);
-  addMenuItem(fileMenu, MI_SaveLevelAs);
-  addMenuItem(fileMenu, MI_ExportLevel);
-  addMenuItem(fileMenu, MI_OpenRecentLevel);
-  fileMenu->addSeparator();
   addMenuItem(fileMenu, MI_ConvertFileWithInput);
   fileMenu->addSeparator();
   addMenuItem(fileMenu, MI_LoadColorModel);
   fileMenu->addSeparator();
-  addMenuItem(fileMenu, MI_ImportMagpieFile);
+  QMenu *projectManagementMenu = fileMenu->addMenu(tr("Project Management"));
+  {
+    addMenuItem(projectManagementMenu, MI_NewProject);
+    addMenuItem(projectManagementMenu, MI_ProjectSettings);
+    projectManagementMenu->addSeparator();
+    addMenuItem(projectManagementMenu, MI_SaveDefaultSettings);
+  }
   fileMenu->addSeparator();
-  addMenuItem(fileMenu, MI_NewProject);
-  addMenuItem(fileMenu, MI_ProjectSettings);
-  addMenuItem(fileMenu, MI_SaveDefaultSettings);
-  fileMenu->addSeparator();
-  addMenuItem(fileMenu, MI_PreviewSettings);
-  addMenuItem(fileMenu, MI_Preview);
-  // addMenuItem(fileMenu, MI_SavePreview);
-  fileMenu->addSeparator();
-  addMenuItem(fileMenu, MI_OutputSettings);
-  addMenuItem(fileMenu, MI_Render);
-  addMenuItem(fileMenu, MI_FastRender);
-  addMenuItem(fileMenu, MI_SoundTrack);
-  //  addMenuItem(fileMenu, MI_SavePreviewedFrames);
+  QMenu *importMenu = fileMenu->addMenu(tr("Import"));
+  {
+    addMenuItem(importMenu, MI_ImportMagpieFile);
+    addMenuItem(importMenu, MI_ImportOCA);
+  }
+  QMenu *exportMenu = fileMenu->addMenu(tr("Export"));
+  {
+    addMenuItem(exportMenu, MI_ExportCurrentScene);
+    addMenuItem(exportMenu, MI_SoundTrack);
+    addMenuItem(exportMenu, MI_ExportXDTS);
+    addMenuItem(exportMenu, MI_ExportSXF);
+    addMenuItem(exportMenu, MI_ExportOCA);
+    addMenuItem(exportMenu, MI_ExportXsheetPDF);
+#if defined(x64)
+    addMenuItem(exportMenu, MI_StopMotionExportImageSequence);
+#endif
+    addMenuItem(exportMenu, MI_ExportTvpJson);
+    addMenuItem(exportMenu, MI_ExportCameraTrack);
+  }
   fileMenu->addSeparator();
   addMenuItem(fileMenu, MI_PrintXsheet);
   addMenuItem(fileMenu, MI_Print);
+  addMenuItem(fileMenu, MI_Export);
+  fileMenu->addSeparator();
+  QMenu *scriptMenu = fileMenu->addMenu(tr("Script"));
+  {
+    addMenuItem(scriptMenu, "MI_RunScript");
+    addMenuItem(scriptMenu, "MI_OpenScriptConsole");
+  }
   fileMenu->addSeparator();
   addMenuItem(fileMenu, MI_Preferences);
   addMenuItem(fileMenu, MI_ShortcutPopup);
   fileMenu->addSeparator();
-  // addMenuItem(fileMenu, MI_Export);
-  // addMenuItem(fileMenu, MI_TestAnimation);
-  // fileMenu->addSeparator();
-
-  addMenuItem(fileMenu, "MI_RunScript");
-  addMenuItem(fileMenu, "MI_OpenScriptConsole");
-
+  addMenuItem(fileMenu, MI_ClearCacheFolder);
   fileMenu->addSeparator();
   addMenuItem(fileMenu, MI_Quit);
-
-#ifndef NDEBUG
-  addMenuItem(fileMenu, "MI_ReloadStyle");
-#endif
 
   // Menu' EDIT
   QMenu *editMenu = addMenu(tr("Edit"), fullMenuBar);
@@ -1146,46 +1308,38 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(editMenu, MI_PasteAbove);
   // addMenuItem(editMenu, MI_PasteNew);
   addMenuItem(editMenu, MI_PasteInto);
-  editMenu->addSeparator();
-  addMenuItem(editMenu, MI_Clear);
+  addMenuItem(editMenu, MI_PasteDuplicate);
   addMenuItem(editMenu, MI_Insert);
   addMenuItem(editMenu, MI_InsertAbove);
+  addMenuItem(editMenu, MI_Clear);
+  addMenuItem(editMenu, MI_ClearViewerContent);
   editMenu->addSeparator();
   addMenuItem(editMenu, MI_SelectAll);
   addMenuItem(editMenu, MI_InvertSelection);
   editMenu->addSeparator();
-  addMenuItem(editMenu, MI_RemoveEndpoints);
+  QMenu *groupMenu = editMenu->addMenu(tr("Group"));
+  {
+    addMenuItem(groupMenu, MI_Group);
+    addMenuItem(groupMenu, MI_Ungroup);
+    addMenuItem(groupMenu, MI_EnterGroup);
+    addMenuItem(groupMenu, MI_ExitGroup);
+  }
   editMenu->addSeparator();
-  addMenuItem(editMenu, MI_Group);
-  addMenuItem(editMenu, MI_Ungroup);
-  addMenuItem(editMenu, MI_EnterGroup);
-  addMenuItem(editMenu, MI_ExitGroup);
-  editMenu->addSeparator();
+  QMenu *arrangeMenu = editMenu->addMenu(tr("Arrange"));
+  {
+    addMenuItem(arrangeMenu, MI_BringToFront);
+    addMenuItem(arrangeMenu, MI_BringForward);
+    addMenuItem(arrangeMenu, MI_SendBackward);
+    addMenuItem(arrangeMenu, MI_SendBack);
+  }
 
-  addMenuItem(editMenu, MI_BringToFront);
-  addMenuItem(editMenu, MI_BringForward);
-  addMenuItem(editMenu, MI_SendBack);
-  addMenuItem(editMenu, MI_SendBackward);
-
-  editMenu->addSeparator();
-  addMenuItem(editMenu, MI_TouchGestureControl);
-
-// Menu' SCAN CLEANUP
-#ifdef LINETEST
-  QMenu *scanCleanupMenu = addMenu(tr("Scan"));
-#else
+  // Menu' SCAN CLEANUP
   QMenu *scanCleanupMenu = addMenu(tr("Scan && Cleanup"), fullMenuBar);
-#endif
-
   addMenuItem(scanCleanupMenu, MI_DefineScanner);
   addMenuItem(scanCleanupMenu, MI_ScanSettings);
   addMenuItem(scanCleanupMenu, MI_Scan);
   addMenuItem(scanCleanupMenu, MI_SetScanCropbox);
   addMenuItem(scanCleanupMenu, MI_ResetScanCropbox);
-#ifdef LINETEST
-  scanCleanupMenu->addSeparator();
-  addMenuItem(scanCleanupMenu, MI_Autocenter);
-#else
   scanCleanupMenu->addSeparator();
   addMenuItem(scanCleanupMenu, MI_CleanupSettings);
   addMenuItem(scanCleanupMenu, MI_CleanupPreview);
@@ -1193,39 +1347,68 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(scanCleanupMenu, MI_Cleanup);
   scanCleanupMenu->addSeparator();
   addMenuItem(scanCleanupMenu, MI_PencilTest);
+#ifdef LINETEST
+  scanCleanupMenu->addSeparator();
+  addMenuItem(scanCleanupMenu, MI_Autocenter);
 #endif
 
   // Menu' LEVEL
   QMenu *levelMenu = addMenu(tr("Level"), fullMenuBar);
+  QMenu *newMenu   = levelMenu->addMenu(tr("New"));
+  {
+    addMenuItem(newMenu, MI_NewLevel);
+    newMenu->addSeparator();
+    addMenuItem(newMenu, MI_NewToonzRasterLevel);
+    addMenuItem(newMenu, MI_NewVectorLevel);
+    addMenuItem(newMenu, MI_NewRasterLevel);
+    addMenuItem(newMenu, MI_NewMetaLevel);
+    addMenuItem(newMenu, MI_NewNoteLevel);
+  }
+  addMenuItem(levelMenu, MI_LoadLevel);
+  addMenuItem(levelMenu, MI_SaveLevel);
+  addMenuItem(levelMenu, MI_SaveLevelAs);
+  addMenuItem(levelMenu, MI_SaveAllLevels);
+  addMenuItem(levelMenu, MI_OpenRecentLevel);
+  addMenuItem(levelMenu, MI_ExportLevel);
+  addMenuItem(levelMenu, MI_ExportAllLevels);
+  levelMenu->addSeparator();
   addMenuItem(levelMenu, MI_AddFrames);
   addMenuItem(levelMenu, MI_Renumber);
   addMenuItem(levelMenu, MI_ReplaceLevel);
   addMenuItem(levelMenu, MI_RevertToCleanedUp);
   addMenuItem(levelMenu, MI_RevertToLastSaved);
-  addMenuItem(levelMenu, MI_ConvertToVectors);
-  addMenuItem(levelMenu, MI_ConvertToToonzRaster);
-  addMenuItem(levelMenu, MI_ConvertVectorToVector);
   addMenuItem(levelMenu, MI_Tracking);
+  levelMenu->addSeparator();
+  QMenu *adjustMenu = levelMenu->addMenu(tr("Adjust"));
+  {
+    addMenuItem(adjustMenu, MI_BrightnessAndContrast);
+    addMenuItem(adjustMenu, MI_AdjustLevels);
+    addMenuItem(adjustMenu, MI_AdjustThickness);
+    addMenuItem(adjustMenu, MI_Antialias);
+    addMenuItem(adjustMenu, MI_Binarize);
+    addMenuItem(adjustMenu, MI_LinesFade);
+  }
+  QMenu *optimizeMenu = levelMenu->addMenu(tr("Optimize"));
+  {
+    addMenuItem(optimizeMenu, MI_RemoveEndpoints);
+    addMenuItem(optimizeMenu, MI_ConvertVectorToVector);
+    addMenuItem(optimizeMenu, MI_FillHoles);
+  }
+  QMenu *convertMenu = levelMenu->addMenu(tr("Convert"));
+  {
+    addMenuItem(convertMenu, MI_ConvertToVectors);
+    addMenuItem(convertMenu, MI_ConvertToToonzRaster);
+  }
   levelMenu->addSeparator();
   addMenuItem(levelMenu, MI_ExposeResource);
   addMenuItem(levelMenu, MI_EditLevel);
   levelMenu->addSeparator();
+  addMenuItem(levelMenu, MI_CanvasSize);
   addMenuItem(levelMenu, MI_LevelSettings);
   addMenuItem(levelMenu, MI_FileInfo);
-  levelMenu->addSeparator();
-  addMenuItem(levelMenu, MI_AdjustLevels);
-  addMenuItem(levelMenu, MI_AdjustThickness);
-  addMenuItem(levelMenu, MI_Antialias);
-  addMenuItem(levelMenu, MI_Binarize);
-  addMenuItem(levelMenu, MI_BrightnessAndContrast);
-  addMenuItem(levelMenu, MI_CanvasSize);
-  addMenuItem(levelMenu, MI_LinesFade);
+  addMenuItem(levelMenu, MI_ReplaceParentDirectory);
   levelMenu->addSeparator();
   addMenuItem(levelMenu, MI_RemoveUnused);
-#ifdef LINETEST
-  levelMenu->addSeparator();
-  addMenuItem(levelMenu, MI_Capture);
-#endif
 
   // Menu' XSHEET
   QMenu *xsheetMenu = addMenu(tr("Xsheet"), fullMenuBar);
@@ -1238,6 +1421,7 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(xsheetMenu, MI_Collapse);
   addMenuItem(xsheetMenu, MI_Resequence);
   addMenuItem(xsheetMenu, MI_CloneChild);
+  addMenuItem(xsheetMenu, MI_FullCloneChild);
   addMenuItem(xsheetMenu, MI_ExplodeChild);
   addMenuItem(xsheetMenu, MI_ToggleEditInPlace);
   xsheetMenu->addSeparator();
@@ -1245,29 +1429,20 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(xsheetMenu, MI_MergeCmapped);
   xsheetMenu->addSeparator();
   addMenuItem(xsheetMenu, MI_MergeColumns);
-
   addMenuItem(xsheetMenu, MI_DeleteMatchLines);
   addMenuItem(xsheetMenu, MI_DeleteInk);
   xsheetMenu->addSeparator();
   addMenuItem(xsheetMenu, MI_InsertFx);
   addMenuItem(xsheetMenu, MI_NewOutputFx);
-  addMenuItem(xsheetMenu, MI_NewNoteLevel);
-  addMenuItem(xsheetMenu, MI_RemoveEmptyColumns);
   xsheetMenu->addSeparator();
   addMenuItem(xsheetMenu, MI_InsertSceneFrame);
   addMenuItem(xsheetMenu, MI_RemoveSceneFrame);
   addMenuItem(xsheetMenu, MI_InsertGlobalKeyframe);
   addMenuItem(xsheetMenu, MI_RemoveGlobalKeyframe);
   xsheetMenu->addSeparator();
-  addMenuItem(xsheetMenu, MI_NextFrame);
-  addMenuItem(xsheetMenu, MI_PrevFrame);
-  addMenuItem(xsheetMenu, MI_FirstFrame);
-  addMenuItem(xsheetMenu, MI_LastFrame);
-  addMenuItem(xsheetMenu, MI_NextDrawing);
-  addMenuItem(xsheetMenu, MI_PrevDrawing);
-  addMenuItem(xsheetMenu, MI_NextStep);
-  addMenuItem(xsheetMenu, MI_PrevStep);
   addMenuItem(xsheetMenu, MI_LipSyncPopup);
+  xsheetMenu->addSeparator();
+  addMenuItem(xsheetMenu, MI_RemoveEmptyColumns);
 
   // Menu' CELLS
   QMenu *cellsMenu = addMenu(tr("Cells"), fullMenuBar);
@@ -1277,41 +1452,97 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(cellsMenu, MI_Increment);
   addMenuItem(cellsMenu, MI_Dup);
   cellsMenu->addSeparator();
-  addMenuItem(cellsMenu, MI_ResetStep);
-  addMenuItem(cellsMenu, MI_IncreaseStep);
-  addMenuItem(cellsMenu, MI_DecreaseStep);
-  addMenuItem(cellsMenu, MI_Step2);
-  addMenuItem(cellsMenu, MI_Step3);
-  addMenuItem(cellsMenu, MI_Step4);
-  addMenuItem(cellsMenu, MI_Each2);
-  addMenuItem(cellsMenu, MI_Each3);
-  addMenuItem(cellsMenu, MI_Each4);
+  QMenu *reframeMenu = cellsMenu->addMenu(tr("Reframe"));
+  {
+    addMenuItem(reframeMenu, MI_Reframe1);
+    addMenuItem(reframeMenu, MI_Reframe2);
+    addMenuItem(reframeMenu, MI_Reframe3);
+    addMenuItem(reframeMenu, MI_Reframe4);
+    addMenuItem(reframeMenu, MI_ReframeWithEmptyInbetweens);
+  }
+  QMenu *stepMenu = cellsMenu->addMenu(tr("Step"));
+  {
+    addMenuItem(stepMenu, MI_IncreaseStep);
+    addMenuItem(stepMenu, MI_DecreaseStep);
+    addMenuItem(stepMenu, MI_ResetStep);
+    addMenuItem(stepMenu, MI_Step2);
+    addMenuItem(stepMenu, MI_Step3);
+    addMenuItem(stepMenu, MI_Step4);
+  }
+  QMenu *eachMenu = cellsMenu->addMenu(tr("Each"));
+  {
+    addMenuItem(eachMenu, MI_Each2);
+    addMenuItem(eachMenu, MI_Each3);
+    addMenuItem(eachMenu, MI_Each4);
+  }
   addMenuItem(cellsMenu, MI_Rollup);
   addMenuItem(cellsMenu, MI_Rolldown);
   addMenuItem(cellsMenu, MI_TimeStretch);
-  addMenuItem(cellsMenu, MI_FillEmptyCell);
+  addMenuItem(cellsMenu, MI_AutoInputCellNumber);
   cellsMenu->addSeparator();
-  addMenuItem(cellsMenu, MI_DrawingSubForward);
-  addMenuItem(cellsMenu, MI_DrawingSubBackward);
-  addMenuItem(cellsMenu, MI_DrawingSubGroupForward);
-  addMenuItem(cellsMenu, MI_DrawingSubGroupBackward);
+  QMenu *drawingSubMenu = cellsMenu->addMenu(tr("Drawing Substitution"));
+  {
+    addMenuItem(drawingSubMenu, MI_DrawingSubForward);
+    addMenuItem(drawingSubMenu, MI_DrawingSubBackward);
+    addMenuItem(drawingSubMenu, MI_DrawingSubGroupForward);
+    addMenuItem(drawingSubMenu, MI_DrawingSubGroupBackward);
+  }
   cellsMenu->addSeparator();
   addMenuItem(cellsMenu, MI_Autorenumber);
+  addMenuItem(cellsMenu, MI_CreateBlankDrawing);
+  addMenuItem(cellsMenu, MI_InsertBlankDrawing);
   addMenuItem(cellsMenu, MI_Duplicate);
   addMenuItem(cellsMenu, MI_MergeFrames);
   addMenuItem(cellsMenu, MI_CloneLevel);
+  cellsMenu->addSeparator();
+  addMenuItem(cellsMenu, MI_FillEmptyCell);
+
+  // Menu' PLAY
+  QMenu *playMenu = addMenu(tr("Play"), fullMenuBar);
+  addMenuItem(playMenu, MI_Play);
+  addMenuItem(playMenu, MI_Pause);
+  addMenuItem(playMenu, MI_Loop);
+  playMenu->addSeparator();
+  addMenuItem(playMenu, MI_FirstFrame);
+  addMenuItem(playMenu, MI_LastFrame);
+  addMenuItem(playMenu, MI_PrevFrame);
+  addMenuItem(playMenu, MI_NextFrame);
+  addMenuItem(playMenu, MI_PrevFramePastEnd);
+  addMenuItem(playMenu, MI_NextFramePastEnd);
+  addMenuItem(playMenu, MI_PrevStep);
+  addMenuItem(playMenu, MI_NextStep);
+  playMenu->addSeparator();
+  addMenuItem(playMenu, MI_PrevDrawing);
+  addMenuItem(playMenu, MI_NextDrawing);
+  addMenuItem(playMenu, MI_PrevKeyframe);
+  addMenuItem(playMenu, MI_NextKeyframe);
+  playMenu->addSeparator();
+  addMenuItem(playMenu, MI_Link);
+
+  // Menu' RENDER
+  QMenu *renderMenu = addMenu(tr("Render"), fullMenuBar);
+  addMenuItem(renderMenu, MI_PreviewSettings);
+  addMenuItem(renderMenu, MI_Preview);
+  // addMenuItem(renderMenu, MI_SavePreview);
+  addMenuItem(renderMenu, MI_SavePreviewedFrames);
+  renderMenu->addSeparator();
+  addMenuItem(renderMenu, MI_OutputSettings);
+  addMenuItem(renderMenu, MI_Render);
+  renderMenu->addSeparator();
+  addMenuItem(renderMenu, MI_FastRender);
 
   // Menu' VIEW
   QMenu *viewMenu = addMenu(tr("View"), fullMenuBar);
-
-  addMenuItem(viewMenu, MI_ViewCamera);
   addMenuItem(viewMenu, MI_ViewTable);
-  addMenuItem(viewMenu, MI_FieldGuide);
-  addMenuItem(viewMenu, MI_SafeArea);
-  addMenuItem(viewMenu, MI_ViewBBox);
+  addMenuItem(viewMenu, MI_ViewCamera);
   addMenuItem(viewMenu, MI_ViewColorcard);
-  addMenuItem(viewMenu, MI_ViewGuide);
+  addMenuItem(viewMenu, MI_ViewBBox);
+  viewMenu->addSeparator();
+  addMenuItem(viewMenu, MI_SafeArea);
+  addMenuItem(viewMenu, MI_CenterCutGuide);
+  addMenuItem(viewMenu, MI_FieldGuide);
   addMenuItem(viewMenu, MI_ViewRuler);
+  addMenuItem(viewMenu, MI_ViewGuide);
   viewMenu->addSeparator();
   addMenuItem(viewMenu, MI_TCheck);
   addMenuItem(viewMenu, MI_ICheck);
@@ -1323,59 +1554,87 @@ QMenuBar *StackedMenuBar::createFullMenuBar() {
   addMenuItem(viewMenu, MI_ACheck);
   viewMenu->addSeparator();
   addMenuItem(viewMenu, MI_ShiftTrace);
+  addMenuItem(viewMenu, MI_ShowShiftOrigin);
   addMenuItem(viewMenu, MI_EditShift);
   addMenuItem(viewMenu, MI_NoShift);
   addMenuItem(viewMenu, MI_ResetShift);
   viewMenu->addSeparator();
+  addMenuItem(viewMenu, MI_VectorGuidedDrawing);
+  viewMenu->addSeparator();
   addMenuItem(viewMenu, MI_RasterizePli);
-  viewMenu->addSeparator();
-  addMenuItem(viewMenu, MI_Link);
-#ifdef LINETEST
-  viewMenu->addSeparator();
-  addMenuItem(viewMenu, MI_CapturePanelFieldGuide);
-#endif
 
   // Menu' WINDOWS
-  QMenu *windowsMenu = addMenu(tr("Windows"), fullMenuBar);
-  addMenuItem(windowsMenu, MI_DockingCheck);
-  windowsMenu->addSeparator();
-  addMenuItem(windowsMenu, MI_OpenBatchServers);
-  addMenuItem(windowsMenu, MI_OpenCleanupSettings);
-  addMenuItem(windowsMenu, MI_OpenColorModel);
-#ifdef LINETEST
-  addMenuItem(windowsMenu, MI_OpenExport);
-#endif
-  addMenuItem(windowsMenu, MI_OpenFileBrowser);
-  addMenuItem(windowsMenu, MI_OpenFileViewer);
-  addMenuItem(windowsMenu, MI_OpenFunctionEditor);
-  addMenuItem(windowsMenu, MI_OpenFilmStrip);
-#ifdef LINETEST
-  addMenuItem(windowsMenu, MI_OpenLineTestCapture);
-  addMenuItem(windowsMenu, MI_OpenLineTestView);
-#endif
-  addMenuItem(windowsMenu, MI_OpenPalette);
-  addMenuItem(windowsMenu, MI_OpenFileBrowser2);
-  addMenuItem(windowsMenu, MI_OpenSchematic);
-  addMenuItem(windowsMenu, MI_OpenStudioPalette);
-  addMenuItem(windowsMenu, MI_OpenStyleControl);
-  addMenuItem(windowsMenu, MI_OpenTasks);
-  addMenuItem(windowsMenu, MI_OpenTMessage);
-  addMenuItem(windowsMenu, MI_OpenToolbar);
+  QMenu *windowsMenu   = addMenu(tr("Windows"), fullMenuBar);
+  QMenu *workspaceMenu = windowsMenu->addMenu(tr("Workspace"));
+  {
+    addMenuItem(workspaceMenu, MI_DockingCheck);
+    workspaceMenu->addSeparator();
+    addMenuItem(workspaceMenu, MI_ResetRoomLayout);
+  }
   addMenuItem(windowsMenu, MI_OpenCommandToolbar);
+  addMenuItem(windowsMenu, MI_OpenToolbar);
   addMenuItem(windowsMenu, MI_OpenToolOptionBar);
-  addMenuItem(windowsMenu, MI_OpenLevelView);
+  addMenuItem(windowsMenu, MI_OpenBrushPresetPanel);
+  addMenuItem(windowsMenu, MI_OpenToolPropertiesPanel);
+  windowsMenu->addSeparator();
+  addMenuItem(windowsMenu, MI_OpenStyleControl);
+  addMenuItem(windowsMenu, MI_OpenPalette);
+  addMenuItem(windowsMenu, MI_OpenStudioPalette);
+  addMenuItem(windowsMenu, MI_OpenColorModel);
+  windowsMenu->addSeparator();
   addMenuItem(windowsMenu, MI_OpenComboViewer);
+  addMenuItem(windowsMenu, MI_OpenLevelView);
+  addMenuItem(windowsMenu, MI_OpenFileViewer);
+  windowsMenu->addSeparator();
   addMenuItem(windowsMenu, MI_OpenXshView);
   addMenuItem(windowsMenu, MI_OpenTimelineView);
+  addMenuItem(windowsMenu, MI_OpenFunctionEditor);
+  addMenuItem(windowsMenu, MI_OpenSchematic);
+  addMenuItem(windowsMenu, MI_FxParamEditor);
+  addMenuItem(windowsMenu, MI_OpenFilmStrip);
+  addMenuItem(windowsMenu, MI_OpenLocator);
+  windowsMenu->addSeparator();
+  addMenuItem(windowsMenu, MI_OpenFileBrowser);
+  addMenuItem(windowsMenu, MI_OpenPreproductionBoard);
+  addMenuItem(windowsMenu, MI_OpenFileBrowser2);
+  windowsMenu->addSeparator();
+  addMenuItem(windowsMenu, MI_OpenCleanupSettings);
+  addMenuItem(windowsMenu, MI_OpenTasks);
+  addMenuItem(windowsMenu, MI_OpenBatchServers);
+  addMenuItem(windowsMenu, MI_OpenTMessage);
   addMenuItem(windowsMenu, MI_OpenHistoryPanel);
   addMenuItem(windowsMenu, MI_AudioRecording);
+#if defined(x64)
+  addMenuItem(windowsMenu, MI_OpenStopMotionPanel);
+#endif
+  addMenuItem(windowsMenu, MI_StartupPopup);
+  addMenuItem(windowsMenu, MI_OpenGuidedDrawingControls);
+  addMenuItem(windowsMenu, MI_OpenAlignmentPanel);
+  addMenuItem(windowsMenu, MI_OpenCustomPanels);
+  // windowsMenu->addSeparator();
+  // addMenuItem(windowsMenu, MI_OpenExport);
   windowsMenu->addSeparator();
-  addMenuItem(windowsMenu, MI_ResetRoomLayout);
+  addMenuItem(windowsMenu, MI_MaximizePanel);
+  addMenuItem(windowsMenu, MI_FullScreenWindow);
+  addMenuItem(windowsMenu, MI_SeeThroughWindow);
 
-  //---Help Menu
+  // Menu' HELP
   QMenu *helpMenu = addMenu(tr("Help"), fullMenuBar);
-  addMenuItem(helpMenu, MI_StartupPopup);
+  addMenuItem(helpMenu, MI_OpenOnlineManual);
+  addMenuItem(helpMenu, MI_OpenWhatsNew);
+  addMenuItem(helpMenu, MI_Quicklink);
+  addMenuItem(helpMenu, MI_OpenCommunityForum);
+  helpMenu->addSeparator();
+  addMenuItem(helpMenu, MI_OpenReportABug);
+  helpMenu->addSeparator();
   addMenuItem(helpMenu, MI_About);
+  enableQuicklinkEditing(helpMenu);
+
+// addMenuItem(fileMenu, MI_TestAnimation);
+// fileMenu->addSeparator();
+#ifndef NDEBUG
+  addMenuItem(fileMenu, "MI_ReloadStyle");
+#endif
 
   return fullMenuBar;
 }
@@ -1480,11 +1739,11 @@ TopBar::TopBar(QWidget *parent) : QToolBar(parent) {
 
   QHBoxLayout *mainLayout = new QHBoxLayout();
   mainLayout->setSpacing(0);
-  mainLayout->setMargin(0);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
   {
     QVBoxLayout *menuLayout = new QVBoxLayout();
     menuLayout->setSpacing(0);
-    menuLayout->setMargin(0);
+    menuLayout->setContentsMargins(0, 0, 0, 0);
     {
       menuLayout->addStretch(1);
       menuLayout->addWidget(m_stackedMenuBar, 0);
@@ -1501,7 +1760,7 @@ TopBar::TopBar(QWidget *parent) : QToolBar(parent) {
 
   bool ret = true;
   ret      = ret && connect(m_roomTabBar, SIGNAL(currentChanged(int)),
-                       m_stackedMenuBar, SLOT(setCurrentIndex(int)));
+                            m_stackedMenuBar, SLOT(setCurrentIndex(int)));
 
   ret = ret && connect(m_roomTabBar, SIGNAL(indexSwapped(int, int)),
                        m_stackedMenuBar, SLOT(onIndexSwapped(int, int)));

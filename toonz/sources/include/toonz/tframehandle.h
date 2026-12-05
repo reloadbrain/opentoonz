@@ -4,7 +4,7 @@
 #define TFRAMEHANDLE_H
 
 #include <QObject>
-#include <QTime>
+#include <QElapsedTimer>
 #include "tfilepath.h"
 #include "toonz/txshsoundcolumn.h"
 
@@ -51,7 +51,7 @@ private:
   TXsheet *m_xsheet;
   std::pair<int, int> m_scrubRange;
   double m_fps;
-  QTime m_clock;
+  QElapsedTimer m_clock;
 
   // void startPlaying(bool looping);
   // void stopPlaying();
@@ -87,7 +87,7 @@ public:
   bool isEditingLevel() const { return getFrameType() == LevelFrame; }
   bool isEditingScene() const { return getFrameType() == SceneFrame; }
 
-  // i  metodi seguenti funzionano sia con LevelFrame sia con SceneFrame
+  // The following methods work with both LevelFrame and SceneFrame
   int getMaxFrameIndex() const;
   int getFrameIndex() const;
   QString getFrameIndexName(int index) const;
@@ -103,6 +103,13 @@ public:
   int getStartFrame() { return m_frame0; }
   int getEndFrame() { return m_frame1; }
 
+  void emitTriggerNextKeyframe(QWidget *panel) {
+    emit triggerNextKeyframe(panel);
+  }
+  void emitTriggerPrevKeyframe(QWidget *panel) {
+    emit triggerPrevKeyframe(panel);
+  }
+
 public slots:
 
   void nextFrame(TFrameId = 0);
@@ -117,6 +124,9 @@ signals:
   void scrubStopped();
   void frameTypeChanged();
   void isPlayingStatusChanged();
+
+  void triggerNextKeyframe(QWidget *panel);
+  void triggerPrevKeyframe(QWidget *panel);
 
 protected:
   void timerEvent(QTimerEvent *event) override;

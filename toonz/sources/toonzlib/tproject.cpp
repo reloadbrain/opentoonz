@@ -9,6 +9,7 @@
 #include "toonz/observer.h"
 #include "toonz/toonzfolders.h"
 #include "toonz/cleanupparameters.h"
+#include "toonz/filepathproperties.h"
 
 // TnzBase includes
 #include "tenv.h"
@@ -16,6 +17,7 @@
 // TnzCore includes
 #include "tsystem.h"
 #include "tstream.h"
+#include "tfilepath.h"
 #include "tfilepath_io.h"
 #include "tconvert.h"
 
@@ -36,6 +38,7 @@ using namespace std;
 const std::wstring prjSuffix[4] = {L"_otprj", L"_prj63ml", L"_prj6", L"_prj"};
 const std::wstring xmlExt       = L".xml";
 const int prjSuffixCount        = 4;
+const std::wstring tahomaProjectFileName = L"tahomaproject.xml";
 
 //===================================================================
 /*! Default inputs folder: is used to save all scanned immage.*/
@@ -57,7 +60,7 @@ const std::string
 //! Default project name
 const TFilePath TProject::SandboxProjectName("sandbox");
 
-TProjectP currentProject;
+std::shared_ptr<TProject> currentProject;
 
 //===================================================================
 
@@ -117,6 +120,36 @@ std::wstring getProjectSuffix(const TFilePath &path) {
 
 //-------------------------------------------------------------------
 
+/*! Looks in the directory for a project file.  If nothing found, returns a
+ * blank TFilePath
+ */
+TFilePath getProjectFile(const TFilePath &fp) {
+  const std::wstring &fpName     = fp.getWideName();
+  const std::wstring &folderName = fp.getParentDir().getWideName();
+  QDir dir(fp.getQString());
+  for (int i = 0; i < prjSuffixCount; ++i) {
+    TFilePath path = fp + (fpName + prjSuffix[i] + xmlExt);
+    if (TFileStatus(path).doesExist()) return path;
+
+    QStringList filters;
+    filters << "*" + QString::fromStdWString(prjSuffix[i] + xmlExt);
+    QStringList prjfiles =
+        dir.entryList(filters, QDir::Files, (QDir::Time | QDir::Reversed));
+    if (prjfiles.size()) return fp + TFilePath(prjfiles[0]);
+  }
+
+  // Tahoma2D stores otherwise-compatible project metadata in a fixed
+  // tahomaproject.xml file. Keep OpenToonz project files as the preferred
+  // discovery result when both formats are present, but accept a Tahoma2D
+  // project in place when it is the available project descriptor.
+  TFilePath tahomaProjectPath = fp + tahomaProjectFileName;
+  if (TFileStatus(tahomaProjectPath).doesExist()) return tahomaProjectPath;
+
+  return TFilePath();
+}
+
+//-------------------------------------------------------------------
+
 //! In case the supplied path has an old version suffix,
 //! this function updates it to the most recent; otherwise,
 //! it is left untouched.
@@ -146,11 +179,8 @@ TFilePath searchProjectPath(TFilePath folder) {
   wstring projectName = folder.getWideName();
 
   // Search for the first available project file, starting from the most recent.
-  TFilePath projectPath;
-  for (int i = 0; i < prjSuffixCount; ++i) {
-    projectPath = folder + TFilePath(projectName + prjSuffix[i] + xmlExt);
-    if (TFileStatus(projectPath).doesExist()) return projectPath;
-  }
+  TFilePath projectPath = getProjectFile(folder);
+  if (projectPath != TFilePath()) return projectPath;
 
   // If none exist in the folder, build the name with the most recent suffix
   return folder + TFilePath(projectName + prjSuffix[0] + xmlExt);
@@ -160,7 +190,15 @@ TFilePath searchProjectPath(TFilePath folder) {
 
 bool isFolderUnderVersionControl(const TFilePath &folderPath) {
   QDir dir(QString::fromStdWString(folderPath.getWideString()));
-  return dir.entryList(QDir::AllDirs | QDir::Hidden).contains(".svn");
+  if (dir.entryList(QDir::AllDirs | QDir::Hidden).contains(".svn")) return true;
+  // For SVN 1.7 and greater, check parent directories to see if it's under
+  // version control
+  while (dir.cdUp()) {
+    if (dir.entryList(QDir::AllDirs | QDir::Hidden).contains(".svn"))
+      return true;
+  }
+
+  return false;
 }
 
 //===================================================================
@@ -184,7 +222,6 @@ void hideOlderProjectFiles(const TFilePath &folderPath) {
 //
 // TProject
 //
-
 //-------------------------------------------------------------------
 
 /*! \class TProject tproject.h
@@ -197,7 +234,7 @@ void hideOlderProjectFiles(const TFilePath &folderPath) {
    and Outputs.
         Each of this folders can be renamed using the setFolder(string name,
    TFilePath path) method.
-        Usually, the \b name parameter is choosen from inputs, drawings, scenes,
+        Usually, the \b name parameter is chosen from inputs, drawings, scenes,
    extras and outputs;
         the \b path parameter contains the folder that can have a different name
    from them.
@@ -206,7 +243,7 @@ void hideOlderProjectFiles(const TFilePath &folderPath) {
    folder is used by
         every scene created in the project to save or load data. A scene
    dependent folder is used only by the scene
-        from wich the folder depends. A scene dependent folder contains the
+        from which the folder depends. A scene dependent folder contains the
    string "$scene" in its path.
 
         \code
@@ -217,7 +254,7 @@ void hideOlderProjectFiles(const TFilePath &folderPath) {
         Drawings folder path: "...\\prodA\\episode1\\SceneA\\drawings"
         \endcode
         \n\n
-        By default, from the toonz installation, exist allways a toonz project
+        By default, from the toonz installation, exist always a toonz project
    called "sandbox".
         \see TProjectManager, TSceneProperties.
 */
@@ -250,25 +287,32 @@ void hideOlderProjectFiles(const TFilePath &folderPath) {
 
 /*! \fn void TProject::save()
         Saves the project.
-        Is equvalent to save(getProjectPath()).
+        Is equivalent to save(getProjectPath()).
         The project is saved as a xml file.\n
         Uses TProjectManager and TOStream.
         \note Exceptions can be thrown.
         \see TProjectManager and TOStream.
   */
 
-TProject::TProject() : m_name(), m_path(), m_sprop(new TSceneProperties()) {}
+TProject::TProject()
+    : m_name()
+    , m_path()
+    , m_sprop(new TSceneProperties())
+    , m_fpProp(new FilePathProperties()) {}
 
 //-------------------------------------------------------------------
 
-TProject::~TProject() { delete m_sprop; }
+TProject::~TProject() {
+  delete m_sprop;
+  delete m_fpProp;
+}
 
 //-------------------------------------------------------------------
 /*! Associates the \b name to the specified \b path.
         \code
         e.g. setFolder(TProject::Drawings, TFilePath("C:\\temp\\drawings"))
         \endcode
-        Usually, the \b name parameter is choosen from inputs, drawings, scenes,
+        Usually, the \b name parameter is chosen from inputs, drawings, scenes,
    extras and outputs;
         the \b path contains the folder that can have a different name from
    them.
@@ -364,7 +408,7 @@ int TProject::getFolderIndex(string name) const {
   std::vector<std::string>::const_iterator it;
   it = std::find(m_folderNames.begin(), m_folderNames.end(), name);
   if (it == m_folderNames.end()) return -1;
-  return std::distance(it, m_folderNames.begin());
+  return std::distance(m_folderNames.begin(), it);
 }
 
 //-------------------------------------------------------------------
@@ -541,6 +585,13 @@ bool TProject::save(const TFilePath &projectPath) {
   os.openChild("sceneProperties");
   getSceneProperties().saveData(os);
   os.closeChild();
+
+  if (!getFilePathProperties()->isDefault()) {
+    os.openChild("filePathProperties");
+    getFilePathProperties()->saveData(os);
+    os.closeChild();
+  }
+
   os.closeChild();
 
   // crea (se necessario) le directory relative ai vari folder
@@ -646,6 +697,9 @@ void TProject::load(const TFilePath &projectPath) {
       }
       setSceneProperties(sprop);
       is.matchEndTag();
+    } else if (tagName == "filePathProperties") {
+      m_fpProp->loadData(is);
+      is.matchEndTag();
     }
   }
 }
@@ -662,10 +716,10 @@ void TProject::load(const TFilePath &projectPath) {
 */
 bool TProject::isAProjectPath(const TFilePath &fp) {
   if (fp.isAbsolute() && fp.getType() == "xml") {
-    const std::wstring &fpName     = fp.getWideName();
-    const std::wstring &folderName = fp.getParentDir().getWideName();
+    const std::wstring &fpName = fp.getWideName();
+    if (fpName == L"tahomaproject") return true;
     for (int i = 0; i < prjSuffixCount; ++i)
-      if (fpName == (folderName + prjSuffix[i])) return true;
+      if (fpName.find(prjSuffix[i]) != std::wstring::npos) return true;
   }
 
   return false;
@@ -697,18 +751,15 @@ public:
         and folders.
 
         It is possible to handle more than one project root.
-        The class mantains a container this purpose. All the projects roots must
-   be setted by hand in the windows
-        registery. By default, only one project root is created when toonz is
-   installed.\n
-        The project root container can be updated using addProjectsRoot(const
-   TFilePath &root), addDefaultProjectsRoot()
-        methods.
+        The class maintains a container this purpose. All the projects roots
+   must be set by hand in the windows registry. By default, only one project
+   root is created when toonz is installed.\n The project root container can be
+   updated using addProjectsRoot(const TFilePath &root),
+   addDefaultProjectsRoot() methods.
 
-        The class mantains also information about the current project. The class
-   provides all needed method to retrieve
-        the current project path, name and folder.
-        \see TProject
+        The class maintains also information about the current project. The
+   class provides all needed method to retrieve the current project path, name
+   and folder. \see TProject
 
 */
 
@@ -721,6 +772,17 @@ public:
         Set the tab mode to the passed \b tabMode.
         \note the tab mode is used for Tab Application
 */
+
+//-------------------------------------------------------------------
+void TProjectManager::getProjectRoots(std::vector<TFilePath> &projectRoots) {
+  for (TFilePath &path : m_projectsRoots) {
+    // Create project folders if not exist
+    if (!TFileStatus(path).isDirectory()) {
+      TSystem::mkDir(path);
+    }
+  }
+  projectRoots = m_projectsRoots;
+}
 
 TProjectManager::TProjectManager() : m_tabMode(false), m_tabKidsMode(false) {}
 
@@ -737,7 +799,11 @@ TProjectManager *TProjectManager::instance() {
 }
 
 //-------------------------------------------------------------------
-/*! Adds the specified folder \b fp in the projecs roots container.\n
+// Clear all projects roots container.
+void TProjectManager::clearProjectsRoot() { m_projectsRoots.clear(); }
+
+//-------------------------------------------------------------------
+/*! Adds the specified folder \b fp in the projects roots container.\n
         If \b fp is already contained in the container, the method does nothing.
         \note \b fp must be a folder and not a file path.*/
 void TProjectManager::addProjectsRoot(const TFilePath &root) {
@@ -749,7 +815,7 @@ void TProjectManager::addProjectsRoot(const TFilePath &root) {
 
 //-------------------------------------------------------------------
 
-/*! Adds the specified folder \b fp in the version control projecs roots
+/*! Adds the specified folder \b fp in the version control projects roots
    container.\n
         If \b fp is already contained in the container, the method does nothing.
         \note \b fp must be a folder and not a file path.*/
@@ -791,6 +857,14 @@ TFilePath TProjectManager::projectPathToProjectName(
   assert(projectPath.isAbsolute());
   TFilePath projectFolder = projectPath.getParentDir();
   if (m_projectsRoots.empty()) addDefaultProjectsRoot();
+
+  std::wstring fpName = projectPath.getWideName();
+  for (int i = 0; i < prjSuffixCount; ++i) {
+    //	  std::wstring::size_type const i = fpName.find(prjSuffix[i]);
+    if (fpName.find(prjSuffix[i]) != std::wstring::npos)
+      return TFilePath(fpName.substr(0, fpName.find(prjSuffix[i])));
+  }
+
   int i;
   for (i = 0; i < (int)m_projectsRoots.size(); i++) {
     if (m_projectsRoots[i].isAncestorOf(projectFolder))
@@ -806,7 +880,7 @@ TFilePath TProjectManager::projectPathToProjectName(
 
 //-------------------------------------------------------------------
 /*! Returns an absolute path of the specified \b projectName.\n
-        \note The returned project path is allways computed used the first
+        \note The returned project path is always computed used the first
    project root in the container.*/
 TFilePath TProjectManager::projectNameToProjectPath(
     const TFilePath &projectName) {
@@ -832,7 +906,7 @@ TFilePath TProjectManager::projectFolderToProjectPath(
 /*! Returns the absolute path of the specified \b projectName only if the
    project already exist.\n
         Returns TFilePath() if a project with the specified \b projectName
-   doesn't exsist.\n
+   doesn't exist.\n
         \note \b projectName must be a relative path.*/
 TFilePath TProjectManager::getProjectPathByName(const TFilePath &projectName) {
   assert(!TProject::isAProjectPath(projectName));
@@ -855,6 +929,15 @@ TFilePath TProjectManager::getProjectPathByName(const TFilePath &projectName) {
     if (TFileStatus(projectPath).doesExist()) return projectPath;
   }
   return TFilePath();
+}
+
+//-------------------------------------------------------------------
+
+TFilePath TProjectManager::getProjectPathByProjectFolder(
+    const TFilePath &projectFolder) {
+  assert(projectFolder.isAbsolute());
+  TFilePath projectPath = searchProjectPath(projectFolder);
+  return projectPathToProjectName(projectPath);
 }
 
 //-------------------------------------------------------------------
@@ -885,8 +968,7 @@ void TProjectManager::getFolderNames(std::vector<std::string> &names) {
   const std::string stdNames[] = {TProject::Inputs,  TProject::Drawings,
                                   TProject::Scenes,  TProject::Extras,
                                   TProject::Outputs, TProject::Scripts};
-  for (int i = 0; i < (int)tArrayCount(stdNames); i++) {
-    string name = stdNames[i];
+  for (auto const &name : stdNames) {
     // se il nome non e' gia' stato inserito lo aggiungo
     if (std::find(names.begin(), names.end(), name) == names.end())
       names.push_back(name);
@@ -899,15 +981,15 @@ void TProjectManager::getFolderNames(std::vector<std::string> &names) {
 void TProjectManager::setCurrentProjectPath(const TFilePath &fp) {
   assert(TProject::isAProjectPath(fp));
   currentProjectPath = ::to_string(fp.getWideString());
-  currentProject     = TProjectP();
+  currentProject     = nullptr;  // init this pointer in getCurrentProject()
   notifyListeners();
 }
 
 //-------------------------------------------------------------------
 /*! Returns the current project path.\n
-        The project path, usually, is setted in key registry. If a current
-   project path isn't setted,
-        TProject::SandboxProjectName is setted as current project.
+        The project path, usually, is set in key registry. If a current
+   project path isn't set,
+        TProject::SandboxProjectName is set as current project.
 */
 TFilePath TProjectManager::getCurrentProjectPath() {
   TFilePath fp(currentProjectPath);
@@ -919,7 +1001,7 @@ TFilePath TProjectManager::getCurrentProjectPath() {
   }
   fp = searchProjectPath(fp.getParentDir());
   if (!TFileStatus(fp).doesExist())
-    fp     = projectNameToProjectPath(TProject::SandboxProjectName);
+    fp = projectNameToProjectPath(TProject::SandboxProjectName);
   fp       = getLatestVersionProjectPath(fp);
   string s = ::to_string(fp);
   if (s != (string)currentProjectPath) currentProjectPath = s;
@@ -931,12 +1013,18 @@ TFilePath TProjectManager::getCurrentProjectPath() {
         If a current TProject() doesn't exist, load the project in the the
    current project path.
 */
-TProjectP TProjectManager::getCurrentProject() {
-  if (currentProject.getPointer() == 0) {
+std::shared_ptr<TProject> TProjectManager::getCurrentProject() {
+  if (!currentProject) {
     TFilePath fp = getCurrentProjectPath();
     assert(TProject::isAProjectPath(fp));
-    currentProject = new TProject();
+    currentProject = std::make_shared<TProject>();
     currentProject->load(fp);
+
+    // update TFilePath condition on loading the current project
+    FilePathProperties *fpProp = currentProject->getFilePathProperties();
+    TFilePath::setFilePathProperties(
+        fpProp->useStandard(), fpProp->acceptNonAlphabetSuffix(),
+        fpProp->letterCountForSuffix(), fpProp->noSeparatorFormatAllowed());
   }
   return currentProject;
 }
@@ -946,8 +1034,10 @@ TProjectP TProjectManager::getCurrentProject() {
         Returns 0 if \b scenePath isn't a valid scene, or isn't saved in a valid
    folder of a project root.
         \note \b scenePath must be an absolute path.\n
-        Creates a new TProject. The caller gets ownership.*/
-TProjectP TProjectManager::loadSceneProject(const TFilePath &scenePath) {
+        Creates a new TProject. The caller gets ownership.
+        Sets *notFound to true if scenes.xml not found */
+std::shared_ptr<TProject> TProjectManager::loadSceneProject(
+    const TFilePath &scenePath, bool *notFound) {
   // cerca il file scenes.xml nella stessa directory della scena
   // oppure in una
   // directory superiore
@@ -964,6 +1054,7 @@ TProjectP TProjectManager::loadSceneProject(const TFilePath &scenePath) {
     }
     folder = folder.getParentDir();
   }
+  if (notFound) *notFound = !found;
 
   // legge il path (o il nome) del progetto
   TFilePath projectPath;
@@ -981,16 +1072,11 @@ TProjectP TProjectManager::loadSceneProject(const TFilePath &scenePath) {
       is.matchEndTag();
       projectPath = makeAbsolute(folder, projectFolderPath);
 
-      TFilePath path;
-      for (int i = 0; i < prjSuffixCount; ++i) {
-        path =
-            projectPath + (projectPath.getWideName() + prjSuffix[i] + xmlExt);
-        if (TFileStatus(path).doesExist()) break;
-      }
+      TFilePath path = getProjectFile(projectPath);
 
       projectPath = path;
-
     } catch (...) {
+      throw TException("Error while reading scenes.xml");
     }
     if (projectPath == TFilePath()) return 0;
   } else
@@ -1005,7 +1091,7 @@ TProjectP TProjectManager::loadSceneProject(const TFilePath &scenePath) {
   }
   if (!TFileStatus(projectPath).doesExist()) return 0;
 
-  TProject *project = new TProject();
+  auto project = std::make_shared<TProject>();
   project->load(projectPath);
   return project;
 }
@@ -1027,13 +1113,13 @@ void TProjectManager::notifyProjectChanged() {
 }
 
 //-------------------------------------------------------------------
-/*! Adds \b listener to the listners container.*/
+/*! Adds \b listener to the listeners container.*/
 void TProjectManager::addListener(Listener *listener) {
   m_listeners.insert(listener);
 }
 
 //-------------------------------------------------------------------
-/*! Removes \b listener from the listners container.*/
+/*! Removes \b listener from the listeners container.*/
 void TProjectManager::removeListener(Listener *listener) {
   m_listeners.erase(listener);
 }
@@ -1044,7 +1130,7 @@ void TProjectManager::removeListener(Listener *listener) {
         \see TSceneProperties
 */
 void TProjectManager::initializeScene(ToonzScene *scene) {
-  TProject *project       = scene->getProject();
+  auto project            = scene->getProject();
   TSceneProperties *sprop = scene->getProperties();
 
   TFilePath currentProjectPath = getCurrentProjectPath();
@@ -1071,7 +1157,7 @@ void TProjectManager::saveTemplate(ToonzScene *scene) {
   // camera capture's "save in" path is saved in env, not in the project
   props.setCameraCaptureSaveInPath(TFilePath());
 
-  TProjectP currentProject = getCurrentProject();
+  auto currentProject = getCurrentProject();
   currentProject->setSceneProperties(props);
   currentProject->save();
 }
@@ -1081,7 +1167,7 @@ void TProjectManager::saveTemplate(ToonzScene *scene) {
 void TProjectManager::createSandboxIfNeeded() {
   TFilePath path = getSandboxProjectPath();
   if (!TFileStatus(path).doesExist()) {
-    TProjectP project = createStandardProject();
+    auto project = createStandardProject();
     try {
       project->save(path);
     } catch (...) {
@@ -1094,8 +1180,8 @@ void TProjectManager::createSandboxIfNeeded() {
         A standard project is a project containing the standard named and
    constant folder.
         \see TProject. */
-TProjectP TProjectManager::createStandardProject() {
-  TProject *project = new TProject();
+std::shared_ptr<TProject> TProjectManager::createStandardProject() {
+  auto project = std::make_shared<TProject>();
   // set default folders (+drawings, ecc.)
   std::vector<std::string> names;
   getFolderNames(names);

@@ -9,6 +9,7 @@
 #include "tcommon.h"
 
 #include <QAction>
+#include <QKeySequence>
 #include <QMenu>
 
 #undef DVAPI
@@ -51,16 +52,28 @@ enum CommandType {
   MenuLevelCommandType,
   MenuXsheetCommandType,
   MenuCellsCommandType,
+  MenuPlayCommandType,
+  MenuRenderCommandType,
   MenuViewCommandType,
   MenuWindowsCommandType,
+  CustomPanelCommandType,
+  RoomCommandType,  // Room switching shortcuts
+  MenuHelpCommandType,
   PlaybackCommandType,
   RGBACommandType,
   FillCommandType,
   ToolCommandType,
   ToolModifierCommandType,
+  BrushPresetCommandType,
+  BrushSizeCommandType,
   ZoomCommandType,
   MiscCommandType,
-  MenuCommandType
+  StopMotionCommandType,
+  CellMarkCommandType,
+  MenuCommandType,
+  VisualizationButtonCommandType,
+  SpecialModifierKeyType,
+  HiddenCommandType
 };
 
 //-----------------------------------------------------------------------------
@@ -104,13 +117,15 @@ class DVAPI CommandManager {  // singleton
     bool m_enabled;
     QString m_onText,
         m_offText;  // for toggle commands. e.g. show/hide something
+    const char *m_iconSVGName;
 
     Node(CommandId id)
         : m_id(id)
         , m_type(UndefinedCommandType)
         , m_qaction(0)
         , m_handler(0)
-        , m_enabled(true) {}
+        , m_enabled(true)
+        , m_iconSVGName("") {}
 
     ~Node() {
       if (m_handler) delete m_handler;
@@ -120,6 +135,8 @@ class DVAPI CommandManager {  // singleton
   std::map<std::string, Node *> m_idTable;
   std::map<QAction *, Node *> m_qactionTable;
   std::map<std::string, Node *> m_shortcutTable;
+  bool m_executeTriggeredByShortcut;
+  QAction *m_pendingShortcutAction;
 
   CommandManager();
 
@@ -134,7 +151,7 @@ public:
   void setHandler(CommandId id, CommandHandlerInterface *handler);
 
   void define(CommandId id, CommandType type, std::string defaultShortcutString,
-              QAction *action);
+              QAction *action, const char *iconSVGName = "");
 
   QAction *createAction(const char *id, const char *name,
                         const char *defaultShortcut);
@@ -150,7 +167,7 @@ public:
 
   QAction *getAction(CommandId id, bool createIfNeeded = false);
 
-  // createAction creates a new indepenent QAction with text and shortcut
+  // createAction creates a new independent QAction with text and shortcut
   // if the action is a toggle action (e.g. show/hide something) the text is
   // controlled by state
   // you can use createAction() for context menu
@@ -161,6 +178,10 @@ public:
    * otherwise recall execute(menuAction).*/
   void execute(QAction *action, QAction *menuAction);
   void execute(CommandId id);
+  bool executeTriggeredByShortcut() const {
+    return m_executeTriggeredByShortcut;
+  }
+  void setPendingShortcutAction(QAction *action);
   void enable(CommandId id, bool enabled);
 
   // if id is a toggle (e.g. a checkable menu item) then set its status;
@@ -173,6 +194,8 @@ public:
                       const QString &offText);
 
   std::string getIdFromAction(QAction *action);
+  const char *getIconSVGName(CommandId id);
+  void enlargeIcon(CommandId id, const QSize size);
 
   // load user defined shortcuts
   void loadShortcuts();
@@ -236,9 +259,15 @@ public:
 
   void execute() override {
     if (!m_popup) m_popup = new T();
-    m_popup->show();
-    m_popup->raise();
-    m_popup->activateWindow();
+
+    // close popup when using the command while open
+    if (m_popup->isVisible())
+      m_popup->hide();
+    else {
+      m_popup->show();
+      m_popup->raise();
+      m_popup->activateWindow();
+    }
   }
 };
 
@@ -250,6 +279,9 @@ public:
   DVAction(const QString &text, QObject *parent);
   DVAction(const QIcon &icon, const QString &text, QObject *parent);
 
+protected:
+  bool event(QEvent *event) override;
+
 public slots:
   void onTriggered();
 };
@@ -260,9 +292,11 @@ class DVAPI DVMenuAction final : public QMenu {
   Q_OBJECT
 
   int m_triggeredActionIndex;
+  bool m_isForRecentFiles;
 
 public:
-  DVMenuAction(const QString &text, QWidget *parent, QList<QString> actions);
+  DVMenuAction(const QString &text, QWidget *parent, QList<QString> actions,
+               bool isForRecentFiles = true);
   void setActions(QList<QString> actions);
 
   int getTriggeredActionIndex() { return m_triggeredActionIndex; }

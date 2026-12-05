@@ -24,19 +24,13 @@
 
 SchematicWindowEditor::SchematicWindowEditor(
     const QList<SchematicNode *> &groupedNode, SchematicScene *scene)
-#if QT_VERSION >= 0x050000
     : QGraphicsItem()
-#else
-    : QGraphicsItem(0, scene)
-#endif
     , m_groupedNode(groupedNode)
     , m_scene(scene)
     , m_lastPos()
     , m_button(Qt::NoButton)
     , m_isMacroEditor(false) {
-#if QT_VERSION >= 0x050000
   scene->addItem(this);
-#endif
   m_nameItem = new SchematicName(this, 67, 14);
   m_nameItem->setPos(-2, -2);
   m_nameItem->setZValue(1);
@@ -266,7 +260,8 @@ void FxSchematicGroupEditor::onNameChanged() {
   setFlag(QGraphicsItem::ItemIsSelectable, true);
   FxSchematicScene *fxScene = dynamic_cast<FxSchematicScene *>(scene());
   if (!fxScene) return;
-  TFxCommand::renameGroup(fxs.toStdList(), m_groupName.toStdWString(), true,
+  TFxCommand::renameGroup(std::list<TFxP>(fxs.begin(), fxs.end()),
+                          m_groupName.toStdWString(), true,
                           fxScene->getXsheetHandle());
   update();
 }
@@ -275,7 +270,9 @@ void FxSchematicGroupEditor::onNameChanged() {
 
 QRectF FxSchematicGroupEditor::boundingSceneRect() const {
   QRectF rect = m_groupedNode[0]->boundingRect();
-  rect.moveTopLeft(m_groupedNode[0]->scenePos() - rect.topLeft());
+  QPointF shiftPos(m_groupedNode[0]->scenePos().x() - rect.left(),
+                   m_groupedNode[0]->scenePos().y() + rect.top() + 10);
+  rect.moveTopLeft(shiftPos);
   int i;
   for (i = 0; i < m_groupedNode.size(); i++) {
     FxSchematicNode *node = dynamic_cast<FxSchematicNode *>(m_groupedNode[i]);
@@ -283,7 +280,9 @@ QRectF FxSchematicGroupEditor::boundingSceneRect() const {
     TFx *fx = node->getFx();
     assert(fx);
     QRectF app = node->boundingRect();
-    app.moveTopLeft(node->scenePos() - app.topLeft());
+    QPointF shiftAppPos(node->scenePos().x() - app.left(),
+                        node->scenePos().y() + app.top() + 10);
+    app.moveTopLeft(shiftAppPos);
     bool isASubgroupedNode =
         fx->getAttributes()->getEditingGroupId() != m_groupId;
     if (isASubgroupedNode) {
@@ -293,11 +292,7 @@ QRectF FxSchematicGroupEditor::boundingSceneRect() const {
       int factor = k * 30;
       app.adjust(-factor, -factor, factor, factor);
     }
-#if QT_VERSION >= 0x050000
     rect = rect.united(app);
-#else
-    rect = rect.unite(app);
-#endif
   }
   rect.adjust(-20, -35, 0, 20);
   return rect;
@@ -370,7 +365,9 @@ void FxSchematicMacroEditor::onNameChanged() {
 
 QRectF FxSchematicMacroEditor::boundingSceneRect() const {
   QRectF rect = m_groupedNode[0]->boundingRect();
-  rect.moveTopLeft(m_groupedNode[0]->scenePos() - rect.topLeft());
+  QPointF shiftPos(m_groupedNode[0]->scenePos().x() - rect.left(),
+                   m_groupedNode[0]->scenePos().y() + rect.top() + 10);
+  rect.moveTopLeft(shiftPos);
   int i;
   for (i = 0; i < m_groupedNode.size(); i++) {
     FxSchematicNode *node = dynamic_cast<FxSchematicNode *>(m_groupedNode[i]);
@@ -378,12 +375,10 @@ QRectF FxSchematicMacroEditor::boundingSceneRect() const {
     TFx *fx = node->getFx();
     assert(fx);
     QRectF app = node->boundingRect();
-    app.moveTopLeft(node->scenePos() - app.topLeft());
-#if QT_VERSION >= 0x050000
+    QPointF shiftAppPos(node->scenePos().x() - app.left(),
+                        node->scenePos().y() + app.top() + 10);
+    app.moveTopLeft(shiftAppPos);
     rect = rect.united(app);
-#else
-    rect = rect.unite(app);
-#endif
   }
   rect.adjust(-20, -35, 0, 20);
   return rect;
@@ -403,11 +398,14 @@ void FxSchematicMacroEditor::setGroupedNodeZValue(int zValue) {
 //---------------------------------------------------------------
 
 void FxSchematicMacroEditor::mouseMoveEvent(QGraphicsSceneMouseEvent *e) {
+  QPointF prevPos = pos();
   SchematicWindowEditor::mouseMoveEvent(e);
   if (m_button == Qt::LeftButton) {
-    TFx *root   = m_macro->getRoot();
-    TPointD pos = root->getAttributes()->getDagNodePos();
-    m_macro->getAttributes()->setDagNodePos(pos);
+    QPointF delta  = pos() - prevPos;
+    TFx *root      = m_macro->getRoot();
+    TPointD oldPos = m_macro->getAttributes()->getDagNodePos();
+    m_macro->getAttributes()->setDagNodePos(oldPos +
+                                            TPointD(delta.x(), delta.y()));
   }
 }
 
@@ -440,7 +438,9 @@ StageSchematicGroupEditor::~StageSchematicGroupEditor() {}
 
 QRectF StageSchematicGroupEditor::boundingSceneRect() const {
   QRectF rect = m_groupedNode[0]->boundingRect();
-  rect.moveTopLeft(m_groupedNode[0]->scenePos() - rect.topLeft());
+  QPointF shiftPos(m_groupedNode[0]->scenePos().x() - rect.left(),
+                   m_groupedNode[0]->scenePos().y() + rect.top() + 10);
+  rect.moveTopLeft(shiftPos);
   int i;
   for (i = 0; i < m_groupedNode.size(); i++) {
     StageSchematicNode *node =
@@ -449,14 +449,12 @@ QRectF StageSchematicGroupEditor::boundingSceneRect() const {
     TStageObject *obj = node->getStageObject();
     assert(obj);
     QRectF app = node->boundingRect();
-    app.moveTopLeft(node->scenePos() - app.topLeft());
+    QPointF shiftAppPos(node->scenePos().x() - app.left(),
+                        node->scenePos().y() + app.top() + 10);
+    app.moveTopLeft(shiftAppPos);
     bool isASubgroupedNode = obj->getEditingGroupId() != m_groupId;
     if (isASubgroupedNode) app.adjust(-30, -30, 30, 30);
-#if QT_VERSION >= 0x050000
     rect = rect.united(app);
-#else
-    rect = rect.unite(app);
-#endif
   }
   rect.adjust(-20, -35, 0, 0);
   return rect;

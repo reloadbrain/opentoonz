@@ -7,9 +7,12 @@
 
 #include "toonz/sceneproperties.h"
 
+#include <QLabel>
 // forward declaration
 class ToonzScene;
 class QComboBox;
+class QScrollArea;
+class QListWidgetItem;
 
 namespace DVGui {
 class FileField;
@@ -17,13 +20,31 @@ class LineEdit;
 class IntLineEdit;
 class CheckBox;
 class DoubleLineEdit;
-}
+}  // namespace DVGui
 
 class CameraSettingsPopup;
 
 //=============================================================================
 // OutputSettingsPopup
 //-----------------------------------------------------------------------------
+
+class AnimatedLabel : public QLabel {
+  Q_OBJECT
+  Q_PROPERTY(QColor color READ color WRITE setColor)
+public:
+  AnimatedLabel(const QString &text, QWidget *parent = 0)
+      : QLabel(text, parent) {
+    setObjectName("OutputSettingsLabel");
+  }
+  void setColor(QColor color) {
+    setStyleSheet(QString("background-color: rgba(%1,%2,%3,%4);")
+                      .arg(color.red())
+                      .arg(color.green())
+                      .arg(color.blue())
+                      .arg(color.alpha()));
+  }
+  QColor color() { return Qt::black; }
+};
 
 class OutputSettingsPopup : public DVGui::Dialog {
   Q_OBJECT
@@ -37,6 +58,8 @@ class OutputSettingsPopup : public DVGui::Dialog {
   QComboBox *m_multimediaOm;
   QComboBox *m_resampleBalanceOm;
   QComboBox *m_channelWidthOm;
+  DVGui::CheckBox *m_linearColorSpaceChk;
+  DVGui::DoubleLineEdit *m_colorSpaceGammaFld;
   DVGui::DoubleLineEdit *m_gammaFld;
   QComboBox *m_dominantFieldOm;
   DVGui::CheckBox *m_applyShrinkChk;
@@ -46,16 +69,33 @@ class OutputSettingsPopup : public DVGui::Dialog {
   DVGui::DoubleLineEdit *m_stereoShift;
   QComboBox *m_rasterGranularityOm;
   QComboBox *m_threadsComboOm;
+  bool m_allowMT;
 
   DVGui::DoubleLineEdit *m_frameRateFld;
   QPushButton *m_fileFormatButton;
-  QPushButton *m_renderButton;
   CameraSettingsPopup *m_cameraSettings;
   QComboBox *m_presetCombo;
+
+  // clapperboard
+  DVGui::CheckBox *m_addBoard;
+  QPushButton *m_boardSettingsBtn;
+
+  QScrollArea *m_scrollArea;
+  AnimatedLabel *m_cameraLabel, *m_colorLabel, *m_fileLabel, *m_moreLabel;
+  QFrame *m_cameraBox, *m_colorBox, *m_fileBox, *m_moreBox;
+
+  DVGui::CheckBox *m_syncColorSettingsButton;
 
   bool m_isPreviewSettings;
 
   void updatePresetComboItems();
+  void translateResampleOptions();
+
+  QFrame *createPanel(bool isPreview);
+  QFrame *createCameraSettingsBox(bool isPreview);
+  QFrame *createColorSettingsBox(bool isPreview);
+  QFrame *createFileSettingsBox(bool isPreview);
+  QFrame *createMoreSettingsBox();
 
 public:
   OutputSettingsPopup(bool isPreview = false);
@@ -65,6 +105,7 @@ protected:
   TOutputProperties *getProperties() const;
   void showEvent(QShowEvent *) override;
   void hideEvent(QHideEvent *) override;
+  bool eventFilter(QObject *, QEvent *) override;
 
 protected slots:
 
@@ -77,6 +118,8 @@ protected slots:
   void onFrameFldEditFinished();
   void onResampleChanged(int type);
   void onChannelWidthChanged(int type);
+  void onLinearColorSpaceClicked(bool checked);
+  void onColorSpaceGammaEdited();
   void onGammaFldEditFinished();
   void onDominantFieldChanged(int type);
   void onStretchFldEditFinished();
@@ -87,6 +130,7 @@ protected slots:
   void onRasterGranularityChanged(int type);
   void onStereoChecked(int);
   void onStereoChanged();
+  void onSyncColorSettingsChecked(int state);
   void onRenderClicked();
 
   /*-- OutputSettingsのPreset登録/削除/選択 --*/
@@ -97,6 +141,11 @@ protected slots:
   void onCameraSettingsChanged();
   /*-- Scene Settings のFPSを編集できるようにする --*/
   void onFrameRateEditingFinished();
+  // clapperboard
+  void onAddBoardChecked(int state);
+  void onBoardSettingsBtnClicked();
+
+  void onCategoryActivated(QListWidgetItem *);
 };
 
 class PreviewSettingsPopup final : public OutputSettingsPopup {

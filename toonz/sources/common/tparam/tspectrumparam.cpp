@@ -37,7 +37,13 @@ public:
       , m_notificationEnabled(true)
       , m_isMatteEnabled(true) {}
 
-  TSpectrumParamImp(const TSpectrumParamImp &s) { copy(s); }
+  TSpectrumParamImp(const TSpectrumParamImp &s)
+      : m_sp(nullptr)
+      , m_draggingEnabled(s.m_draggingEnabled)
+      , m_notificationEnabled(s.m_notificationEnabled)
+      , m_isMatteEnabled(s.m_isMatteEnabled) {
+    copy(s);
+  }
 
   void copy(const TSpectrumParamImp &src) {
     m_keys.clear();
@@ -79,6 +85,8 @@ m_sp->removeParam((*colorKeyIt).second);
   int getKeyCount() const { return m_keys.size(); }
 
   ColorKeyParam getKey(int index) const { return m_keys[index]; }
+
+  void setKeys(const std::vector<ColorKeyParam> &keys) { m_keys = keys; }
 
   void clearKeys() { m_keys.clear(); }
 
@@ -126,11 +134,11 @@ void TSpectrumParam::removeObserver(TParamObserver *obs) {
 
 //---------------------------------------------------------
 
-TSpectrumParam::TSpectrumParam(int keyCount, TSpectrum::ColorKey keys[])
+TSpectrumParam::TSpectrumParam(std::vector<TSpectrum::ColorKey> const &keys)
     : m_imp(new TSpectrumParamImp(this)) {
-  for (int i = 0; i < keyCount; i++) {
-    double v     = keys[i].first;
-    TPixel32 pix = keys[i].second;
+  for (auto const &key : keys) {
+    double v     = key.first;
+    TPixel32 pix = key.second;
     TDoubleParamP dp(v);
     TPixelParamP pp(pix);
     pp->enableMatte(m_imp->m_isMatteEnabled);
@@ -142,10 +150,13 @@ TSpectrumParam::TSpectrumParam(int keyCount, TSpectrum::ColorKey keys[])
 //---------------------------------------------------------
 
 void TSpectrumParam::copy(TParam *src) {
+  if (src == this) return;
   TSpectrumParam *p = dynamic_cast<TSpectrumParam *>(src);
   if (!p) throw TException("invalid source for copy");
   setName(src->getName());
   m_imp->copy(*(p->m_imp));
+  m_imp->notify(TParamChange(this, TParamChange::m_minFrame,
+                             TParamChange::m_maxFrame, true, false, false));
 }
 
 //---------------------------------------------------------
@@ -181,6 +192,22 @@ TSpectrum64 TSpectrumParam::getValue64(double frame) const {
   }
   return TSpectrum64(keys.size(), &keys[0]);
 }
+
+//---------------------------------------------------------
+
+TSpectrumF TSpectrumParam::getValueF(double frame) const {
+  assert(m_imp);
+  std::vector<TSpectrumF::ColorKey> keys;
+  int keyCount = m_imp->getKeyCount();
+  for (int i = 0; i < keyCount; i++) {
+    ColorKeyParam paramKey = m_imp->getKey(i);
+    TSpectrumF::ColorKey key(paramKey.first->getValue(frame),
+                             toPixelF(paramKey.second->getValue(frame)));
+    keys.push_back(key);
+  }
+  return TSpectrumF(keys.size(), &keys[0]);
+}
+
 //---------------------------------------------------------
 
 void TSpectrumParam::setValue(double frame, const TSpectrum &spectrum,
@@ -205,6 +232,14 @@ TDoubleParamP TSpectrumParam::getPosition(int index) const {
 TPixelParamP TSpectrumParam::getColor(int index) const {
   assert(index <= m_imp->getKeyCount());
   return m_imp->getKey(index).second;
+}
+
+//---------------------------------------------------------
+
+void TSpectrumParam::setKeyParams(const std::vector<ColorKeyParam> &keys) {
+  m_imp->setKeys(keys);
+  m_imp->notify(TParamChange(this, TParamChange::m_minFrame,
+                             TParamChange::m_maxFrame, true, false, false));
 }
 
 //---------------------------------------------------------

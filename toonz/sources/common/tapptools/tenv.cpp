@@ -1,12 +1,18 @@
-
-
 #include "tenv.h"
 #include "tsystem.h"
 #include "tconvert.h"
 #include "tfilepath_io.h"
+#include "tversion.h"
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QSettings>
+#include <QStandardPaths>
+#include <QStringList>
+
+#include <iostream>
 
 #ifdef LEVO_MACOSX
 
@@ -24,6 +30,7 @@ TOfflineGL::Imp *MacOfflineGenerator1(const TDimension &dim) {
 #include <sstream>
 
 using namespace TEnv;
+using namespace TVER;
 
 //=========================================================
 //
@@ -33,16 +40,15 @@ using namespace TEnv;
 
 namespace {
 const std::map<std::string, std::string> systemPathMap{
-    {"LIBRARY", "library"},   {"STUDIOPALETTE", "studiopalette"},
-    {"FXPRESETS", "fxs"},     {"CACHEROOT", "cache"},
-    {"PROFILES", "profiles"}, {"CONFIG", "config"},
-    {"PROJECTS", "projects"}};
+    {"LIBRARY", "library"}, {"STUDIOPALETTE", "studiopalette"},
+    {"FXPRESETS", "fxs"},   {"PROFILES", "profiles"},
+    {"CONFIG", "config"},   {"PROJECTS", "projects"}};
 
 class EnvGlobals {  // singleton
 
-  std::string m_applicationName;
+  ToonzVersion m_version;
+  std::string m_applicationFileName;  // May differ from application name
   std::string m_applicationVersion;
-  std::string m_applicationVersionWithoutRevision;
   std::string m_applicationFullName;
   std::string m_moduleName;
   std::string m_rootVarName;
@@ -57,7 +63,10 @@ class EnvGlobals {  // singleton
   // path values specified with command line arguments
   std::map<std::string, std::string> m_argPathValues;
 
-  EnvGlobals() : m_stuffDir(0) { setWorkingDirectory(); }
+  EnvGlobals() : m_stuffDir(0) {
+    setWorkingDirectory();
+    init();
+  }
 
 public:
   ~EnvGlobals() { delete m_stuffDir; }
@@ -67,24 +76,33 @@ public:
     return &_instance;
   }
 
+#ifndef _WIN32
+  // Location of the ini file holding the system variables. Split out of
+  // getSystemVarPath() so that first-run seeding writes the file where this
+  // reads it, instead of duplicating the per-platform layout.
+  QString getSystemVarFile() {
+#ifdef MACOSX
+    return QString::fromStdString(getApplicationFileName()) + QString(".app") +
+           QString("/Contents/Resources/SystemVar.ini");
+#elif defined(HAIKU)
+    return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
+           "/SystemVar.ini";
+#else /* Generic Unix */
+    // TODO: use QStandardPaths::ConfigLocation when we drop Qt4
+    QString settingsPath = QDir::homePath();
+    settingsPath.append("/.config/");
+    settingsPath.append(getApplicationName().c_str());
+    settingsPath.append("/SystemVar.ini");
+    return settingsPath;
+#endif
+  }
+#endif
+
   TFilePath getSystemVarPath(std::string varName) {
 #ifdef _WIN32
     return m_registryRoot + varName;
 #else
-    QString settingsPath;
-
-#ifdef MACOSX
-    settingsPath =
-        QString::fromStdString(getApplicationName()) + QString("_") +
-        QString::fromStdString(getApplicationVersionWithoutRevision()) +
-        QString(".app") + QString("/Contents/Resources/SystemVar.ini");
-#else /* Generic Unix */
-    // TODO: use QStandardPaths::ConfigLocation when we drop Qt4
-    settingsPath = QDir::homePath();
-    settingsPath.append("/.config/");
-    settingsPath.append(getApplicationName().c_str());
-    settingsPath.append("/SystemVar.ini");
-#endif
+    QString settingsPath = getSystemVarFile();
 
     QSettings settings(settingsPath, QSettings::IniFormat);
     QString qStr      = QString::fromStdString(varName);
@@ -132,6 +150,13 @@ public:
 #endif
   }
 
+  TFilePath getSystemVarPathValue(std::string varName) {
+    // return if the path is registered by command line argument
+    std::string argVar = getArgPathValue(varName);
+    if (argVar != "") return TFilePath(argVar);
+    return TFilePath(getSystemVarValue(varName));
+  }
+
   TFilePath getStuffDir() {
     if (m_stuffDir) return *m_stuffDir;
     if (m_isPortable)
@@ -153,31 +178,38 @@ public:
         profilesDir + "env" + (TSystem::getUserName().toStdString() + ".env");
   }
 
-  void setApplication(std::string applicationName,
-                      std::string applicationVersion, std::string revision) {
-    m_applicationName                   = applicationName;
-    m_applicationVersionWithoutRevision = applicationVersion;
-    if (!revision.empty()) {
-      m_applicationVersion =
-          m_applicationVersionWithoutRevision + "." + revision;
+  void init() {
+    if (m_version.getAppRevision() != 0) {
+      m_applicationVersion = m_version.getAppVersionString() + "." +
+                             m_version.getAppRevisionString();
     } else {
-      m_applicationVersion = m_applicationVersionWithoutRevision;
+      m_applicationVersion = m_version.getAppVersionString();
     }
-    m_applicationFullName = m_applicationName + " " + m_applicationVersion;
-    m_moduleName          = m_applicationName;
-    m_rootVarName         = toUpper(m_applicationName) + "ROOT";
+
+    m_applicationFullName = m_version.getAppName() + " " + m_applicationVersion;
+    if (m_version.hasAppNote())
+      m_applicationFullName += " " + m_version.getAppNote();
+
+    m_moduleName  = m_version.getAppName();
+    m_rootVarName = m_version.getSystemVarPrefix() + "ROOT";
 #ifdef _WIN32
-    m_registryRoot = TFilePath("SOFTWARE\\OpenToonz\\") + m_applicationName +
-                     applicationVersion;
+    // from v1.3, registry root is moved to SOFTWARE\\OpenToonz\\OpenToonz
+    m_registryRoot =
+        TFilePath("SOFTWARE\\OpenToonz\\") + m_version.getAppName();
 #endif
-    m_systemVarPrefix = m_applicationName;
+    m_systemVarPrefix = m_version.getSystemVarPrefix();
     updateEnvFile();
   }
 
-  std::string getApplicationName() { return m_applicationName; }
+  void setApplicationFileName(std::string appFileName) {
+    m_applicationFileName = appFileName;
+    setWorkingDirectory();
+  }
+  std::string getApplicationFileName() { return m_applicationFileName; }
+  std::string getApplicationName() { return m_version.getAppName(); }
   std::string getApplicationVersion() { return m_applicationVersion; }
   std::string getApplicationVersionWithoutRevision() {
-    return m_applicationVersionWithoutRevision;
+    return m_version.getAppVersionString();
   }
 
   TFilePath getEnvFile() { return m_envFile; }
@@ -194,12 +226,14 @@ public:
   std::string getModuleName() { return m_moduleName; }
 
   void setRootVarName(std::string varName) {
+    if (m_rootVarName == varName) return;
     m_rootVarName = varName;
     updateEnvFile();
   }
   std::string getRootVarName() { return m_rootVarName; }
 
   void setSystemVarPrefix(std::string prefix) {
+    if (m_systemVarPrefix == prefix) return;
     m_systemVarPrefix = prefix;
     updateEnvFile();
   }
@@ -211,11 +245,81 @@ public:
     const char *workingDirectory = ba.data();
     m_workingDirectory           = workingDirectory;
 
-    // check if portable
+    // check if portable. Startup requires the selected stuff path to be a
+    // directory and aborts otherwise, so a regular file named portablestuff
+    // must not qualify. Every candidate below applies the same rule.
     TFilePath portableCheck =
         TFilePath(m_workingDirectory + "\\portablestuff\\");
     TFileStatus portableStatus(portableCheck);
-    m_isPortable = portableStatus.doesExist();
+    m_isPortable = portableStatus.isDirectory();
+
+#ifdef MACOSX
+    // macOS 10.12 (Sierra) translocates applications before running them
+    // depending on how it was installed. This separates the app from the
+    // portablestuff folder and we don't know where it is so we stop treating it
+    // as a portable. Placing portablestuff inside OpenToonz.app will keep
+    // everything together when it translocates.
+    if (!m_isPortable) {
+      portableCheck =
+          TFilePath(m_workingDirectory + "\\" + getApplicationFileName() +
+                    ".app\\portablestuff\\");
+      portableStatus = TFileStatus(portableCheck);
+      m_isPortable   = portableStatus.isDirectory();
+      if (m_isPortable)
+        m_workingDirectory =
+            portableCheck.getParentDir().getQString().toStdString();
+    }
+#endif
+
+    // The working directory only holds portablestuff when the application was
+    // started from that folder; a desktop entry or file manager can leave it
+    // anywhere. Look beside the application itself as well.
+    if (!m_isPortable) {
+      // An AppImage executes from a temporary mount point, so its own
+      // directory is not where the user keeps portablestuff. APPIMAGE, set by
+      // the AppImage runtime, is the path of the bundle itself.
+      QString appImage = QString::fromLocal8Bit(qgetenv("APPIMAGE"));
+      QString exeDir   = QCoreApplication::instance()
+                             ? QCoreApplication::applicationDirPath()
+                             : QString();
+
+      // A native build can inherit APPIMAGE from an unrelated AppImage parent,
+      // or pick up a stale export. APPDIR is that bundle's mount point, so
+      // containment tells us whether APPIMAGE describes this process.
+      // Companion executables such as tcomposer share the mount and still
+      // qualify.
+      QString appDirEnv = QString::fromLocal8Bit(qgetenv("APPDIR"));
+      bool inBundle     = false;
+      if (!appDirEnv.isEmpty() && !exeDir.isEmpty()) {
+        QString mount = QFileInfo(appDirEnv).canonicalFilePath();
+        QString exe   = QFileInfo(exeDir).canonicalFilePath();
+        inBundle      = !mount.isEmpty() && !exe.isEmpty() &&
+                   (exe == mount || exe.startsWith(mount + "/"));
+      }
+
+      // Try every candidate rather than committing to one, so a bundle without
+      // portablestuff cannot hide a valid tree beside the executable. An
+      // unverified APPIMAGE goes last: worth a look, but not ahead of our own
+      // directory.
+      QStringList candidates;
+      if (!appImage.isEmpty() && inBundle)
+        candidates << QFileInfo(appImage).absolutePath();
+      if (!exeDir.isEmpty()) candidates << exeDir;
+      if (!appImage.isEmpty() && !inBundle)
+        candidates << QFileInfo(appImage).absolutePath();
+
+      for (const QString &candidate : candidates) {
+        portableCheck =
+            TFilePath(candidate.toStdString() + "\\portablestuff\\");
+        portableStatus = TFileStatus(portableCheck);
+        m_isPortable   = portableStatus.isDirectory();
+        if (m_isPortable) {
+          m_workingDirectory =
+              portableCheck.getParentDir().getQString().toStdString();
+          break;
+        }
+      }
+    }
   }
   std::string getWorkingDirectory() { return m_workingDirectory; }
 
@@ -232,7 +336,7 @@ public:
   }
 
   void setArgPathValue(std::string key, std::string value) {
-    m_argPathValues.emplace(key, value);
+    m_argPathValues.insert_or_assign(key, value);
     if (key == m_systemVarPrefix + "PROFILES") updateEnvFile();
   }
 
@@ -289,7 +393,7 @@ public:
 
 //=========================================================
 //
-// varaible manager (singleton)
+// variable manager (singleton)
 //
 //=========================================================
 
@@ -359,8 +463,8 @@ void VariableSet::load() {
     char *s = buffer;
     while (*s == ' ') s++;
     char *t = s;
-    while ('a' <= *s && *s <= 'z' || 'A' <= *s && *s <= 'Z' ||
-           '0' <= *s && *s <= '9' || *s == '_')
+    while (('a' <= *s && *s <= 'z') || ('A' <= *s && *s <= 'Z') ||
+           ('0' <= *s && *s <= '9') || *s == '_')
       s++;
     std::string name(t, s - t);
     if (name.size() == 0) continue;
@@ -436,7 +540,7 @@ Variable::Variable(std::string name)
 Variable::Variable(std::string name, std::string defaultValue)
     : m_imp(VariableSet::instance()->getImp(name)) {
   // assert(!m_imp->m_defaultDefined);
-  m_imp->m_defaultDefined              = true;
+  m_imp->m_defaultDefined = true;
   if (!m_imp->m_loaded) m_imp->m_value = defaultValue;
 }
 
@@ -469,15 +573,20 @@ void Variable::assignValue(std::string value) {
 
 //===================================================================
 
-void TEnv::setApplication(std::string applicationName,
-                          std::string applicationVersion,
-                          std::string revision) {
-  EnvGlobals::instance()->setApplication(applicationName, applicationVersion,
-                                         revision);
-
-#ifdef LEVO_MACOSX
-  TOfflineGL::defineImpGenerator(MacOfflineGenerator1);
+void TEnv::setApplicationFileName(std::string appFileName) {
+  TFilePath fp(appFileName);
+#ifdef MACOSX
+  if (fp.getWideName().find(L".app"))
+    for (int i = 0; i < 3; i++) fp = fp.getParentDir();
+#elif defined(LINUX) || defined(FREEBSD)
+  if (fp.getWideName().find(L".appimage"))
+    for (int i = 0; i < 2; i++) fp = fp.getParentDir();
 #endif
+  EnvGlobals::instance()->setApplicationFileName(fp.getName());
+}
+
+std::string TEnv::getApplicationFileName() {
+  return EnvGlobals::instance()->getApplicationFileName();
 }
 
 std::string TEnv::getApplicationName() {
@@ -521,22 +630,18 @@ std::string TEnv::getSystemVarStringValue(std::string varName) {
 }
 
 TFilePath TEnv::getSystemVarPathValue(std::string varName) {
-  EnvGlobals *eg = EnvGlobals::instance();
-  // return if the path is registered by command line argument
-  std::string argVar = eg->getArgPathValue(varName);
-  if (argVar != "") return TFilePath(argVar);
-  return TFilePath(eg->getSystemVarValue(varName));
+  return EnvGlobals::instance()->getSystemVarPathValue(varName);
 }
 
 TFilePathSet TEnv::getSystemVarPathSetValue(std::string varName) {
   TFilePathSet lst;
   EnvGlobals *eg = EnvGlobals::instance();
   // if the path is registered by command line argument, then use it
-  std::string value      = eg->getArgPathValue(varName);
+  std::string value = eg->getArgPathValue(varName);
   if (value == "") value = eg->getSystemVarValue(varName);
-  int len                = (int)value.size();
-  int i                  = 0;
-  int j                  = value.find(';');
+  int len = (int)value.size();
+  int i   = 0;
+  int j   = value.find(';');
   while (j != std::string::npos) {
     std::string s = value.substr(i, j - i);
     lst.push_back(TFilePath(s));
@@ -557,11 +662,11 @@ std::string TEnv::getSystemVarPrefix() {
 }
 
 TFilePath TEnv::getStuffDir() {
-  //#ifdef MACOSX
-  // return TFilePath("/Applications/Toonz 5.0/Toonz 5.0 stuff");
-  //#else
+  // #ifdef MACOSX
+  //  return TFilePath("/Applications/Toonz 5.0/Toonz 5.0 stuff");
+  // #else
   return EnvGlobals::instance()->getStuffDir();
-  //#endif
+  // #endif
 }
 
 bool TEnv::getIsPortable() { return EnvGlobals::instance()->getIsPortable(); }
@@ -573,6 +678,103 @@ TFilePath TEnv::getConfigDir() {
   return configDir;
 }
 
+#if !defined(_WIN32) && !defined(MACOSX)
+namespace {
+
+// TSystem::copyDir() ignores mkdir/copy failures, so recurse and report here.
+bool copyDirOrFail(const QString &dst, const QString &src) {
+  if (!QDir().mkpath(dst)) return false;
+
+  const QFileInfoList entries = QDir(src).entryInfoList(
+      QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+  for (const QFileInfo &fi : entries) {
+    const QString target = dst + "/" + fi.fileName();
+    // copy symlinks as files: following them could recurse forever
+    if (fi.isDir() && !fi.isSymLink()) {
+      if (!copyDirOrFail(target, fi.filePath())) return false;
+    } else if (!QFile::copy(fi.filePath(), target)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// installed layout: <prefix>/bin/<exe>, <prefix>/share/opentoonz/stuff
+TFilePath getInstalledStuffDir() {
+  TFilePath exeDir(QCoreApplication::applicationDirPath().toStdWString());
+  return exeDir.getParentDir() + "share" + "opentoonz" + "stuff";
+}
+
+// Derived from the ini TEnv reads; not every platform uses ~/.config.
+TFilePath getUserStuffDir(EnvGlobals *eg) {
+  TFilePath systemVarFile(eg->getSystemVarFile().toStdWString());
+  return systemVarFile.getParentDir() + "stuff";
+}
+
+bool seedStuffTreeIfMissing(const TFilePath &userStuffDir) {
+  if (TFileStatus(userStuffDir).doesExist()) return true;
+
+  TFilePath installedStuffDir = getInstalledStuffDir();
+  if (!TFileStatus(installedStuffDir).isDirectory())
+    return false;  // build tree: nothing to copy from
+
+  const QString userStuffDirStr = userStuffDir.getQString();
+  const QString stagingDirStr   = userStuffDirStr + ".incomplete";
+
+  // Rename into place only after a complete copy, so a failed one leaves
+  // nothing a later run would mistake for finished stuff.
+  QDir(stagingDirStr).removeRecursively();  // leftovers from a failed attempt
+  if (!copyDirOrFail(stagingDirStr, installedStuffDir.getQString()) ||
+      !QDir().rename(stagingDirStr, userStuffDirStr)) {
+    QDir(stagingDirStr).removeRecursively();
+    std::cerr << "Failed to initialize " << userStuffDirStr.toStdString()
+              << " from " << installedStuffDir.getQString().toStdString()
+              << std::endl;
+    return false;
+  }
+
+  // writable dirs the app expects, possibly absent from the packaged tree
+  QDir().mkpath((userStuffDir + "projects" + "library").getQString());
+  QDir().mkpath((userStuffDir + "projects" + "fxs").getQString());
+  return true;
+}
+
+// Only the root is required; the rest falls back to <stuff>/<subdir>.
+// setValue() merges, so an ini missing just the root keeps its other keys.
+void writeRootVar(EnvGlobals *eg, const TFilePath &userStuffDir) {
+  QSettings settings(eg->getSystemVarFile(), QSettings::IniFormat);
+  settings.setValue(QString::fromStdString(eg->getRootVarName()),
+                    userStuffDir.getQString());
+  settings.sync();
+}
+
+}  // namespace
+#endif
+
+void TEnv::initUserStuffDir() {
+#if !defined(_WIN32) && !defined(MACOSX)
+  EnvGlobals *eg = EnvGlobals::instance();
+
+  // portable builds carry their own stuff; nothing to seed
+  if (eg->getIsPortable()) return;
+
+  // respect an explicit -TOONZROOT command-line override
+  if (eg->getArgPathValue(eg->getRootVarName()) != "") return;
+
+  TFilePath userStuffDir = getUserStuffDir(eg);
+
+  // Leave a root configured elsewhere alone even when it is gone: usually an
+  // unmounted volume, and the ini is not rewritten either way. String compare,
+  // so an equivalent spelling also counts as elsewhere.
+  TFilePath configuredRoot = eg->getRootVarPath();
+  if (!configuredRoot.isEmpty() && configuredRoot != userStuffDir) return;
+
+  if (!QDir().mkpath(userStuffDir.getParentDir().getQString())) return;
+  if (!seedStuffTreeIfMissing(userStuffDir)) return;
+  if (configuredRoot.isEmpty()) writeRootVar(eg, userStuffDir);
+#endif
+}
+
 /*TFilePath TEnv::getProfilesDir()
 {
   TFilePath fp(getStuffDir());
@@ -581,14 +783,6 @@ TFilePath TEnv::getConfigDir() {
 */
 void TEnv::setStuffDir(const TFilePath &stuffDir) {
   EnvGlobals::instance()->setStuffDir(stuffDir);
-}
-
-TFilePath TEnv::getDllRelativeDir() {
-  return EnvGlobals::instance()->getDllRelativeDir();
-}
-
-void TEnv::setDllRelativeDir(const TFilePath &dllRelativeDir) {
-  EnvGlobals::instance()->setDllRelativeDir(dllRelativeDir);
 }
 
 void TEnv::saveAllEnvVariables() { VariableSet::instance()->save(); }
@@ -668,8 +862,7 @@ std::string toString2(T value) {
 template <>
 std::string toString2(TRect value) {
   std::ostringstream ss;
-  ss << value.x0 << " " << value.y0 << " " << value.x1 << " " << value.y1
-     << '\0';
+  ss << value.x0 << " " << value.y0 << " " << value.x1 << " " << value.y1;
   return ss.str();
 }
 

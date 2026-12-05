@@ -6,6 +6,7 @@
 #include "toonz/tscenehandle.h"
 #include "toonz/txshlevelhandle.h"
 #include "toonz/txshlevel.h"
+#include "toonz/preferences.h"
 
 // TnzBase includes
 #include "tenv.h"
@@ -22,11 +23,13 @@ PaletteController::PaletteController()
     , m_originalCurrentPalette(0)
     , m_currentPalette(0)
     , m_colorAutoApplyEnabled(PaletteControllerAutoApplyState != 0)
-    , m_colorSample() {
+    , m_colorSample()
+    , m_skipCleanupEdit(false) {
   m_currentLevelPalette   = new TPaletteHandle;
   m_currentCleanupPalette = new TPaletteHandle;
   m_currentPalette        = new TPaletteHandle;
 
+  // Would be called twice when setting current CleanUpPalette
   QObject::connect(m_currentCleanupPalette, SIGNAL(paletteSwitched()), this,
                    SLOT(editCleanupPalette()));
   QObject::connect(m_currentCleanupPalette, SIGNAL(colorStyleSwitched()), this,
@@ -62,6 +65,14 @@ void PaletteController::setCurrentPalette(TPaletteHandle *paletteHandle) {
   // perform signal BROADCASTING to all palette handles implicitly mapping to
   // the associated palette:
 
+  // in case the handle is not changed, skip the reconnection
+  if (m_originalCurrentPalette == paletteHandle) {
+    if (!paletteHandle) return;
+    m_currentPalette->setPalette(paletteHandle->getPalette(),
+                                 paletteHandle->getStyleIndex());
+    return;
+  }
+
   if (m_originalCurrentPalette) {
     m_originalCurrentPalette->disconnectBroadcasts(m_currentPalette);
     m_currentPalette->disconnectBroadcasts(m_originalCurrentPalette);
@@ -81,13 +92,34 @@ void PaletteController::setCurrentPalette(TPaletteHandle *paletteHandle) {
 //-----------------------------------------------------------------------------
 
 void PaletteController::editLevelPalette() {
-  setCurrentPalette(m_currentLevelPalette);
+    setCurrentPalette(m_currentLevelPalette);
+  emit(checkPaletteLock());
 }
 
 //-----------------------------------------------------------------------------
 
 void PaletteController::editCleanupPalette() {
+  if (m_skipCleanupEdit) return;
   setCurrentPalette(m_currentCleanupPalette);
+}
+
+//-----------------------------------------------------------------------------
+
+void PaletteController::assignCleanupPalette(TPalette *palette) {
+  if (!Preferences::instance()->isRestoreStyleEditorTabEnabled()) {
+    m_currentCleanupPalette->setPalette(palette);
+    return;
+  }
+
+  const bool editingCleanup =
+      (m_originalCurrentPalette == m_currentCleanupPalette);
+  m_skipCleanupEdit = true;
+  m_currentCleanupPalette->setPalette(palette);
+  m_skipCleanupEdit = false;
+  if (editingCleanup)
+    editCleanupPalette();
+  else if (!m_originalCurrentPalette)
+    editLevelPalette();
 }
 
 //-----------------------------------------------------------------------------

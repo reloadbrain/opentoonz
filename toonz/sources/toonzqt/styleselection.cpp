@@ -18,6 +18,7 @@
 #include "toonz/cleanupcolorstyles.h"
 #include "toonz/txshlevelhandle.h"
 #include "toonz/levelproperties.h"
+#include "toonz/fullcolorpalette.h"
 
 // TnzCore includes
 #include "tcolorstyles.h"
@@ -25,7 +26,6 @@
 #include "tundo.h"
 #include "tconvert.h"
 
-#include "../toonz/menubarcommandids.h"
 #include "historytypes.h"
 
 // Qt includes
@@ -33,6 +33,7 @@
 #include <QClipboard>
 #include <QByteArray>
 #include <QBuffer>
+#include <memory>
 
 using namespace DVGui;
 
@@ -49,7 +50,7 @@ void copyStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
   if (n == 0) return;
   TPalette::Page *page = palette->getPage(pageIndex);
   assert(page);
-  StyleData *data = new StyleData();
+  auto data = std::make_unique<StyleData>();
   std::set<int>::iterator it;
   for (it = styleIndicesInPage->begin(); it != styleIndicesInPage->end();
        ++it) {
@@ -60,12 +61,12 @@ void copyStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
     TColorStyle *newStyle = style->clone();
     data->addStyle(styleId, newStyle);
   }
-  QApplication::clipboard()->setMimeData(data);
+  QApplication::clipboard()->setMimeData(data.release());
 }
 
 //-----------------------------------------------------------------------------
-/*! Paste styles contained in \b data in the end of current palette page.
-                Add to styleIndicesInPage pasted styles index.
+/*! Paste styles contained in \b data at the end of the current palette page.
+                Add pasted styles indices to styleIndicesInPage.
 */
 bool pasteStylesDataWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
                                 const StyleData *data, int indexInPage,
@@ -73,33 +74,33 @@ bool pasteStylesDataWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
                                 std::set<int> *styleIndicesInPage) {
   if (!palette) palette = pltHandle->getPalette();
   if (!palette) return false;
-  // page = pagina corrente
+  // page = current page
   TPalette::Page *page = palette->getPage(pageIndex);
 
   if (!data) return false;
 
-  // comincio a fare paste
+  // start pasting
   int i;
   int styleId = 0;
   for (i = 0; i < data->getStyleCount(); i++) {
     styleId            = data->getStyleIndex(i);
     TColorStyle *style = data->getStyle(i)->clone();
 
-    // Se la palette e' di cleanup gli stili devono essere 8.
+    // If palette is cleanup palette, styles must be 8.
     if (palette->isCleanupPalette() && palette->getStyleInPagesCount() >= 8) {
       delete style;
       break;
     }
 
-    // For now styles will be inserted regardless the styleId of copied styles
-    // are already used in the target palette or not.
+    // For now styles will be inserted regardless of whether the styleId of
+    // copied styles are already used in the target palette or not.
     styleId = palette->getFirstUnpagedStyle();
     if (styleId >= 0)
       palette->setStyle(styleId, style);
     else
       styleId = palette->addStyle(style);
 
-    // check the type of the original(copied) style
+    // check the type of the original (copied) style
     // If the original is NormalStyle
     if (style->getGlobalName() == L"") {
       // 1. If pasting normal style to level palette, do nothing
@@ -125,11 +126,11 @@ bool pasteStylesDataWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
     else {
     }
 
-    // move in the page
-    // inserisco lo stile nella pagina
+    // move to the page
+    // insert style into page
     int index = indexInPage + i;
     page->insertStyle(index, styleId);
-    // e lo seleziono
+    // and select it
     if (styleIndicesInPage) styleIndicesInPage->insert(index);
   }
   if (palette == pltHandle->getPalette()) pltHandle->setStyleIndex(styleId);
@@ -140,24 +141,23 @@ bool pasteStylesDataWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
 
 //-----------------------------------------------------------------------------
 /*! Paste styles contained in application data after current style. Clear
-   styleIndicesInPage
-                and add to it pasted styles. If currentStyleIndex == -1 take
-   paletteHandle current style.
+   styleIndicesInPage and add pasted styles to it. If currentStyleIndex == -1
+   use paletteHandle current style.
 */
 bool pasteStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
                             int pageIndex, std::set<int> *styleIndicesInPage) {
   if (!palette) palette = pltHandle->getPalette();
-  // page = pagina corrente
+  // page = current page
   TPalette::Page *page = palette->getPage(pageIndex);
   assert(page);
-  // cerco il punto di inserimento (dopo lo stile corrente)
+  // find insertion point (after current style)
   int currentStyleIndex = pltHandle->getStyleIndex();
   int indexInPage       = page->search(currentStyleIndex) + 1;
   const StyleData *data =
       dynamic_cast<const StyleData *>(QApplication::clipboard()->mimeData());
   if (!data) return false;
 
-  // cancello la selezione
+  // clear selection
   if (styleIndicesInPage) styleIndicesInPage->clear();
   return pasteStylesDataWithoutUndo(palette, pltHandle, data, indexInPage,
                                     pageIndex, styleIndicesInPage);
@@ -169,7 +169,7 @@ void deleteStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
                              int pageIndex, std::set<int> *styleIndicesInPage,
                              int fir = 0) {
   if (!palette) palette = pltHandle->getPalette();
-  int n                 = styleIndicesInPage->size();
+  int n = styleIndicesInPage->size();
   if (n == 0) return;
   TPalette::Page *page = palette->getPage(pageIndex);
   assert(page);
@@ -183,7 +183,7 @@ void deleteStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
     int j       = *it;
     int styleId = page->getStyleId(j);
     if (styleId < 2) {
-      error(QObject::tr("It is not possible to delete the style #") +
+      error(QObject::tr("It is not possible to delete style #") +
             QString::number(styleId));
     } else {
       if (styleId == pltHandle->getStyleIndex()) pltHandle->setStyleIndex(1);
@@ -193,17 +193,16 @@ void deleteStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
   }
   styleIndicesInPage->clear();
   if (mustChangeCurrentStyle) {
-    // ho cancellato lo stile corrente
+    // deleted current style
     if (currentStyleIndexInPage < page->getStyleCount()) {
-      // posso fare in modo che lo stile selezionato sia nella stessa posizione
+      // can keep selected style at same position
       pltHandle->setStyleIndex(page->getStyleId(currentStyleIndexInPage));
     } else if (page->getStyleCount() > 0) {
-      // almeno faccio in modo che sia nella stessa pagina
+      // at least keep it in the same page
       int styleId = page->getStyleId(page->getStyleCount() - 1);
       pltHandle->setStyleIndex(styleId);
     } else {
-      // seleziono lo stile #1 (che c'e' sempre). n.b. questo puo' comportare un
-      // cambio pagina
+      // select style #1 (always exists). Note: this may cause page change
       pltHandle->setStyleIndex(1);
     }
   }
@@ -234,7 +233,7 @@ void insertStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
   if (!data) return;
 
   int styleId = 0;
-  // comincio a fare paste
+  // start pasting
   std::set<int>::iterator it = styleIndicesInPage->begin();
   int i;
   for (i = 0; i < data->getStyleCount(); i++, it++) {
@@ -242,7 +241,7 @@ void insertStylesWithoutUndo(TPalette *palette, TPaletteHandle *pltHandle,
     TColorStyle *style = data->getStyle(i)->clone();
     palette->setStyle(styleId, style);
 
-    // inserisco lo stile nella pagina
+    // insert style into page
     int index = *it;
     page->insertStyle(index, styleId);
   }
@@ -284,13 +283,13 @@ public:
     m_selection->selectNone();
     m_selection->makeCurrent();
 
-    // Setto l'indice corrente.
+    // Set current index.
     if (m_palette.getPointer() == paletteHandle->getPalette())
       paletteHandle->setStyleIndex(m_oldStyleIndex);
   }
 
   void redo() const override {
-    // Se e' la paletta corrente setto l'indice corrente.
+    // If it's the current palette, set current index.
     TPaletteHandle *paletteHandle = m_selection->getPaletteHandle();
     if (m_palette.getPointer() == paletteHandle->getPalette())
       paletteHandle->setStyleIndex(m_oldStyleIndex);
@@ -304,7 +303,7 @@ public:
     pasteStylesDataWithoutUndo(m_palette.getPointer(), paletteHandle, data,
                                indexInPage, m_pageIndex, &styleIndicesInPage);
 
-    // Se e' la paletta corrente aggiorno la selezione
+    // If it's the current palette, update selection
     if (m_selection && m_palette.getPointer() == paletteHandle->getPalette()) {
       m_selection->selectNone();
       m_selection->select(m_pageIndex);
@@ -318,7 +317,7 @@ public:
 
   int getSize() const override { return sizeof(*this); }
   QString getHistoryString() override {
-    return QObject::tr("Paste Style  in Palette : %1")
+    return QObject::tr("Paste Style to Palette: %1")
         .arg(QString::fromStdWString(m_palette->getPaletteName()));
   }
   int getHistoryType() override { return HistoryType::Palette; }
@@ -353,10 +352,10 @@ public:
 
   void undo() const override {
     TPaletteHandle *paletteHandle = m_selection->getPaletteHandle();
-    // Prendo il data corrente
+    // Get current data
     QClipboard *clipboard  = QApplication::clipboard();
     QMimeData *currentData = cloneData(clipboard->mimeData());
-    // Setto il vecchio data
+    // Set old data
     clipboard->setMimeData(cloneData(m_data), QClipboard::Clipboard);
 
     std::set<int> styleIndicesInPage = m_styleIndicesInPage;
@@ -373,7 +372,7 @@ public:
 
       m_selection->makeCurrent();
     }
-    // Rimetto il data corrente.
+    // Restore current data.
     clipboard->setMimeData(currentData, QClipboard::Clipboard);
     // do not activate dirty flag here in case that the m_palette is not current
     // when undo
@@ -394,7 +393,7 @@ public:
   int getSize() const override { return sizeof(*this); }
 
   QString getHistoryString() override {
-    return QObject::tr("Delete Style  from Palette : %1")
+    return QObject::tr("Delete Style from Palette: %1")
         .arg(QString::fromStdWString(m_palette->getPaletteName()));
   }
   int getHistoryType() override { return HistoryType::Palette; }
@@ -428,7 +427,7 @@ public:
   void undo() const override {
     TPaletteHandle *paletteHandle = m_selection->getPaletteHandle();
 
-    // Setto il data del cut
+    // Set cut data
     QClipboard *clipboard = QApplication::clipboard();
     clipboard->setMimeData(cloneData(m_data), QClipboard::Clipboard);
 
@@ -446,7 +445,7 @@ public:
       m_selection->makeCurrent();
     }
 
-    // Setto il che c'era prima del cut
+    // Set data that was there before cut
     clipboard->setMimeData(cloneData(m_oldData), QClipboard::Clipboard);
   }
 
@@ -463,7 +462,7 @@ public:
   int getSize() const override { return sizeof(*this); }
 
   QString getHistoryString() override {
-    return QObject::tr("Cut Style  from Palette : %1")
+    return QObject::tr("Cut Style from Palette: %1")
         .arg(QString::fromStdWString(m_palette->getPaletteName()));
   }
   int getHistoryType() override { return HistoryType::Palette; }
@@ -500,17 +499,17 @@ void TStyleSelection::enableCommands() {
     enableCommand(this, MI_PasteNames, &TStyleSelection::pasteStylesName);
 
     // available only for level palette
-    if (m_paletteHandle->getPalette()->getGlobalName() == L"") {
-      enableCommand(this, MI_GetColorFromStudioPalette,
-                    &TStyleSelection::getBackOriginalStyle);
+    if (m_paletteHandle->getPalette()->getGlobalName().empty()) {
       enableCommand(this, MI_ToggleLinkToStudioPalette,
                     &TStyleSelection::toggleLink);
-      enableCommand(this, MI_RemoveReferenceToStudioPalette,
-                    &TStyleSelection::removeLink);
     }
+    enableCommand(this, MI_GetColorFromStudioPalette,
+                  &TStyleSelection::getBackOriginalStyle);
+    enableCommand(this, MI_RemoveReferenceToStudioPalette,
+                  &TStyleSelection::removeLink);
   }
   enableCommand(this, MI_Clear, &TStyleSelection::deleteStyles);
-  enableCommand(this, MI_EraseUnusedStyles, &TStyleSelection::eraseUnsedStyle);
+  enableCommand(this, MI_EraseUnusedStyles, &TStyleSelection::eraseUnusedStyle);
   enableCommand(this, MI_BlendColors, &TStyleSelection::blendStyles);
 }
 
@@ -568,7 +567,7 @@ void TStyleSelection::selectNone() {
 //-------------------------------------------------------------------
 
 bool TStyleSelection::isEmpty() const {
-  return m_pageIndex < 0 && m_styleIndicesInPage.empty();
+  return m_pageIndex < 0 || m_styleIndicesInPage.empty();
 }
 
 //-------------------------------------------------------------------
@@ -591,7 +590,7 @@ void TStyleSelection::cutStyles() {
   if (!palette) return;
   if (palette->isLocked()) return;
 
-  StyleData *data = new StyleData();
+  auto data = std::make_unique<StyleData>();
   std::set<int>::iterator it;
   TPalette::Page *page = palette->getPage(m_pageIndex);
   std::vector<int> styleIds;
@@ -605,7 +604,7 @@ void TStyleSelection::cutStyles() {
     styleIds.push_back(page->getStyleId(*it));
   }
 
-  std::unique_ptr<TUndo> undo(new CutStylesUndo(this, data, oldData));
+  std::unique_ptr<TUndo> undo(new CutStylesUndo(this, data.release(), oldData));
 
   if (m_xsheetHandle) {
     if (eraseStylesInDemand(palette, styleIds, m_xsheetHandle) == 0) return;
@@ -628,7 +627,7 @@ void TStyleSelection::copyStyles() {
 
 void TStyleSelection::pasteStyles() {
   TPalette *palette = getPalette();
-  // se non c'e' palette o pagina corrente esco
+  // if no palette or current page, exit
   if (!palette || m_pageIndex < 0) return;
   if (palette->isLocked()) return;
 
@@ -661,7 +660,7 @@ void TStyleSelection::deleteStyles() {
   }
   if (getStyleCount() == 0) return;
 
-  StyleData *data = new StyleData();
+  auto data = std::make_unique<StyleData>();
   std::set<int>::iterator it;
   TPalette::Page *page = palette->getPage(m_pageIndex);
   std::vector<int> styleIds;
@@ -679,11 +678,12 @@ void TStyleSelection::deleteStyles() {
 
   if (m_xsheetHandle) {
     if (eraseStylesInDemand(palette, styleIds, m_xsheetHandle) ==
-        0)  // Could add an undo
+        0) {  // Could add an undo
       return;
+    }
   }
 
-  std::unique_ptr<TUndo> undo(new DeleteStylesUndo(this, data));
+  std::unique_ptr<TUndo> undo(new DeleteStylesUndo(this, data.release()));
 
   deleteStylesWithoutUndo(m_paletteHandle->getPalette(), m_paletteHandle,
                           m_pageIndex, &m_styleIndicesInPage);
@@ -694,19 +694,21 @@ void TStyleSelection::deleteStyles() {
 
 //-------------------------------------------------------------------
 
-void TStyleSelection::eraseUnsedStyle() {
+void TStyleSelection::eraseUnusedStyle() {
+  TPalette *palette = m_paletteHandle ? m_paletteHandle->getPalette() : nullptr;
+  if (!palette || FullColorPalette::instance()->isFullColorPalette(palette))
+    return;
   std::set<TXshSimpleLevel *> levels;
   int row, column, i, j;
-  TPalette *palette = m_paletteHandle->getPalette();
   findPaletteLevels(levels, row, column, palette, m_xsheetHandle->getXsheet());
 
-  // Verifico quali stili sono usati e quali no
+  // Check which styles are used and which are not
   std::map<int, bool> usedStyleIds;
   int pageCount = palette->getPageCount();
   for (auto const level : levels) {
     std::vector<TFrameId> fids;
     level->getFids(fids);
-    int m, i, j;
+    int m;
     for (m = 0; m < (int)fids.size(); m++) {
       TImageP image = level->getFrame(fids[m], false);
       if (!image) continue;
@@ -716,9 +718,9 @@ void TStyleSelection::eraseUnsedStyle() {
         for (j = 0; j < page->getStyleCount(); j++) {
           int styleId = page->getStyleId(j);
           if (m != 0 && usedStyleIds[styleId]) continue;
-          if (i == 0 && j == 0)  // Il primo stile della prima pagina non deve
-                                 // essere mai cancellato
-          {
+          if (i == 0 &&
+              (j == 0 ||
+               j == 1)) {  // First style of first page should never be deleted
             usedStyleIds[styleId] = true;
             continue;
           }
@@ -728,36 +730,71 @@ void TStyleSelection::eraseUnsedStyle() {
     }
   }
 
-  TUndoManager::manager()->beginBlock();
-
-  // Butto gli stili non usati
+  // check if there are styles to be erased
+  QMap<int, std::set<int>> styleIndicesInPageMap;
+  QString indicesStr;
+  int count = 0;
+  // Remove unused styles
   for (i = 0; i < pageCount; i++) {
-    // Variabili usate per l'undo
+    // Variables used for undo
     std::set<int> styleIndicesInPage;
-    StyleData *data      = new StyleData();
     TPalette::Page *page = palette->getPage(i);
     assert(page);
     for (j = 0; j < page->getStyleCount(); j++) {
       int styleId = page->getStyleId(j);
       if (usedStyleIds[styleId]) continue;
       styleIndicesInPage.insert(j);
-      data->addStyle(styleId, page->getStyle(j)->clone());
+      if (count < 10) indicesStr.append(QString::number(styleId) + ", ");
+      count++;
     }
-    // Se styleIndicesInPage e' vuoto ci sono stili da cancellare.
-    if (styleIndicesInPage.empty()) {
-      delete data;
-      continue;
+    if (!styleIndicesInPage.empty())
+      styleIndicesInPageMap.insert(i, styleIndicesInPage);
+  }
+
+  if (styleIndicesInPageMap.isEmpty()) {
+    DVGui::error(QObject::tr("There are no unused styles."));
+    return;
+  }
+  if (count <= 10)
+    indicesStr.chop(2);
+  else
+    indicesStr.append(
+        QObject::tr("and %1 more styles.").arg(QString::number(count - 10)));
+  // open confirmation popup
+  QString question =
+      QObject::tr(
+          "Erasing unused styles with following indices. Are you sure?\n\n%1")
+          .arg(indicesStr);
+  int ret =
+      DVGui::MsgBox(question, QObject::tr("Erase"), QObject::tr("Cancel"), 0);
+  if (ret == 2 || ret == 0) return;
+
+  TUndoManager::manager()->beginBlock();
+
+  QMap<int, std::set<int>>::const_iterator styleMapItr =
+      styleIndicesInPageMap.constBegin();
+  while (styleMapItr != styleIndicesInPageMap.constEnd()) {
+    int pageIndex                    = styleMapItr.key();
+    std::set<int> styleIndicesInPage = styleMapItr.value();
+
+    auto data            = std::make_unique<StyleData>();
+    TPalette::Page *page = palette->getPage(pageIndex);
+    for (int indexInPage : styleIndicesInPage) {
+      int styleId = page->getStyleId(indexInPage);
+      data->addStyle(styleId, page->getStyle(indexInPage)->clone());
     }
-    // Cancello gli stili
-    std::set<int>::reverse_iterator it;
-    for (it = styleIndicesInPage.rbegin(); it != styleIndicesInPage.rend();
+
+    // Delete styles
+    for (auto it = styleIndicesInPage.rbegin(); it != styleIndicesInPage.rend();
          ++it)
       page->removeStyle(*it);
-    // Undo
-    DeleteStylesUndo *undo = new DeleteStylesUndo(this, data);
-    undo->setPageIndex(i);
+
+    DeleteStylesUndo *undo = new DeleteStylesUndo(this, data.release());
+    undo->setPageIndex(pageIndex);
     undo->setStyleIndicesInPage(styleIndicesInPage);
     TUndoManager::manager()->add(undo);
+
+    ++styleMapItr;
   }
   TUndoManager::manager()->endBlock();
   m_paletteHandle->setStyleIndex(1);
@@ -831,7 +868,7 @@ public:
   }
 
   void pasteValue(int styleId, const TColorStyle *newStyle) const {
-    // preserva il vecchio nome se m_pasteOnlyColor e' falso
+    // preserve old name if m_pasteOnlyColor is false
     std::wstring str = newStyle->getName();
     if (m_pasteColor) {
       getPalette()->setStyle(styleId, newStyle->clone());
@@ -852,7 +889,7 @@ public:
       m_selection->select(m_pageIndex, indexInPage, true);
     }
 
-    // Se avevo aggiunto degli stili devo rimuoverli.
+    // If I added styles, I need to remove them.
     int j;
     for (j = (int)m_itemsInserted.size() - 1; j >= 0; j--) {
       int indexInPage = m_itemsInserted[j]->m_index;
@@ -940,22 +977,21 @@ public:
       {
         if (dstType == NORMALSTYLE) {
         }  // 7. From linked to normal. Do nothing.
-        else if (dstType == STUDIOSTYLE)  // 8. From linked to studio. Restore
-                                          // the global name. Delete the
-                                          // original name. Set the edited flag
-                                          // to off.
+        else if (dstType ==
+                 STUDIOSTYLE)  // 8. From linked to studio. Restore the global
+                               // name. Delete the original name. Set the edited
+                               // flag to off.
         {
           pastedStyle->setGlobalName(dstGlobalName);
           pastedStyle->setOriginalName(L"");
           pastedStyle->setIsEditedFlag(false);
         } else  // dstStyle == LINKEDSTYLE		//9. From linked to
-                // linked.
-                // Do nothing (bring all information from the original).
+                // linked. Do nothing (bring all information from the original).
         {
         }
       }
 
-      if (!m_pasteName)  // devo settare al nuovo stile il vecchio nome
+      if (!m_pasteName)  // need to set old name to new style
         getPalette()->getStyle(styleId)->setName(oldName);
       m_selection->select(m_pageIndex, indexInPage, true);
     }
@@ -988,12 +1024,12 @@ public:
   }
 
   int getSize() const override {
-    return sizeof(*this) + (int)m_items.size() * 100;  // forfait
+    return sizeof(*this) + (int)m_items.size() * 100;  // approximate
   }
 
   QString getHistoryString() override {
     QString palNameStr =
-        QObject::tr("  to Palette : %1")
+        QObject::tr(" to Palette: %1")
             .arg(QString::fromStdWString(m_palette->getPaletteName()));
     if (m_pasteName && m_pasteColor)
       return QObject::tr("Paste Color && Name%1").arg(palNameStr);
@@ -1070,7 +1106,6 @@ void TStyleSelection::pasteStylesValues(bool pasteName, bool pasteColor) {
         dstType = STUDIOSTYLE;
       else
         dstType = LINKEDSTYLE;
-      //---- 追加ここまで iwasawa
 
       // For cleanup styles, do not duplicate the cleanup information. Just
       // paste color information.
@@ -1083,55 +1118,65 @@ void TStyleSelection::pasteStylesValues(bool pasteName, bool pasteColor) {
 
       // Process the global and original names according to the pasted style
       TColorStyle *pastedStyle = getPalette()->getStyle(styleId);
-      if (srcType == NORMALSTYLE) {
-        if (dstType == NORMALSTYLE) {
-        }  // 1. From normal to normal. Do nothing.
-        else if (dstType == STUDIOSTYLE)  // 2. From normal to studio. Restore
-                                          // the global name
-          pastedStyle->setGlobalName(dstGlobalName);
-        else  // dstType == LINKEDSTYLE		//3. From normal to linked.
-              // Restore both the global and the original name. Activate the
-              // edited flag.
+
+      // If paste color and name are both ON, then paste the link information.
+      if (pasteName) {
+        if (srcType == NORMALSTYLE) {
+          if (dstType == NORMALSTYLE) {
+          }  // 1. From normal to normal. Do nothing.
+          else if (dstType == STUDIOSTYLE)  // 2. From normal to studio. Restore
+                                            // the global name
+            pastedStyle->setGlobalName(dstGlobalName);
+          else  // dstType == LINKEDSTYLE		//3. From normal to
+                // linked. Restore both the global and the original name.
+                // Activate the edited flag.
+          {
+            pastedStyle->setGlobalName(dstGlobalName);
+            pastedStyle->setOriginalName(dstOriginalName);
+            pastedStyle->setIsEditedFlag(true);
+          }
+        } else if (srcType == STUDIOSTYLE) {
+          if (dstType ==
+              NORMALSTYLE)  // 4. From studio to normal. Set the studio style's
+                            // name to the original name.
+            pastedStyle->setOriginalName(data->getStyle(i)->getName());
+          else if (dstType == STUDIOSTYLE)  // 5. From studio to studio. Restore
+                                            // the global name.
+            pastedStyle->setGlobalName(dstGlobalName);
+          else  // dstType == LINKEDSTYLE		//6. From studio to
+                // linked. Set the studio style's name to the original name, and
+                // set the edited flag to off.
+          {
+            pastedStyle->setOriginalName(data->getStyle(i)->getName());
+            pastedStyle->setIsEditedFlag(false);
+          }
+        } else  // srcType == LINKEDSTYLE
         {
-          pastedStyle->setGlobalName(dstGlobalName);
-          pastedStyle->setOriginalName(dstOriginalName);
-          pastedStyle->setIsEditedFlag(true);
-        }
-      } else if (srcType == STUDIOSTYLE) {
-        if (dstType == NORMALSTYLE)  // 4. From studio to normal. Set the studio
-                                     // style's name to the original name.
-          pastedStyle->setOriginalName(data->getStyle(i)->getName());
-        else if (dstType == STUDIOSTYLE)  // 5. From studio to studio. Restore
-                                          // the global name.
-          pastedStyle->setGlobalName(dstGlobalName);
-        else  // dstStyle == LINKEDSTYLE		//6. From studio to
-              // linked. Set the studio style's name to the original name, and
-              // set the edited flag to off.
-        {
-          pastedStyle->setOriginalName(data->getStyle(i)->getName());
-          pastedStyle->setIsEditedFlag(false);
-        }
-      } else  // srcType == LINKEDSTYLE
-      {
-        if (dstType == NORMALSTYLE) {
-        }  // 7. From linked to normal. Do nothing.
-        else if (dstType == STUDIOSTYLE)  // 8. From linked to studio. Restore
-                                          // the global name. Delete the
-                                          // original name. Set the edited flag
-                                          // to off.
-        {
-          pastedStyle->setGlobalName(dstGlobalName);
-          pastedStyle->setOriginalName(L"");
-          pastedStyle->setIsEditedFlag(false);
-        } else  // dstStyle == LINKEDSTYLE		//9. From linked to
-                // linked.
-                // Do nothing (bring all information from the original).
-        {
+          if (dstType == NORMALSTYLE) {
+          }  // 7. From linked to normal. Do nothing.
+          else if (dstType ==
+                   STUDIOSTYLE)  // 8. From linked to studio. Restore the global
+                                 // name. Delete the original name. Set the
+                                 // edited flag to off.
+          {
+            pastedStyle->setGlobalName(dstGlobalName);
+            pastedStyle->setOriginalName(L"");
+            pastedStyle->setIsEditedFlag(false);
+          } else  // dstType == LINKEDSTYLE		//9. From linked to
+                  // linked. Do nothing (bring all information from the
+                  // original).
+          {
+          }
         }
       }
+      // If paste color is ON and paste name is OFF, then revert the link
+      // information (i.e. "paste color" will paste color info only).
+      else {  // !pasteName
+        pastedStyle->setGlobalName(dstGlobalName);
+        pastedStyle->setOriginalName(dstOriginalName);
+        pastedStyle->setIsEditedFlag(dstType == LINKEDSTYLE);
 
-      // put back the name when "paste color"
-      if (!pasteName) {
+        // put back the name
         page->getStyle(indexInPage)->setName(styleName);
         page->getStyle(indexInPage)->setFlags(flags);
       }
@@ -1141,27 +1186,20 @@ void TStyleSelection::pasteStylesValues(bool pasteName, bool pasteColor) {
       page->getStyle(indexInPage)->setName(data->getStyle(i)->getName());
   }
 
-  // Se gli stili del data sono piu' di quelli selezionati faccio un paste degli
-  // stili che restano,
-  // inserisco i nuovi stili dopo indexInPage.
+  // If the styles of the data are more than those selected, make a paste of the
+  // styles that remain, inserting the new styles after indexInPage
   if (i < dataStyleCount) {
-    StyleData *newData = new StyleData();
-    int j;
-    for (j = i; j < dataStyleCount; j++)
+    auto newData = std::make_unique<StyleData>();
+    for (int j = i; j < dataStyleCount; j++)
       newData->addStyle(data->getStyleIndex(j), data->getStyle(j)->clone());
 
     std::set<int> styleIndicesInPage;
     pasteStylesDataWithoutUndo(m_paletteHandle->getPalette(), m_paletteHandle,
-                               newData, indexInPage + 1, m_pageIndex,
+                               newData.get(), indexInPage + 1, m_pageIndex,
                                &styleIndicesInPage);
     undo->addItemToInsert(styleIndicesInPage);
 
-    std::set<int>::iterator styleIt;
-    for (styleIt = styleIndicesInPage.begin();
-         styleIt != styleIndicesInPage.end(); ++styleIt)
-      m_styleIndicesInPage.insert(*styleIt);
-
-    delete newData;
+    for (int idx : styleIndicesInPage) m_styleIndicesInPage.insert(idx);
   }
   TUndoManager::manager()->add(undo);
 
@@ -1261,11 +1299,11 @@ public:
 
   int getSize() const override {
     return sizeof(
-        *this);  //+500*m_oldStyles.size(); //dipende da che stile ha salvato
+        *this);  //+500*m_oldStyles.size(); //depends on what style was saved
   }
 
   QString getHistoryString() override {
-    return QObject::tr("Blend Colors  in Palette : %1")
+    return QObject::tr("Blend Colors in Palette: %1")
         .arg(QString::fromStdWString(m_palette->getPaletteName()));
   }
   int getHistoryType() override { return HistoryType::Palette; }
@@ -1395,7 +1433,7 @@ public:
   int getSize() const override { return sizeof(*this); }
 
   QString getHistoryString() override {
-    return QObject::tr("Toggle Link  in Palette : %1")
+    return QObject::tr("Toggle Link in Palette: %1")
         .arg(QString::fromStdWString(m_palette->getPaletteName()));
   }
   int getHistoryType() override { return HistoryType::Palette; }
@@ -1408,7 +1446,7 @@ public:
 void TStyleSelection::toggleLink() {
   TPalette *palette = getPalette();
   if (!palette || m_pageIndex < 0) return;
-  if (isEmpty() || palette->isLocked()) return;
+  if (isEmpty() || palette->isLocked()) return;  // 110804 iwasawa
   int n = m_styleIndicesInPage.size();
   if (n <= 0) return;
 
@@ -1436,7 +1474,7 @@ void TStyleSelection::toggleLink() {
       name[0] = name[0] == L'-' ? L'+' : L'-';
       cs->setGlobalName(name);
       if (name[0] == L'+') somethingHasBeenLinked = true;
-      somethingChanged                            = true;
+      somethingChanged = true;
     }
     undo->setColorStyle(index, oldCs, name);
 
@@ -1536,11 +1574,13 @@ class UndoRemoveLink final : public TUndo {
     bool m_oldEdittedFlag;
   };
   std::vector<ColorStyleData> m_styles;
+  bool m_isStudioPalette;
 
 public:
   UndoRemoveLink(TPaletteHandle *paletteHandle, int pageIndex)
       : m_paletteHandle(paletteHandle), m_pageIndex(pageIndex) {
-    m_palette = m_paletteHandle->getPalette();
+    m_palette         = m_paletteHandle->getPalette();
+    m_isStudioPalette = !m_palette->getGlobalName().empty();
   }
 
   ~UndoRemoveLink() {}
@@ -1575,7 +1615,13 @@ public:
     for (i = 0; i < (int)m_styles.size(); i++) {
       ColorStyleData data = m_styles[i];
       TColorStyle *cs     = page->getStyle(data.m_indexInPage);
-      cs->setGlobalName(L"");
+      if (m_isStudioPalette) {
+        int styleId = page->getStyleId(m_styles[i].m_indexInPage);
+        std::wstring gname =
+            L"-" + m_palette->getGlobalName() + L"-" + std::to_wstring(styleId);
+        cs->setGlobalName(gname);
+      } else
+        cs->setGlobalName(L"");
       cs->setOriginalName(L"");
       cs->setIsEditedFlag(false);
     }
@@ -1585,16 +1631,18 @@ public:
   int getSize() const override { return sizeof(*this); }
 
   QString getHistoryString() override {
-    return QObject::tr("Remove Reference  in Palette : %1")
+    return QObject::tr("Remove Reference in Palette: %1")
         .arg(QString::fromStdWString(m_palette->getPaletteName()));
   }
   int getHistoryType() override { return HistoryType::Palette; }
 };
 
 //-----------------------------------------------------------------------------
-/*! remove link from studio palette. Delete the global and the orginal names.
- * return true if something changed
-*/
+/*! remove link from studio palette. Delete the global and the original names.
+ * return true if something changed.
+ * If the target palette is the studio palette, set the global name and make
+ * the styles "link parent".
+ */
 void TStyleSelection::removeLink() {
   TPalette *palette = getPalette();
   if (!palette || m_pageIndex < 0) return;
@@ -1605,6 +1653,7 @@ void TStyleSelection::removeLink() {
   assert(page);
 
   bool somethingChanged = false;
+  bool isStudioPalette  = !palette->getGlobalName().empty();
 
   UndoRemoveLink *undo = new UndoRemoveLink(m_paletteHandle, m_pageIndex);
 
@@ -1613,7 +1662,17 @@ void TStyleSelection::removeLink() {
     TColorStyle *cs = page->getStyle(*it);
     assert(cs);
 
-    if (cs->getGlobalName() != L"" || cs->getOriginalName() != L"") {
+    if (isStudioPalette && !cs->getOriginalName().empty()) {
+      undo->setColorStyle(*it, cs);
+      int styleId = page->getStyleId(*it);
+      std::wstring gname =
+          L"-" + palette->getGlobalName() + L"-" + std::to_wstring(styleId);
+      cs->setGlobalName(gname);
+      cs->setOriginalName(L"");
+      cs->setIsEditedFlag(false);
+      somethingChanged = true;
+    } else if (!isStudioPalette &&
+               (cs->getGlobalName() != L"" || cs->getOriginalName() != L"")) {
       undo->setColorStyle(*it, cs);
 
       cs->setGlobalName(L"");
@@ -1654,7 +1713,7 @@ public:
     TPalette::Page *page = palette->getPage(pageIndex);
     if (!page) return;
     std::set<int> indices = selection.getIndicesInPage();
-    // non si puo' modificare il BG
+    // cannot modify BG
     if (pageIndex == 0) indices.erase(0);
     styles.reserve(indices.size());
     for (std::set<int>::iterator it = indices.begin(); it != indices.end();
@@ -1709,7 +1768,7 @@ public:
 
 //-----------------------------------------------------------------------------
 /*! get the color from the linked style of the studio palette
-*/
+ */
 void TStyleSelection::getBackOriginalStyle() {
   TPalette *palette = getPalette();
   if (!palette || m_pageIndex < 0) return;
@@ -1737,6 +1796,8 @@ void TStyleSelection::getBackOriginalStyle() {
 
     // if the style has no link
     if (gname == L"") continue;
+    // if the style is link parent
+    if (cs->getOriginalName().empty()) continue;
 
     // Find the palette from the table
     int k = gname.find_first_of(L'-', 1);
@@ -1747,7 +1808,7 @@ void TStyleSelection::getBackOriginalStyle() {
     std::map<std::wstring, TPaletteP>::iterator palIt;
     palIt = table.find(paletteId);
 
-    TPalette *spPalette = 0;
+    TPaletteP spPalette;
 
     // If not found in the table, then search for a new studio palette.
     if (palIt == table.end()) {
@@ -1755,14 +1816,17 @@ void TStyleSelection::getBackOriginalStyle() {
       if (!spPalette) continue;
       table[paletteId] = spPalette;
       assert(spPalette->getRefCount() == 1);
-    } else
-      spPalette = palIt->second.getPointer();
+    } else {
+      spPalette = palIt->second;
+    }
 
-    // j is StudioPaletteID
+    // j is StyleID
     int j = std::stoi(gname.substr(k + 1));
 
-    if (spPalette && 0 <= j && j < spPalette->getStyleCount()) {
-      TColorStyle *spStyle = spPalette->getStyle(j);
+    // Use the palette from the table to ensure we have a valid reference
+    TPalette *currentPalette = table[paletteId].getPointer();
+    if (currentPalette && 0 <= j && j < currentPalette->getStyleCount()) {
+      TColorStyle *spStyle = currentPalette->getStyle(j);
       assert(spStyle);
 
       // edit flag is also copied here
@@ -1791,8 +1855,9 @@ void TStyleSelection::getBackOriginalStyle() {
 }
 
 //-----------------------------------------------------------------------------
-/*! return true if there is at least one linked style in the selection
-*/
+/*! return true if there is at least one linked style in the selection.
+    link parent styles are not counted
+ */
 
 bool TStyleSelection::hasLinkedStyle() {
   TPalette *palette = getPalette();
@@ -1802,13 +1867,18 @@ bool TStyleSelection::hasLinkedStyle() {
   TPalette::Page *page = palette->getPage(m_pageIndex);
   assert(page);
 
+  bool isStudioPalette = palette->getGlobalName() != L"";
+
   // for each selected style
   for (std::set<int>::iterator it = m_styleIndicesInPage.begin();
        it != m_styleIndicesInPage.end(); ++it) {
     TColorStyle *cs    = page->getStyle(*it);
     std::wstring gname = cs->getGlobalName();
     // if the style has link, return true
-    if (gname != L"" && (gname[0] == L'-' || gname[0] == L'+')) return true;
+    if (!gname.empty() && (gname[0] == L'+' || gname[0] == L'-') &&
+        !cs->getOriginalName().empty()) {
+      return true;
+    }
   }
   return false;
 }

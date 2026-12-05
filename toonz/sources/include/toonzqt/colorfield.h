@@ -37,6 +37,25 @@ class TPaletteHandle;
 namespace DVGui {
 
 //=============================================================================
+// CommonChessboard singleton
+//-----------------------------------------------------------------------------
+
+class DVAPI CommonChessboard final : public QObject {
+  Q_OBJECT
+  TRaster32P m_bgRas;
+  QPixmap m_bgPix;
+
+  CommonChessboard();
+  void setChessboardColors(const TPixel32 &col1, const TPixel32 &col2);
+
+public:
+  const QPixmap &getPixmap() { return m_bgPix; }
+  void update();
+
+  static CommonChessboard *instance();
+};
+
+//=============================================================================
 // StyleSample
 //-----------------------------------------------------------------------------
 
@@ -49,6 +68,10 @@ class DVAPI StyleSample final : public QWidget {
   bool m_drawEnable;
   TPixel m_chessColor1;
   TPixel m_chessColor2;
+  bool m_cloneStyle;
+  bool m_sysChessboard;
+  bool m_stretch;
+  QColor m_currentColor;
 
   bool m_isEditing;
 
@@ -58,7 +81,7 @@ public:
 
   void enableClick(bool on) { m_clickEnabled = on; }
 
-  void setStyle(TColorStyle &style);
+  void setStyle(TColorStyle &style, int colorParameterIndex);
   TColorStyle *getStyle() const;
 
   void setColor(const TPixel32 &color);
@@ -73,13 +96,16 @@ public:
   void setEnable(bool drawEnable) { m_drawEnable = drawEnable; }
   bool isEnable() const { return m_drawEnable; }
 
+  void setCloneStyle(bool enable) { m_cloneStyle = enable; }
+  void setSystemChessboard(bool enable) { m_sysChessboard = enable; }
+
 protected:
   void paintEvent(QPaintEvent *event) override;
   void mousePressEvent(QMouseEvent *) override;
   void mouseDoubleClickEvent(QMouseEvent *event) override;
 
 signals:
-  void clicked(const TColorStyle &style);
+  void clicked();
 };
 
 //=============================================================================
@@ -96,7 +122,7 @@ class DVAPI ChannelField final : public QWidget {
 public:
   ChannelField(QWidget *parent = 0, const QString &string = "", int value = 0,
                int maxValue = 255, bool horizontal = false, int labelWidth = 13,
-               int sliderWidth = 40);
+               int sliderWidth = -1);
 
   ~ChannelField() {}
 
@@ -110,6 +136,7 @@ protected slots:
   void onSliderChanged(int value);
   void onSliderReleased();
   void onEditChanged(const QString &str);
+  void onEditFinished();
 };
 
 //=============================================================================
@@ -145,7 +172,8 @@ public:
 
   ColorField(QWidget *parent = 0, bool isAlphaActive = true,
              TPixel32 color = TPixel32(0, 0, 0, 255), int squareSize = 40,
-             bool useStyleEditor = true);
+             bool useStyleEditor = true, int sliderWidth = -1,
+             bool horizontalChannels = false);
 
   ~ColorField() {}
 
@@ -180,12 +208,15 @@ protected:
   void mousePressEvent(QMouseEvent *event) override;
   void mouseDoubleClickEvent(QMouseEvent *event) override;
   void hideEvent(QHideEvent *) override;
+  void contextMenuEvent(QContextMenuEvent *event) override;
 
 protected slots:
   void onRedChannelChanged(int value, bool isDragging);
   void onGreenChannelChanged(int value, bool isDragging);
   void onBlueChannelChanged(int value, bool isDragging);
   void onAlphaChannelChanged(int value, bool isDragging);
+  void onPasteColor();
+  void onCopyColor();
 
 signals:
   void editingChanged(const TPixel32 &, bool isEditing);

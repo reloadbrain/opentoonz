@@ -39,7 +39,9 @@ class QToolBar;
 class QStackedWidget;
 class QVBoxLayout;
 class QGridLayout;
+class QLabel;
 class QPushButton;
+class QCheckBox;
 class FxKeyframeNavigator;
 class ParamViewer;
 class TFxHandle;
@@ -49,13 +51,14 @@ class TSceneHandle;
 class TXshLevelHandle;
 class TObjectHandle;
 class ToonzScene;
+class TMacroFx;
 
 //=============================================================================
 /*! \brief ParamsPage. View a page with fx params.
 
                 Inherits \b QWidget.
 */
-class DVAPI ParamsPage final : public QFrame {
+class DVAPI ParamsPage final : public QFrame, public TParamObserver {
   Q_OBJECT
 
   QColor m_textColor; /*-- 文字の色 デフォルト黒 --*/
@@ -72,16 +75,68 @@ class DVAPI ParamsPage final : public QFrame {
 
   ParamViewer *m_paramViewer;
 
+  struct PageParam {
+    ParamField* m_field;
+    std::string m_paramName;
+    QCheckBox* m_pinCheckBox;
+  };
+  struct ExposedParamTarget {
+    int m_fxIndex;
+    std::string m_paramName;
+  };
+
+  std::vector<PageParam> m_pageParams;
+  QMap<ParamField*, ExposedParamTarget> m_exposedParamTargets;
+  TFxP m_actualMacroFx;
+  std::vector<int> m_macroFxPath;
+  int m_macroFxIndex;
+  bool m_isPinnedPage;
+
+  struct IndexedColors {
+    std::string m_countName;
+    std::vector<std::string> m_names;
+    std::vector<QString> m_labels;
+    QComboBox *m_selector;
+    QStackedWidget *m_editors;
+    TDoubleParamP m_actualCount;
+    bool m_countNeedsSync = true;
+  };
+  std::vector<IndexedColors> m_indexedColors;
+  TFxP m_indexedCurrentFx;
+  TFxP m_indexedActualFx;
+  int m_indexedFrame = 0;
+
+  void addIndexedColors(TIStream &is, const TFxP &fx);
+  void addIndexedGroups(TIStream &is, const TFxP &fx);
+  void updateIndexedColors();
+  void syncIndexedCounts(bool changedTarget);
+  void onChange(const TParamChange &change) override;
+
 public:
   ParamsPage(QWidget *parent = 0, ParamViewer *paramViewer = 0);
   ~ParamsPage();
 
-  void setPage(TIStream &is, const TFxP &fx) {
+  void setPage(TIStream &is, const TFxP &fx, bool isFirstPage) {
     setPageField(is, fx);
+    if (!m_indexedColors.empty())
+      for (ParamField *field : m_fields) {
+        connect(field, &ParamField::currentParamChanged, this,
+                &ParamsPage::updateIndexedColors);
+        connect(field, &ParamField::actualParamChanged, this,
+                &ParamsPage::updateIndexedColors);
+      }
+    if (isFirstPage) addGlobalControl(fx);
     setPageSpace();
   }
 
   void setFx(const TFxP &currentFx, const TFxP &actualFx, int frame);
+  void setMacroFx(const TFxP& currentFx, const TFxP& actualFx, int frame);
+  void configureMacroPage(TMacroFx* macroFx,
+                          const std::vector<int>& macroFxPath, int fxIndex);
+  void setPinnedPage(bool pinnedPage) { m_isPinnedPage = pinnedPage; }
+  void addExposedParam(int fxIndex, const TFxP& fx,
+                       const std::string& paramName);
+  void addNodeSeparator(const QString& name);
 
   void update(int frame);
   void setPointValue(int index, const TPointD &p);
@@ -91,13 +146,19 @@ public:
   }
 
   /*- 現在のページの最適なサイズを返す -*/
-  QSize getPreferedSize();
+  QSize getPreferredSize();
 
   void setTextColor(const QColor &color) { m_textColor = color; }
   QColor getTextColor() const { return m_textColor; }
 
 protected:
   void setPageField(TIStream &is, const TFxP &fx, bool isVertical = true);
+  void addGlobalControl(const TFxP &fx);
+  void registerPageParam(ParamField* field, const std::string& paramName);
+  QCheckBox* createPinCheckBox(ParamField* field, const std::string& paramName);
+  int labelColumn() const;
+  int fieldColumn() const;
+  int pageColumnCount() const;
 
 public:
   void setPageSpace();
@@ -118,6 +179,11 @@ public:
   TOONZ_DECLARE_NEW_COMPONENT(newComboBox);
 
 #undef TOONZ_DECLARE_NEW_COMPONENT
+
+  // make ParamsPageSet to re-compute preferred size.
+  // currently emitted only from ToneCurveParamField
+signals:
+  void preferredPageSizeChanged();
 };
 
 //=============================================================================
@@ -138,7 +204,7 @@ class DVAPI ParamsPageSet final : public QWidget {
   //! Allows to map page and index, useful to display a macro.
   QMap<ParamsPage *, int> m_pageFxIndexTable;
 
-  QSize m_preferedSize;
+  QSize m_preferredSize;
   /*-- ヘルプのファイルパス（もしあれば）---*/
   std::string m_helpFilePath;
   /*-- pdfファイルのページ指定など、引数が必要な場合の追加引数 --*/
@@ -146,13 +212,16 @@ class DVAPI ParamsPageSet final : public QWidget {
   /*-- ヘルプボタンで開くURL --*/
   std::string m_helpUrl;
   QPushButton *m_helpButton;
+  // warning mark appears when the current fx does not support
+  // float / linear render settings
+  QLabel *m_warningMark;
+
+  TMacroFx* m_buildingMacroFx;
+  std::vector<int> m_buildingMacroFxPath;
+  int m_buildingMacroFxIndex;
 
 public:
-#if QT_VERSION >= 0x050500
-  ParamsPageSet(QWidget *parent = 0, Qt::WindowFlags flags = 0);
-#else
-  ParamsPageSet(QWidget *parent = 0, Qt::WFlags flags = 0);
-#endif
+  ParamsPageSet(QWidget *parent = 0, Qt::WindowFlags flags = Qt::WindowFlags());
   ~ParamsPageSet();
 
   void setFx(const TFxP &currentFx, const TFxP &actualFx, int frame);
@@ -161,24 +230,32 @@ public:
 
   void updatePage(int frame, bool onlyParam);
   /*! Create a page reading xml file relating to \b fx. */
-  void createControls(const TFxP &fx, int index = -1);
+  void createControls(const TFxP& fx, int index = -1,
+                      TMacroFx* owningMacro               = nullptr,
+                      const std::vector<int>& macroFxPath = {});
 
   ParamsPage *getCurrentParamsPage() const;
   ParamsPage *getParamsPage(int index) const;
   int getParamsPageCount() const { return (int)m_pagesList->count(); };
+  int getCurrentPageIndex() const { return m_tabBar->currentIndex(); }
+  void setCurrentPageIndex(int index);
 
   ParamsPage *createParamsPage();
   void addParamsPage(ParamsPage *page, const char *name);
 
-  QSize getPreferedSize() { return m_preferedSize; }
+  QSize getPreferredSize() { return m_preferredSize; }
+
+  void updateWarnings(const TFxP &currentFx, bool isFloat);
 
 protected:
-  void createPage(TIStream &is, const TFxP &fx, int index);
+  void createPage(TIStream& is, const TFxP& fx, int index, TMacroFx* macroFx,
+                  const std::vector<int>& macroFxPath, bool isFirstPageOfFx);
 
 protected slots:
   void setPage(int);
   void openHelpFile();
   void openHelpUrl();
+  void recomputePreferredSize();
 };
 
 //=============================================================================
@@ -190,26 +267,33 @@ class DVAPI ParamViewer final : public QFrame {
   Q_OBJECT
 
   TFxP m_fx;
+  TFxP m_actualFx;
 
   QStackedWidget *m_tablePageSet;
   QMap<std::string, int> m_tableFxIndex;
 
 public:
-#if QT_VERSION >= 0x050500
-  ParamViewer(QWidget *parent = 0, Qt::WindowFlags flags = 0);
-#else
-  ParamViewer(QWidget *parent = 0, Qt::WFlags flags = 0);
-#endif
+  ParamViewer(QWidget *parent = 0, Qt::WindowFlags flags = Qt::WindowFlags());
   ~ParamViewer();
 
   void setFx(const TFxP &currentFx, const TFxP &actualFx, int frame,
              ToonzScene *scene);
+  TFx *getActualFx() const { return m_actualFx.getPointer(); }
   void setScene(ToonzScene *scene);
   void setIsCameraViewMode(bool isCameraViewMode);
   /*! If onlyParam is true don't invalidate raster of associated histogram. */
   void update(int frame, bool onlyParam);
 
   void setPointValue(int index, const TPointD &p);
+  int getCurrentPageIndex() const;
+  void setCurrentPageIndex(int index);
+
+  void notifyPreferredSizeChanged(QSize size) {
+    emit preferredSizeChanged(size);
+  }
+
+  // show warning if the current Fx does not support float rendering
+  void updateWarnings(const TFxP &currentFx, bool isFloat);
 
 protected:
   ParamsPageSet *getCurrentPageSet() const;
@@ -219,7 +303,7 @@ signals:
   void actualFxParamChanged();
   void paramKeyChanged();
 
-  void preferedSizeChanged(QSize);
+  void preferredSizeChanged(QSize);
   void showSwatchButtonToggled(bool);
 };
 
@@ -253,6 +337,7 @@ class DVAPI FxSettings final : public QSplitter {
   bool m_isCameraModeView;
 
   int m_container_height;
+  int m_container_width;
 
 public:
   FxSettings(QWidget *parent, const TPixel32 &checkCol1,
@@ -300,7 +385,7 @@ protected slots:
   void setBlackBg();
   void setCheckboardBg();
 
-  void onPreferedSizeChanged(QSize);
+  void onPreferredSizeChanged(QSize);
   void onShowSwatchButtonToggled(bool);
 };
 

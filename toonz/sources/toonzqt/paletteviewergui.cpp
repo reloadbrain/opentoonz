@@ -21,6 +21,7 @@
 #include "toonz/tframehandle.h"
 #include "toonz/imagestyles.h"
 #include "toonz/preferences.h"
+#include "toonz/fullcolorpalette.h"
 
 // TnzCore includes
 #include "tcolorstyles.h"
@@ -31,6 +32,7 @@
 #include <QPainter>
 #include <QMouseEvent>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QMenuBar>
 #include <QToolTip>
 #include <QDrag>
@@ -40,6 +42,9 @@
 // enable to set font size for style name separately from other texts
 TEnv::IntVar EnvSoftwareCurrentFontSize_StyleName(
     "SoftwareCurrentFontSize_StyleName", 11);
+extern TEnv::IntVar ShowNewStyleButton;
+
+TEnv::IntVar ShowStyleIndex("ShowStyleIndex", 1);
 
 using namespace PaletteViewerGUI;
 using namespace DVGui;
@@ -80,7 +85,7 @@ using namespace DVGui;
    the style is
                 displayed as tooltip.
                 \li SmallChipsWithName:
-                displays styles as small squares with the name insde.
+                displays styles as small squares with the name inside.
                 \li LargeChips: displays the styles on top of the name of the
    style.
                 \li List:				List displays style
@@ -138,16 +143,16 @@ PageViewer::PageViewer(QWidget *parent, PaletteViewType viewType,
   ViewMode defaultChipSize;
   switch (m_viewType) {
   case LEVEL_PALETTE:
-    defaultChipSize = (ViewMode)ChipSizeManager::instance()->chipSize_Palette;
+    defaultChipSize = LargeChips;
     break;
   case CLEANUP_PALETTE:
-    defaultChipSize = (ViewMode)ChipSizeManager::instance()->chipSize_Cleanup;
+    defaultChipSize = SmallChips;
     break;
   case STUDIO_PALETTE:
-    defaultChipSize = (ViewMode)ChipSizeManager::instance()->chipSize_Studio;
+    defaultChipSize = MediumChips;
     break;
   default:
-    defaultChipSize = (ViewMode)2;
+    defaultChipSize = LargeChips;
     break;
   }
   setViewMode(defaultChipSize);
@@ -194,7 +199,7 @@ TXsheetHandle *PageViewer::getXsheetHandle() const {
 //-----------------------------------------------------------------------------
 /*! for clearing the cache when executing paste style command from
  * StyleSelection
-*/
+ */
 void PageViewer::setLevelHandle(TXshLevelHandle *levelHandle) {
   m_styleSelection->setLevelHandle(levelHandle);
 }
@@ -212,7 +217,12 @@ TFrameHandle *PageViewer::getFrameHandle() const { return m_frameHandle; }
 //-----------------------------------------------------------------------------
 
 void PageViewer::setCurrentStyleIndex(int index) {
-  getPaletteHandle()->setStyleIndex(index);
+  // When clicking and switching between studio palette and level palette, the
+  // signal broadcastColorStyleSwitched is not emitted if the clicked style is
+  // previously selected one.
+  // Therefore here I introduced the "forceEmit" flag here in order to emit the
+  // signal whenever the style is clicked.
+  getPaletteHandle()->setStyleIndex(index, true);
 }
 
 //-----------------------------------------------------------------------------
@@ -222,9 +232,24 @@ int PageViewer::getCurrentStyleIndex() const {
 }
 
 //-----------------------------------------------------------------------------
+
+void PageViewer::setShowStyleIndex(bool showStyleIndex) {
+  if (getShowStyleIndex() == showStyleIndex) return;
+
+  ShowStyleIndex = showStyleIndex ? 1 : 0;
+  update();
+}
+
+//-----------------------------------------------------------------------------
+
+bool PageViewer::getShowStyleIndex() const { return ShowStyleIndex != 0; }
+
+//-----------------------------------------------------------------------------
+
 /*! Set current page to \b page and update view.
-*/
+ */
 void PageViewer::setPage(TPalette::Page *page) {
+  if (m_page == page) return;
   m_page = page;
   computeSize();
   update();
@@ -232,7 +257,7 @@ void PageViewer::setPage(TPalette::Page *page) {
 
 //-----------------------------------------------------------------------------
 /*! Return chip count contained in current page.
-*/
+ */
 int PageViewer::getChipCount() const {
   return m_page ? m_page->getStyleCount() : 0;
 }
@@ -240,27 +265,12 @@ int PageViewer::getChipCount() const {
 //-----------------------------------------------------------------------------
 /*! Set current view mode \b PaletteViewerGUI::PageViewer::ViewMode to \b
  * viewMode and update view.
-*/
+ */
 void PageViewer::setViewMode(ViewMode viewMode) {
   if (m_viewMode == viewMode) return;
   m_viewMode = viewMode;
   computeSize();
   update();
-
-  // keep new view mode for reproducing the same mode when a new palette is made
-  switch (m_viewType) {
-  case LEVEL_PALETTE:
-    ChipSizeManager::instance()->chipSize_Palette = (int)m_viewMode;
-    break;
-  case CLEANUP_PALETTE:
-    ChipSizeManager::instance()->chipSize_Cleanup = (int)m_viewMode;
-    break;
-  case STUDIO_PALETTE:
-    ChipSizeManager::instance()->chipSize_Studio = (int)m_viewMode;
-    break;
-  default:
-    break;
-  }
 }
 
 //-----------------------------------------------------------------------------
@@ -296,7 +306,7 @@ QRect PageViewer::getItemRect(int index) const {
 
 //-----------------------------------------------------------------------------
 /*! Return rect of color area of chip identified by \b index.
-*/
+ */
 QRect PageViewer::getColorChipRect(int index) const {
   QRect rect = getItemRect(index);
   if (rect.isNull()) return rect;
@@ -309,7 +319,7 @@ QRect PageViewer::getColorChipRect(int index) const {
 
 //-----------------------------------------------------------------------------
 /*! Return rect of chip identified by \b index name. (Not in \b SmallChips).
-*/
+ */
 QRect PageViewer::getColorNameRect(int index) const {
   QRect rect = getItemRect(index);
   if (rect.isNull()) return rect;
@@ -327,7 +337,7 @@ QRect PageViewer::getColorNameRect(int index) const {
 //-----------------------------------------------------------------------------
 /*! Add color to current page; if indexInPage == -1 add color at the bottom of
  * page.
-*/
+ */
 void PageViewer::drop(int dstIndexInPage, const QMimeData *mimeData) {
   assert(m_page);
   TPalette *palette = m_page->getPalette();
@@ -335,7 +345,7 @@ void PageViewer::drop(int dstIndexInPage, const QMimeData *mimeData) {
   int dstPageIndex = m_page->getIndex();
   if ((m_page->getStyleId(0) == 0 || m_page->getStyleId(1) == 1) &&
       dstIndexInPage < 2)
-    dstIndexInPage                       = 2;
+    dstIndexInPage = 2;
   if (dstIndexInPage < 0) dstIndexInPage = m_page->getStyleCount();
 
   const PaletteData *paletteData = dynamic_cast<const PaletteData *>(mimeData);
@@ -397,7 +407,7 @@ void PageViewer::drop(int dstIndexInPage, const QMimeData *mimeData) {
 
 //-----------------------------------------------------------------------------
 /*! Create an empty page to receive drop.
-*/
+ */
 void PageViewer::createDropPage() {
   if (m_dropPageCreated) return;
   m_dropPageCreated = true;
@@ -413,7 +423,7 @@ void PageViewer::clearSelection() { m_styleSelection->selectNone(); }
 //-----------------------------------------------------------------------------
 /*! Return page chip size, it depend from current \b
  * PaletteViewerGUI::PageViewer::ViewMode.
-*/
+ */
 QSize PageViewer::getChipSize() const {
   if (m_viewMode == SmallChips || m_viewMode == SmallChipsWithName)
     return QSize(48, 33);
@@ -427,7 +437,7 @@ QSize PageViewer::getChipSize() const {
 
 //-----------------------------------------------------------------------------
 /*! Draw a single chip style \b style in \b chipRect.
-*/
+ */
 void PageViewer::drawColorChip(QPainter &p, QRect &chipRect,
                                TColorStyle *style) {
   // draw with MainColor for TSolidColorStyle(3), TColorCleanupStyle(2001)
@@ -449,7 +459,7 @@ void PageViewer::drawColorChip(QPainter &p, QRect &chipRect,
 
 //-----------------------------------------------------------------------------
 /*! Draw style \b style name in \b nameRect.
-*/
+ */
 void PageViewer::drawColorName(QPainter &p, QRect &nameRect, TColorStyle *style,
                                int styleIndex) {
   if (m_viewMode == SmallChips && style->getFlags() == 0) return;
@@ -463,17 +473,15 @@ void PageViewer::drawColorName(QPainter &p, QRect &nameRect, TColorStyle *style,
         StudioPalette::instance()->getSourceStyle(style);
     if (g.first != TFilePath() && g.second >= 0)
       name += "  " + toQString(g.first) + ":" + QString::number(g.second);
-    if (style->getFlags() != 0) name += "(autopaint)";
+    if (style->getFlags() != 0) name += " (autopaint)";
 
     TPoint pickedPos = style->getPickedPosition().pos;
     if (pickedPos != TPoint())
       name += QString(" (%1,%2)").arg(pickedPos.x).arg(pickedPos.y);
 
-    p.drawText(nameRect.adjusted(6, 4, -6, -4), name);
+    p.drawText(nameRect.adjusted(10, 4, -6, -4), name);
 
-    QColor borderCol(getTextColor());
-    borderCol.setAlphaF(0.3);
-    p.setPen(borderCol);
+    p.setPen(getSeparatorColor());
   }
 
   if (m_viewMode == SmallChips && style->getFlags() != 0) {
@@ -488,7 +496,7 @@ void PageViewer::drawColorName(QPainter &p, QRect &nameRect, TColorStyle *style,
     TPixel32 color = style->getMainColor();
     int v          = (int)(0.299 * color.r + 0.587 * color.g + 0.114 * color.b);
     p.setPen(v > 127 ? Qt::black : Qt::white);
-    int textWidth = QFontMetrics(p.font()).width(name);
+    int textWidth = QFontMetrics(p.font()).horizontalAdvance(name);
     if (textWidth < rect.width() - 2)
       p.drawText(rect, Qt::AlignCenter, name);
     else
@@ -498,15 +506,15 @@ void PageViewer::drawColorName(QPainter &p, QRect &nameRect, TColorStyle *style,
   }
 
   if (m_viewMode == LargeChips) {
-    QString index                = QString::number(styleIndex);
-    QFont font                   = p.font();
-    int fontSize                 = font.pointSize();
+    QString index = QString::number(styleIndex);
+    QFont font    = p.font();
+    int fontSize  = font.pointSize();
     if (fontSize == -1) fontSize = font.pixelSize();
-    int length                   = index.length() * fontSize;
-    int w                        = (length > 11) ? (length) : 11;
-    int h                        = 11;
-    int x0                       = nameRect.right() - w + 1;
-    int y0                       = nameRect.top() - h - 1;
+    int length = index.length() * fontSize;
+    int w      = (length > 11) ? (length) : 11;
+    int h      = 11;
+    int x0     = nameRect.right() - w + 1;
+    int y0     = nameRect.top() - h - 1;
     p.drawText(nameRect.adjusted(6, 1, -6, -1), name);
     QRect indexRect(x0, y0, w, h);
     p.fillRect(indexRect, QBrush(Qt::white));
@@ -538,7 +546,7 @@ void PageViewer::drawColorName(QPainter &p, QRect &nameRect, TColorStyle *style,
 
 //-----------------------------------------------------------------------------
 /*! Draw the toggle to know if \b style is linked to a studio palette.
-*/
+ */
 void PageViewer::drawToggleLink(QPainter &p, QRect &chipRect,
                                 TColorStyle *style) {
   std::wstring globalName = style->getGlobalName();
@@ -548,11 +556,16 @@ void PageViewer::drawToggleLink(QPainter &p, QRect &chipRect,
     int y      = chipRect.topRight().y();
     QRect rect(x, y, 7, 7);
 
+    p.save();
+
     p.fillRect(rect, QBrush(Qt::white));
     p.setPen(Qt::black);
     p.drawRect(rect);
 
-    if (globalName[0] == L'+') {
+    if (style->getOriginalName().empty()) {
+      p.setBrush(Qt::black);
+      p.drawRect(rect.adjusted(2, 2, -2, -2));
+    } else if (globalName[0] == L'+') {
       QPointF a(x + 2, y + 2);
       QPointF b(x + 2, y + 5);
       QPointF c(x + 5, y + 2);
@@ -561,14 +574,37 @@ void PageViewer::drawToggleLink(QPainter &p, QRect &chipRect,
       p.drawLine(a, c);
       p.drawLine(a, d);
     }
+
+    p.restore();
   }
 }
 
 //-----------------------------------------------------------------------------
-/*! Pain current page styles using current view mode.
-*/
+/*! Draw the chip name \b name inside rectangle \b chipRect using painter \b p.
+ * If the name is too wide to fit on the chip, use left align - to show the
+ * start of the name. Otherwise, use center align.
+ */
+static void drawChipName(QPainter &p, const QRect &chipRect,
+                         const std::wstring &name) {
+  const QString nameQString = QString::fromStdWString(name);
+  QRect textRect = p.boundingRect(chipRect, Qt::AlignCenter, nameQString);
+
+  if (chipRect.width() < textRect.width()) {
+    // align left if the name is too wide to fit on the chip
+    p.drawText(chipRect.adjusted(4, 0, -4, 0), Qt::AlignLeft | Qt::AlignVCenter,
+               nameQString);
+  } else {
+    // otherwise align by center
+    p.drawText(chipRect, Qt::AlignCenter, nameQString);
+  }
+}
+
+//-----------------------------------------------------------------------------
+/*! Paint current page styles using current view mode.
+ */
 void PageViewer::paintEvent(QPaintEvent *e) {
   QPainter p(this);
+  QColor textColor = p.pen().color();
   if (m_chipPerRow == 0) {
     p.drawText(QPoint(5, 25), tr("- No Styles -"));
     return;
@@ -578,15 +614,20 @@ void PageViewer::paintEvent(QPaintEvent *e) {
   TPalette *palette = (m_page) ? m_page->getPalette() : 0;
   if (!palette) return;
 
-  // [i0,i1] = range celle visibili
-  QRect visibleRect            = e->rect();
-  int i0                       = posToIndex(visibleRect.topLeft());
-  if (i0 < 0) i0               = 0;
-  int i1                       = posToIndex(visibleRect.bottomRight());
+  bool isStudioPalette = palette->getGlobalName() != L"";
+
+  // [i0,i1] = visible cell range
+  QRect visibleRect = e->rect();
+  int i0            = posToIndex(visibleRect.topLeft());
+  if (i0 < 0) i0 = 0;
+  int i1 = posToIndex(visibleRect.bottomRight());
   if (i1 >= getChipCount()) i1 = getChipCount() - 1;
 
+  QFont preFont = p.font();
+  QFont tmpFont = p.font();
+
   if (m_viewMode == List) {
-    // disegno le celle
+    // draw the cells
     int i;
     int currentStyleIndexInPage = -1;
     for (i = i0; i <= i1; i++) {
@@ -598,6 +639,20 @@ void PageViewer::paintEvent(QPaintEvent *e) {
       p.setPen(Qt::black);
       drawColorChip(p, chipRect, style);
 
+      // current style
+      if (i == currentStyleIndexInPage && 0 <= i && i < getChipCount()) {
+        QRect rect = getItemRect(i);
+        if (!m_styleSelection->isSelected(m_page->getIndex(), i)) {
+          p.fillRect(rect.adjusted(23, 0, 0, 0), getCurrentCellColor());
+        }
+      }
+
+      // selected
+      if (m_styleSelection->isSelected(m_page->getIndex(), i)) {
+        QRect itemRect = getItemRect(i);
+        p.fillRect(itemRect.adjusted(23, 0, 0, 0), getSelectedCellColor());
+      }
+
       // name, index and shortcut
       QRect nameRect = getColorNameRect(i);
       drawColorName(p, nameRect, style, styleIndex);
@@ -606,42 +661,40 @@ void PageViewer::paintEvent(QPaintEvent *e) {
       if (Preferences::instance()->isUseNumpadForSwitchingStylesEnabled() &&
           m_viewType == LEVEL_PALETTE &&
           palette->getStyleShortcut(styleIndex) >= 0) {
-        p.setPen(QPen(QColor(0, 0, 0, 128), 2));
-        p.drawLine(nameRect.topLeft() + QPoint(2, 1),
-                   nameRect.bottomLeft() + QPoint(2, 0));
-        p.setPen(QPen(QColor(255, 255, 255, 128), 2));
+        p.setPen(QPen(QColor(getListNumpadShortcutBorderColor()), 2));
         p.drawLine(nameRect.topLeft() + QPoint(4, 1),
                    nameRect.bottomLeft() + QPoint(4, 0));
-      }
+        p.setPen(QPen(QColor(getListNumpadShortcutBorderColor()), 2));
+        p.drawLine(nameRect.topLeft() + QPoint(2, 1),
+                   nameRect.bottomLeft() + QPoint(2, 0));
 
-      // selezione
-      if (m_styleSelection->isSelected(m_page->getIndex(), i)) {
-        p.setPen(Qt::white);
-        QRect itemRect = getItemRect(i);
-        p.drawRect(itemRect);
-        p.drawRect(chipRect.adjusted(1, 1, -1, -1));
-      }
-      // stile corrente
-      if (i == currentStyleIndexInPage && 0 <= i && i < getChipCount()) {
-        QRect rect = getItemRect(i);
-
-        p.setPen(QColor(180, 210, 255));
-        p.drawRect(rect.adjusted(1, 1, -1, -1));
-
-        p.setPen(Qt::white);
-        p.drawRect(rect.adjusted(2, 2, -2, -2));
-        p.setPen(Qt::black);
-        p.drawRect(rect.adjusted(3, 3, -3, -3));
-
-        if (!m_styleSelection->isSelected(m_page->getIndex(), i)) {
-          p.setPen(QColor(225, 225, 225));
-          p.drawRect(rect.adjusted(1, 1, -1, -1));
-        }
+        // draw a separator line between shortcut border and name
+        p.setPen(QPen(QColor(getSeparatorColor())));
+        p.drawLine(nameRect.topLeft() + QPoint(5, 1),
+                   nameRect.bottomLeft() + QPoint(5, 0));
       }
 
       // toggle link
-      drawToggleLink(p, chipRect, m_page->getStyle(i));
+      drawToggleLink(p, chipRect, style);
     }
+    if (ShowNewStyleButton && !m_page->getPalette()->isLocked()) {
+      int j      = getChipCount();
+      QRect rect = getItemRect(j);
+      p.setPen(
+          QColor(textColor.red(), textColor.green(), textColor.blue(), 128));
+      // p.fillRect(rect, QBrush(QColor(0, 0, 0, 64)));
+      // p.drawRect(rect);
+      tmpFont.setPointSize(16);
+      tmpFont.setBold(true);
+      p.setFont(tmpFont);
+      QString newLabel = tr(" + ");
+      p.drawText(rect.adjusted(0, -6, 0, 0), Qt::AlignCenter, newLabel);
+
+      // revert font set
+      p.setFont(preFont);
+      p.setPen(Qt::black);
+    }
+
   } else {
     int currentStyleIndex = getCurrentStyleIndex();
     int i;
@@ -656,10 +709,10 @@ void PageViewer::paintEvent(QPaintEvent *e) {
         QRect itemRect = getItemRect(i);
         // paint dark
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0, 0, 0, 64));
+        p.setBrush(QColor(getNumpadShortcutBgColor()));
         p.drawRect(itemRect);
         // check the neighbours and draw light lines
-        p.setPen(QPen(QColor(255, 255, 255, 128), 2));
+        p.setPen(QPen(QColor(getNumpadShortcutBorderColor()), 2));
         // top
         if (!hasShortcut(i - m_chipPerRow))
           p.drawLine(itemRect.topLeft(), itemRect.topRight() - QPoint(1, 0));
@@ -676,13 +729,17 @@ void PageViewer::paintEvent(QPaintEvent *e) {
                      itemRect.bottomRight() - QPoint(0, 1));
       }
 
-      // draw white frame if the style is selected or current
-      if (m_styleSelection->isSelected(m_page->getIndex(), i) ||
-          currentStyleIndex == styleIndex) {
+      // draw frame if the style is selected or current
+      if (m_styleSelection->isSelected(m_page->getIndex(), i)) {
         QRect itemRect = getItemRect(i).adjusted(0, -1, 0, 1);
         p.setPen(Qt::NoPen);
-        p.setBrush(Qt::white);
-        p.drawRoundRect(itemRect, 7, 25);
+        p.setBrush(getSelectedBorderColor());
+        p.drawRoundedRect(itemRect, 7, 25, Qt::RelativeSize);
+      } else if (currentStyleIndex == styleIndex) {
+        QRect itemRect = getItemRect(i).adjusted(1, 0, -1, 0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(getSelectedBorderColor());
+        p.drawRoundedRect(itemRect, 7, 25, Qt::RelativeSize);
       }
       // paint style
       QRect chipRect = getItemRect(i).adjusted(4, 4, -5, -5);
@@ -772,22 +829,20 @@ void PageViewer::paintEvent(QPaintEvent *e) {
 
         // display the name (style name and original name) according to the name
         // display mode
-        if (m_nameDisplayMode == Style)
-          p.drawText(chipRect, Qt::AlignCenter, QString::fromStdWString(name));
-        else if (m_nameDisplayMode == Original) {
+        if (m_nameDisplayMode == Style) {
+          drawChipName(p, chipRect, name);
+        } else if (m_nameDisplayMode == Original) {
           if (origName != L"") {
             tmpFont.setItalic(true);
             p.setFont(tmpFont);
-            p.drawText(chipRect, Qt::AlignCenter,
-                       QString::fromStdWString(origName));
+            drawChipName(p, chipRect, origName);
           } else  // if there is no original name, then display the style name
                   // in brackets
-            p.drawText(chipRect, Qt::AlignCenter,
-                       QString::fromStdWString(L"( " + name + L" )"));
+            drawChipName(p, chipRect, L"( " + name + L" )");
         } else if (m_nameDisplayMode == StyleAndOriginal) {
-          p.drawText(chipRect, Qt::AlignCenter, QString::fromStdWString(name));
+          drawChipName(p, chipRect, name);
 
-          // display original name only whne LargeChip view
+          // display original name only when LargeChip view
           if (m_viewMode == LargeChips && origName != L"") {
             tmpFont.setItalic(true);
             tmpFont.setPixelSize(tmpFont.pixelSize() - 3);
@@ -815,18 +870,23 @@ void PageViewer::paintEvent(QPaintEvent *e) {
       tmpFont.setPointSize(9);
       tmpFont.setItalic(false);
       p.setFont(tmpFont);
-      int indexWidth = fontMetrics().width(QString().setNum(styleIndex)) + 4;
-      QRect indexRect(chipRect.bottomRight() + QPoint(-indexWidth, -14),
-                      chipRect.bottomRight());
-      p.setPen(Qt::black);
-      p.setBrush(Qt::white);
-      p.drawRect(indexRect);
-      p.drawText(indexRect, Qt::AlignCenter, QString().setNum(styleIndex));
+      if (getShowStyleIndex()) {
+        int indexWidth =
+            fontMetrics().horizontalAdvance(QString().setNum(styleIndex)) + 4;
+        QRect indexRect(chipRect.bottomRight() + QPoint(-indexWidth, -14),
+                        chipRect.bottomRight());
+        p.setPen(Qt::black);
+        p.setBrush(Qt::white);
+        p.drawRect(indexRect);
+        p.drawText(indexRect, Qt::AlignCenter, QString().setNum(styleIndex));
+      }
 
       // draw "Autopaint for lines" indicator
       int offset = 0;
       if (style->getFlags() != 0) {
         QRect aflRect(chipRect.bottomLeft() + QPoint(0, -14), QSize(12, 15));
+        p.setPen(Qt::black);
+        p.fillRect(aflRect, QBrush(Qt::white));
         p.drawRect(aflRect);
         p.drawText(aflRect, Qt::AlignCenter, "A");
         offset += 12;
@@ -837,6 +897,7 @@ void PageViewer::paintEvent(QPaintEvent *e) {
           m_viewMode != SmallChips) {
         QRect ppRect(chipRect.bottomLeft() + QPoint(offset, -14),
                      QSize(12, 15));
+        p.fillRect(ppRect, QBrush(Qt::white));
         p.drawRect(ppRect);
         QPoint markPos = ppRect.center() + QPoint(1, 0);
         p.drawEllipse(markPos, 3, 3);
@@ -870,6 +931,25 @@ void PageViewer::paintEvent(QPaintEvent *e) {
       // draw link indicator
       drawToggleLink(p, chipRect, style);
     }
+    // draw new style chip
+    if (ShowNewStyleButton && !m_page->getPalette()->isLocked()) {
+      i              = getChipCount();
+      QRect chipRect = getItemRect(i).adjusted(4, 4, -5, -5);
+      p.setPen(
+          QColor(textColor.red(), textColor.green(), textColor.blue(), 128));
+      p.fillRect(chipRect, QBrush(QColor(0, 0, 0, 64)));
+      p.drawRect(chipRect);
+      tmpFont.setPointSize(16);
+      tmpFont.setBold(true);
+      p.setFont(tmpFont);
+      QString newLabel = tr(" + ");
+      p.drawText(chipRect.adjusted(0, -6, 0, 0), Qt::AlignCenter, newLabel);
+
+      // revert font set
+      p.setFont(preFont);
+      // revert brush
+      p.setBrush(Qt::NoBrush);
+    }
   }
 
   // indicatore di drop
@@ -889,7 +969,7 @@ void PageViewer::paintEvent(QPaintEvent *e) {
 
 //-----------------------------------------------------------------------------
 /*! Recall computeSize().
-*/
+ */
 void PageViewer::resizeEvent(QResizeEvent *) { computeSize(); }
 
 //-----------------------------------------------------------------------------
@@ -925,6 +1005,11 @@ void PageViewer::mousePressEvent(QMouseEvent *event) {
 
   if (event->button() == Qt::RightButton) {
     m_styleSelection->makeCurrent();
+    // Opening the level palette menu beside the chips must preserve this
+    // page's selected styles for batch commands such as Convert.
+    const bool keepSelection = m_viewType == LEVEL_PALETTE &&
+                               !m_styleSelection->isEmpty() &&
+                               m_styleSelection->isPageSelected(pageIndex);
     // if you are clicking on the color chip
     if (0 <= indexInPage && indexInPage < getChipCount()) {
       // Se pageIndex non e' selezionato lo seleziono
@@ -934,7 +1019,7 @@ void PageViewer::mousePressEvent(QMouseEvent *event) {
       }
       // Cambio l'indice corrente
       setCurrentStyleIndex(m_page->getStyleId(indexInPage));
-    } else {
+    } else if (!keepSelection) {
       m_styleSelection->selectNone();
       m_styleSelection->select(pageIndex);
     }
@@ -945,10 +1030,17 @@ void PageViewer::mousePressEvent(QMouseEvent *event) {
   }
   m_dragStartPosition = pos;
   if (indexInPage < 0 || indexInPage >= getChipCount()) {
-    // l'utente ha fatto click fuori dai color chip. vuole deselezionare tutto
-    // (lasciando la selezione attiva, per un eventuale paste)
-    m_styleSelection->select(pageIndex);
-    m_styleSelection->makeCurrent();
+    if (ShowNewStyleButton && indexInPage == getChipCount() &&
+        !m_page->getPalette()->isLocked()) {
+      PaletteCmd::createStyle(getPaletteHandle(), getPage());
+      m_styleSelection->select(pageIndex);
+      m_styleSelection->select(pageIndex, indexInPage, true);
+    } else {
+      // the user clicked out of the color chips.wants to deselect everything
+      // (leaving the selection active, for a possible paste)
+      m_styleSelection->select(pageIndex);
+      m_styleSelection->makeCurrent();
+    }
 
     update();
     // update locks when the styleSelection becomes current
@@ -966,8 +1058,8 @@ void PageViewer::mousePressEvent(QMouseEvent *event) {
 }
 
 //-----------------------------------------------------------------------------
-/*! If left botton is pressed start drag.
-*/
+/*! If left button is pressed start drag.
+ */
 void PageViewer::mouseMoveEvent(QMouseEvent *event) {
   if (!m_page) return;
   if (m_viewType == CLEANUP_PALETTE) return;
@@ -1057,14 +1149,17 @@ void PageViewer::addNewColor() {
 //-----------------------------------------------------------------------------
 
 void PageViewer::addNewPage() {
-  PaletteCmd::addPage(getPaletteHandle());
+  TPaletteHandle *paletteHandle = getPaletteHandle();
+  PaletteCmd::addPage(paletteHandle);
+  if (paletteHandle)
+    emit switchToPage(paletteHandle->getPalette()->getPageCount() - 1);
   update();
 }
 
 //-----------------------------------------------------------------------------
 
 /*! Create and open the Right-click menu in page.
-*/
+ */
 void PageViewer::contextMenuEvent(QContextMenuEvent *event) {
   QMenu menu(this);
 
@@ -1087,11 +1182,38 @@ void PageViewer::contextMenuEvent(QContextMenuEvent *event) {
   menu.addAction(clearAct);
 
   menu.addSeparator();
-  QAction *openPltGizmoAct = cmd->getAction("MI_OpenPltGizmo");
-  menu.addAction(openPltGizmoAct);
+  // currently palette gizmo can only change colors from the current level
+  // palette due to the way modifyColor works.
+  if (m_viewType == LEVEL_PALETTE) {
+    QAction *openPltGizmoAct = cmd->getAction("MI_OpenPltGizmo");
+    menu.addAction(openPltGizmoAct);
+    QMenu *convertMenu       = menu.addMenu(tr("Convert"));
+    const auto addConversion = [&](CommandId id, const QString &label) {
+      QAction *command = cmd->getAction(id);
+      if (!command) return;
+      QAction *item   = convertMenu->addAction(label);
+      const auto sync = [command, item, label]() {
+        const QString shortcut =
+            command->shortcut().toString(QKeySequence::NativeText);
+        // Display the assigned shortcut without registering it a second time.
+        item->setText(shortcut.isEmpty() ? label : label + "\t" + shortcut);
+        item->setIcon(command->icon());
+        item->setToolTip(command->toolTip());
+        item->setEnabled(command->isEnabled());
+      };
+      connect(command, &QAction::changed, item, sync);
+      connect(item, &QAction::triggered, command, &QAction::trigger);
+      sync();
+    };
+    //: "Line" means Toonz Raster ink; "Area" means Toonz Raster paint.
+    addConversion(MI_ConvertLinesToAreas, tr("Line to Area"));
+    //: "Area" means Toonz Raster paint; "Line" means Toonz Raster ink.
+    addConversion(MI_ConvertAreasToLines, tr("Area to Line"));
+  }
   QAction *openStyleControlAct = cmd->getAction("MI_OpenStyleControl");
   menu.addAction(openStyleControlAct);
   QAction *openStyleNameEditorAct = menu.addAction(tr("Name Editor"));
+  openStyleNameEditorAct->setIcon(createQIcon("rename"));
   connect(openStyleNameEditorAct, &QAction::triggered, [&]() {
     if (!m_styleNameEditor) {
       m_styleNameEditor = new StyleNameEditor(this);
@@ -1110,18 +1232,18 @@ void PageViewer::contextMenuEvent(QContextMenuEvent *event) {
   bool isLocked = m_page ? m_page->getPalette()->isLocked() : false;
 
   // remove links from studio palette
-  if (m_viewType == LEVEL_PALETTE && m_styleSelection &&
-      !m_styleSelection->isEmpty() && !isLocked &&
+  if (m_styleSelection && !m_styleSelection->isEmpty() && !isLocked &&
       m_styleSelection->hasLinkedStyle()) {
-    menu.addSeparator();
-    QAction *toggleStyleLink = cmd->getAction("MI_ToggleLinkToStudioPalette");
-    menu.addAction(toggleStyleLink);
-    QAction *removeStyleLink =
-        cmd->getAction("MI_RemoveReferenceToStudioPalette");
-    menu.addAction(removeStyleLink);
-    QAction *getBackOriginalAct =
-        cmd->getAction("MI_GetColorFromStudioPalette");
-    menu.addAction(getBackOriginalAct);
+    if (m_viewType == LEVEL_PALETTE) {
+      menu.addSeparator();
+      menu.addAction(cmd->getAction("MI_ToggleLinkToStudioPalette"));
+      menu.addAction(cmd->getAction("MI_RemoveReferenceToStudioPalette"));
+      menu.addAction(cmd->getAction("MI_GetColorFromStudioPalette"));
+    } else if (m_viewType == STUDIO_PALETTE) {
+      menu.addSeparator();
+      menu.addAction(cmd->getAction("MI_RemoveReferenceToStudioPalette"));
+      menu.addAction(cmd->getAction("MI_GetColorFromStudioPalette"));
+    }
   }
 
   if (((indexPage == 0 && index > 0) || (indexPage > 0 && index >= 0)) &&
@@ -1145,17 +1267,13 @@ void PageViewer::contextMenuEvent(QContextMenuEvent *event) {
 
   if (m_page) {
     menu.addSeparator();
-    QAction *newStyle = menu.addAction(tr("New Style"));
+    QIcon newStyleIco = createQIcon("newstyle");
+    QAction *newStyle = menu.addAction(newStyleIco, tr("New Style"));
     connect(newStyle, SIGNAL(triggered()), SLOT(addNewColor()));
-    QAction *newPage = menu.addAction(tr("New Page"));
+    QIcon newPageIco = createQIcon("newpage");
+    QAction *newPage = menu.addAction(newPageIco, tr("New Page"));
     connect(newPage, SIGNAL(triggered()), SLOT(addNewPage()));
   }
-
-  /*
-  if (m_viewType != STUDIO_PALETTE) {
-          menu.addAction(cmd->getAction(MI_EraseUnusedStyles));
-  }
-  */
 
   menu.exec(event->globalPos());
 }
@@ -1163,7 +1281,7 @@ void PageViewer::contextMenuEvent(QContextMenuEvent *event) {
 //-----------------------------------------------------------------------------
 /*! Accept drag enter event if evant data ha format \b
  * TStyleSelection::getMimeType().
-*/
+ */
 void PageViewer::dragEnterEvent(QDragEnterEvent *event) {
   if (!m_page) return;
   const PaletteData *paletteData =
@@ -1183,7 +1301,7 @@ void PageViewer::dragEnterEvent(QDragEnterEvent *event) {
     if (index < 0)
       index = 0;
     else if (index > m_page->getStyleCount())
-      index             = m_page->getStyleCount();
+      index = m_page->getStyleCount();
     m_dropPositionIndex = index;
     update();
     event->acceptProposedAction();
@@ -1203,7 +1321,7 @@ void PageViewer::dragMoveEvent(QDragMoveEvent *event) {
     if (index < 0)
       index = 0;
     else if (index > m_page->getStyleCount())
-      index             = m_page->getStyleCount();
+      index = m_page->getStyleCount();
     m_dropPositionIndex = index;
     update();
     event->acceptProposedAction();
@@ -1212,7 +1330,7 @@ void PageViewer::dragMoveEvent(QDragMoveEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! If event data has correct format drop it in current drop position index.
-*/
+ */
 void PageViewer::dropEvent(QDropEvent *event) {
   int dstIndexInPage  = m_dropPositionIndex;
   m_dropPositionIndex = -1;
@@ -1224,7 +1342,7 @@ void PageViewer::dropEvent(QDropEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! Set to -1 drag position index and update view.
-*/
+ */
 void PageViewer::dragLeaveEvent(QDragLeaveEvent *event) {
   m_dropPositionIndex = -1;
   update();
@@ -1232,7 +1350,7 @@ void PageViewer::dragLeaveEvent(QDragLeaveEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! Start drag and drop; if current page exist set drag and drop event data.
-*/
+ */
 void PageViewer::startDragDrop() {
   TRepetitionGuard guard;
   if (!guard.hasLock()) return;
@@ -1279,9 +1397,8 @@ void PageViewer::keyPressEvent(QKeyEvent *e) {
     if (key ==
         cManager->getKeyFromShortcut(cManager->getShortcutFromId(V_ZoomIn)))
       zoomInChip();
-    else if (key ==
-             cManager->getKeyFromShortcut(
-                 cManager->getShortcutFromId(V_ZoomOut)))
+    else if (key == cManager->getKeyFromShortcut(
+                        cManager->getShortcutFromId(V_ZoomOut)))
       zoomOutChip();
     else
       e->ignore();
@@ -1308,7 +1425,7 @@ void PageViewer::hideEvent(QHideEvent *) {
 
 //-----------------------------------------------------------------------------
 /*! Manage page tooltip.
-*/
+ */
 bool PageViewer::event(QEvent *e) {
   if (m_page && e->type() == QEvent::ToolTip) {
     QHelpEvent *helpEvent = dynamic_cast<QHelpEvent *>(e);
@@ -1327,6 +1444,9 @@ bool PageViewer::event(QEvent *e) {
           toolTip += QString::fromStdWString(std::wstring(L" (") +
                                              (wchar_t)shortcutKey + L")");
       }
+    }
+    if (ShowNewStyleButton && indexInPage == m_page->getStyleCount()) {
+      toolTip = tr("New Style");
     }
     if (toolTip != "")
       QToolTip::showText(helpEvent->globalPos(), toolTip);
@@ -1390,8 +1510,8 @@ void PageViewer::select(int indexInPage, QMouseEvent *event) {
   }
 
   bool isStyleChanged = false;
-  if (on) selected    = true;
-  int styleIndex      = m_page->getStyleId(indexInPage);
+  if (on) selected = true;
+  int styleIndex = m_page->getStyleId(indexInPage);
   if (selected) {
     setCurrentStyleIndex(styleIndex);
 
@@ -1409,7 +1529,7 @@ void PageViewer::select(int indexInPage, QMouseEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! Compute page size in regard to chip count.
-*/
+ */
 void PageViewer::computeSize() {
   if (!m_page) {
     m_chipPerRow = 0;
@@ -1420,6 +1540,7 @@ void PageViewer::computeSize() {
   QSize chipSize = getChipSize();
   m_chipPerRow   = m_viewMode == List ? 1 : (w - 8) / chipSize.width();
   if (m_chipPerRow == 0) m_chipPerRow = 1;
+  if (ShowNewStyleButton) chipCount++;
   int rowCount = (chipCount + m_chipPerRow - 1) / m_chipPerRow;
   setMinimumSize(w, rowCount * chipSize.height() + 10);
 }
@@ -1435,7 +1556,7 @@ void PageViewer::onFrameChanged() {
 
 //-----------------------------------------------------------------------------
 /*! Rename current style and update its view in current page.
-*/
+ */
 // recall from m_renameTextField
 void PageViewer::onStyleRenamed() {
   m_renameTextField->hide();
@@ -1489,7 +1610,7 @@ PaletteTabBar::PaletteTabBar(QWidget *parent, bool hasPageCommand)
 
 //-----------------------------------------------------------------------------
 /*! Hide rename text field and recall \b QTabBar::mousePressEvent().
-*/
+ */
 void PaletteTabBar::mousePressEvent(QMouseEvent *event) {
   m_renameTextField->hide();
   QTabBar::mousePressEvent(event);
@@ -1520,7 +1641,7 @@ void PaletteTabBar::mouseMoveEvent(QMouseEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! Set a text field with focus in event position to edit tab name.
-*/
+ */
 void PaletteTabBar::mouseDoubleClickEvent(QMouseEvent *event) {
   if (!m_hasPageCommand) return;
   if (m_pageViewer->getPage()->getPalette()->isLocked()) return;
@@ -1538,7 +1659,7 @@ void PaletteTabBar::mouseDoubleClickEvent(QMouseEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! If event data is a paletteData accept drag event; otherwise return.
-*/
+ */
 void PaletteTabBar::dragEnterEvent(QDragEnterEvent *event) {
   if (!m_hasPageCommand) return;
   const PaletteData *paletteData =
@@ -1576,7 +1697,7 @@ void PaletteTabBar::dragMoveEvent(QDragMoveEvent *event) {
 
 //-----------------------------------------------------------------------------
 /*! Recall PageViewer::drop().
-*/
+ */
 void PaletteTabBar::dropEvent(QDropEvent *event) {
   if (!m_hasPageCommand) return;
   if (!dynamic_cast<const PaletteData *>(event->mimeData())) return;
@@ -1607,14 +1728,10 @@ void PaletteTabBar::updateTabName() {
   \brief  PaletteIconWidget class provides a widget to show a palette icon.
   */
 
-#if QT_VERSION >= 0x050500
 PaletteIconWidget::PaletteIconWidget(QWidget *parent, Qt::WindowFlags flags)
-#else
-PaletteIconWidget::PaletteIconWidget(QWidget *parent, Qt::WFlags flags)
-#endif
     : QWidget(parent, flags), m_isOver(false) {
   setFixedSize(30, 20);
-  setToolTip(QObject::tr("Palette"));
+  setToolTip(QObject::tr("Click & Drag Palette into Studio Palette"));
 }
 
 //-----------------------------------------------------------------------------
@@ -1625,16 +1742,17 @@ PaletteIconWidget::~PaletteIconWidget() {}
 
 void PaletteIconWidget::paintEvent(QPaintEvent *) {
   QPainter p(this);
-
-  if (m_isOver) {
-    static QPixmap dragPaletteIconPixmapOver(
-        svgToPixmap(":Resources/dragpalette_over.svg"));
-    p.drawPixmap(5, 1, dragPaletteIconPixmapOver);
-  } else {
-    static QPixmap dragPaletteIconPixmap(
-        svgToPixmap(":Resources/dragpalette.svg"));
-    p.drawPixmap(5, 1, dragPaletteIconPixmap);
-  }
+  
+  // The icon engine already handles caching
+  QIcon icon = createQIcon("dragpalette");
+  
+  // Get the appropriate pixmap based on hover state
+  QPixmap pixmap = icon.pixmap(QSize(20, 20), 
+                              m_isOver ? QIcon::Active : QIcon::Normal, 
+                              QIcon::Off);
+  
+  // Draw the pixmap
+  p.drawPixmap(5, 1, pixmap);
 }
 
 //-----------------------------------------------------------------------------
@@ -1702,7 +1820,7 @@ void PageViewer::setNameDisplayMode(NameDisplayMode mode) {
 
 //-----------------------------------------------------------------------------
 /*! lock the commands when the styleSelection set to current
-*/
+ */
 void PageViewer::updateCommandLocks() {
   if (!m_page) return;
   // iwasawa
@@ -1720,4 +1838,9 @@ void PageViewer::updateCommandLocks() {
   cmd->getAction("MI_GetColorFromStudioPalette")->setEnabled(!isLocked);
   cmd->getAction("MI_ToggleLinkToStudioPalette")->setEnabled(!isLocked);
   cmd->getAction("MI_RemoveReferenceToStudioPalette")->setEnabled(!isLocked);
+  cmd->getAction("MI_EraseUnusedStyles")
+      ->setEnabled(!isLocked &&
+                   !FullColorPalette::instance()->isFullColorPalette(
+                       m_page->getPalette()));
+  update();
 }

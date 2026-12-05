@@ -9,6 +9,7 @@
 #include <QOpenGLBuffer>
 #include <QMatrix4x4>
 #include <QOpenGLFunctions>
+#include <QSet>
 
 #undef DVAPI
 #undef DVVAR
@@ -29,7 +30,8 @@ class QOpenGLContext;
 class QColor;
 
 class DVAPI LutCalibrator : public QOpenGLFunctions {
-  bool m_isValid = false;
+  bool m_isValid       = false;
+  bool m_isInitialized = false;
 
   struct LutTextureShader {
     QOpenGLShader* vert           = nullptr;
@@ -38,6 +40,8 @@ class DVAPI LutCalibrator : public QOpenGLFunctions {
     int texUniform                = -1;
     int lutUniform                = -1;
     int lutSizeUniform            = -1;
+    int domainMinUniform          = -1;
+    int domainMaxUniform          = -1;
     int vertexAttrib              = -1;
     int texCoordAttrib            = -1;
   } m_shader;
@@ -52,29 +56,34 @@ class DVAPI LutCalibrator : public QOpenGLFunctions {
 
 public:
   // static LutCalibrator* instance();
-  LutCalibrator() {}
+  LutCalibrator();
+  ~LutCalibrator();
 
   // to be computed once through the software
   void initialize();
 
   bool isValid() { return m_isValid; }
-
-  ~LutCalibrator() {}
+  bool isInitialized() { return m_isInitialized; }
 
   void onEndDraw(QOpenGLFramebufferObject*);
 
   void cleanup();
+  void update(bool textureChanged);
 };
 
 class DVAPI LutManager  // singleton
 {
-  bool m_isValid = false;
+  bool m_isValid;
+  QString m_currentLutPath;
+  QSet<LutCalibrator*> m_calibrators;
 
   LutManager();
 
   struct Lut {
-    int meshSize;
-    float* data = NULL;
+    int meshSize       = 0;
+    float* data        = nullptr;
+    float domainMin[3] = {0.0f, 0.0f, 0.0f};
+    float domainMax[3] = {1.0f, 1.0f, 1.0f};
   } m_lut;
 
 public:
@@ -84,7 +93,9 @@ public:
 
   bool isValid() { return m_isValid; }
   int meshSize() const { return m_lut.meshSize; }
-  float* data() const { return m_lut.data; }
+  const float* data() const { return m_lut.data; }
+  const float* domainMin() const { return m_lut.domainMin; }
+  const float* domainMax() const { return m_lut.domainMax; }
 
   bool loadLutFile(const QString& fp);
 
@@ -93,6 +104,11 @@ public:
   void convert(TPixel32&);
 
   QString& getMonitorName() const;
+
+  void registerCalibrator(LutCalibrator* calibrator);
+  void removeCalibrator(LutCalibrator* calibrator);
+
+  void update();
 };
 
 #endif

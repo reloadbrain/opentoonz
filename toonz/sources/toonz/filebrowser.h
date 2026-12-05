@@ -10,11 +10,11 @@
 #include <QCheckBox>
 #include <QList>
 #include <QModelIndex>
+
 #include "dvitemview.h"
 #include "tfilepath.h"
 #include "toonzqt/dvdialog.h"
 #include "versioncontrol.h"
-
 #include "tthread.h"
 
 class QLineEdit;
@@ -27,16 +27,13 @@ class QFileSystemWatcher;
 //-----------------------------------------------------------------------------
 
 //! FrameCountReader is the class responsible for calculation of levels' frame
-//! counts
-//! in the file browser. Since on many file formats this requires to open the
-//! level file
-//! and scan each frame (MOV-like), and on some machine configurations such a
-//! task
-//! can be time consuming, we dedicate a separate thread for it - just like the
-//! icon
-//! generator does. Calculated frame counts are also stored for quick lookup
-//! once they
-//! have been calculated the first time.
+//! counts in the file browser. Since on many file formats this requires to open
+//! the level file and scan each frame (MOV-like), and on some machine
+//! configurations such a task can be time consuming, we dedicate a separate
+//! thread for it - just like the icon generator does. Calculated frame counts
+//! are also stored for quick lookup once they have been calculated the first
+//! time.
+
 class FrameCountReader final : public QObject {
   Q_OBJECT
 
@@ -50,8 +47,10 @@ public:
   void stopReading();
 
 signals:
-
   void calculatedFrameCount();
+
+private:
+  Q_DISABLE_COPY_MOVE(FrameCountReader);
 };
 
 //-----------------------------------------------------------------------------
@@ -60,13 +59,10 @@ class FileBrowser final : public QFrame, public DvItemListModel {
   Q_OBJECT
 
 public:
-#if QT_VERSION >= 0x050500
-  FileBrowser(QWidget *parent, Qt::WindowFlags flags = 0,
-              bool noContextMenu = false, bool multiSelectionEnabled = false);
-#else
-  FileBrowser(QWidget *parent, Qt::WFlags flags = 0, bool noContextMenu = false,
-              bool multiSelectionEnabled = false);
-#endif
+  explicit FileBrowser(QWidget *parent,
+                       Qt::WindowFlags flags      = Qt::WindowFlags(),
+                       bool noContextMenu         = false,
+                       bool multiSelectionEnabled = false);
   ~FileBrowser();
 
   void sortByDataModel(DataType dataType, bool isDiscendent) override;
@@ -100,8 +96,8 @@ types to be displayed in the file browser.
 
   void setFolder(const TFilePath &fp, bool expandNode = false,
                  bool forceUpdate = false);
-  // process when inputting the folder which is not regitered in the folder tree
-  // (e.g. UNC path in Windows)
+  // process when inputting the folder which is not registered in the folder
+  // tree (e.g. UNC path in Windows)
   void setUnregisteredFolder(const TFilePath &fp);
 
   void setHistoryDay(std::string dayDateString);
@@ -110,17 +106,28 @@ types to be displayed in the file browser.
   std::string getDayDateString() const { return m_dayDateString; }
 
   static void refreshFolder(const TFilePath &folder);
+  static void updateItemViewerPanel();
 
-  // ritorna true se il file e' stato rinominato. dopo la chiamata fp contiene
-  // il nuovo path
+  // Returns true if the file was renamed. After the call, fp contains the new
+  // path.
   static bool renameFile(TFilePath &fp, QString newName);
 
   void makeCurrentProjectVisible();
 
   void enableGlobalSelection(bool enabled);
   void selectNone();
+  void storePersistedSelection();
+  void onSelectedItems(const std::set<int> &indexes);
+  // Do not report restored files until a click or a folder change.
+  void holdRestoredSelectionReport();
 
   QSplitter *getMainSplitter() const { return m_mainSplitter; }
+
+  // Enable double-click to open a scene.
+  // This is not always desirable (e.g. if a user double-clicks on a file in
+  // a "Save As" dialog, they expect the file will be saved to, not opened).
+  // So it is disabled by default.
+  void enableDoubleClickToOpenScenes();
 
 protected:
   int findIndexWithPath(TFilePath path);
@@ -145,24 +152,18 @@ protected:
   void refreshHistoryButtons();
 
 public slots:
-
   void onTreeFolderChanged();
 
 protected slots:
-
   void refresh();
-
   void changeFolder(const QModelIndex &index);
   void onDataChanged(const QModelIndex &topLeft,
                      const QModelIndex &bottomRight);
   void loadResources();
   void onClickedItem(int index);
-  void onSelectedItems(const std::set<int> &indexes);
+  void onDoubleClickedItem(int index);
   void folderUp();
   void newFolder();
-
-  void previewScreenSaver();
-  void installScreenSaver();
 
   void onBackButtonPushed();
   void onFwdButtonPushed();
@@ -171,6 +172,7 @@ protected slots:
   void clearHistory();
 
   void renameAsToonzLevel();
+  void renameFolder();
   void updateAndEditVersionControl();
   void editVersionControl();
   void unlockVersionControl();
@@ -192,14 +194,16 @@ protected slots:
   void getRevisionHistory();
 
   void onVersionControlCommandDone(const QStringList &files);
-
   void onFileSystemChanged(const QString &folderPath);
 
-signals:
+  // If filePath is a valid scene file, open it. Otherwise do nothing.
+  void tryToOpenScene(const TFilePath &filePath);
 
+signals:
   void filePathClicked(const TFilePath &);
+  void filePathDoubleClicked(const TFilePath &);
   // reuse the list of TFrameId in order to skip loadInfo() when loading the
-  // level with sequencial frames.
+  // level with sequential frames.
   void filePathsSelected(const std::set<TFilePath> &,
                          const std::list<std::vector<TFrameId>> &);
   void treeFolderChanged(const TFilePath &);
@@ -221,7 +225,7 @@ private:
 
     bool m_isFolder;
     bool m_isLink;
-    // calling loadInfo to the level with sequencial frames is time consuming.
+    // calling loadInfo to the level with sequential frames is time consuming.
     // so keep the list of frameIds at the first time and try to reuse it.
     std::vector<TFrameId> m_frameIds;
 
@@ -246,9 +250,13 @@ private:
 
   // folder history
   QList<QModelIndex> m_indexHistoryList;
-  int m_currentPosition;
+  int m_currentPosition = 0;
+  bool m_giveCommandToRestoredFiles = false;
+  bool m_holdRestoredReport         = false;
+  std::wstring m_holdRestoredReportPlace;
 
   std::vector<Item> m_items;
+  std::map<std::wstring, std::vector<TFilePath>> m_selectionByFolder;
   TFilePath m_folder;
   std::string m_dayDateString;
   QStringList m_filter;
@@ -257,36 +265,36 @@ private:
 private:
   void readFrameCount(Item &item);
   void readInfo(Item &item);
-
   void refreshCurrentFolderItems();
+  std::wstring selectionPlace() const;
+  void restorePersistedSelection();
+  void replacePersistedPath(const TFilePath &from, const TFilePath &to);
 
-  DvItemListModel::Status getItemVersionControlStatus(
-      const FileBrowser::Item &item);
+  DvItemListModel::Status getItemVersionControlStatus(const Item &item);
+
+  Q_DISABLE_COPY_MOVE(FileBrowser);
 };
 
 //--------------------------------------------------------------------
 class RenameAsToonzPopup final : public DVGui::Dialog {
   Q_OBJECT
+
   QPushButton *m_okBtn, *m_cancelBtn;
   DVGui::LineEdit *m_name;
   QCheckBox *m_overwrite;
 
 public:
-  RenameAsToonzPopup(const QString name = "", int frames = -1);
+  explicit RenameAsToonzPopup(const QString &name = QString(), int frames = -1,
+                              bool isFolder = false);
 
-  bool doOverwrite() { return m_overwrite->isChecked(); }
-  QString getName() { return m_name->text(); }
+  bool doOverwrite() const { return m_overwrite->isChecked(); }
+  QString getName() const { return m_name->text(); }
+
+private slots:
+  void onOk();
 
 private:
-  // TPropertyGroup* getFormatProperties(const std::string &ext);
-
-public slots:
-  //! Starts the convertion.
-  // void onConvert();
-  // void onOptionsClicked();
-  void onOk();
+  Q_DISABLE_COPY_MOVE(RenameAsToonzPopup);
 };
 
-//-----------------------------------------------------------
-
-#endif
+#endif  // FILEBROWSER_INCLUDED

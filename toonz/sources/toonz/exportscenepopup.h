@@ -5,8 +5,10 @@
 
 #include "toonzqt/dvdialog.h"
 #include "toonzqt/lineedit.h"
+#include "toonzqt/filefield.h"
 #include "tfilepath.h"
 #include "filebrowsermodel.h"
+#include "dvdirtreeview.h"
 
 #include <QTreeView>
 #include <QItemDelegate>
@@ -15,6 +17,7 @@
 class QLabel;
 class ExportSceneTreeView;
 class QRadioButton;
+class QCheckBox;
 
 //=============================================================================
 // ExportSceneDvDirModelFileFolderNode
@@ -29,8 +32,8 @@ public:
       : DvDirModelFileFolderNode(parent, path) {}
 
   DvDirModelNode *makeChild(std::wstring name) override;
-  DvDirModelFileFolderNode *createExposeSceneNode(DvDirModelNode *parent,
-                                                  const TFilePath &path);
+  virtual DvDirModelFileFolderNode *createExposeSceneNode(
+      DvDirModelNode *parent, const TFilePath &path);
 };
 
 //=============================================================================
@@ -59,7 +62,11 @@ public:
                                    const TFilePath &path)
       : ExportSceneDvDirModelFileFolderNode(parent, path) {}
   void makeCurrent() {}
+  bool isCurrent() const;
   QPixmap getPixmap(bool isOpen) const override;
+
+  virtual DvDirModelFileFolderNode *createExposeSceneNode(
+      DvDirModelNode *parent, const TFilePath &path) override;
 };
 
 //=============================================================================
@@ -123,7 +130,7 @@ public:
 //=============================================================================
 // ExportSceneTreeView
 
-class ExportSceneTreeView final : public QTreeView {
+class ExportSceneTreeView final : public StyledTreeView {
   Q_OBJECT
   ExportSceneDvDirModel *m_model;
 
@@ -158,7 +165,16 @@ class ExportScenePopup final : public DVGui::Dialog {
   QRadioButton *m_newProjectButton;
   QRadioButton *m_chooseProjectButton;
 
-  bool m_createNewProject;
+  QLabel *m_newProPathFieldLabel;
+  DVGui::FileField *m_projectLocationFld;
+  
+  // 0,1,2
+  UINT m_mode;
+
+  QRadioButton *m_lonelyModeButton;
+  QLabel *m_lonelyModePathLabel;
+  DVGui::FileField *m_lonelyModePathFld;
+  QCheckBox *m_createZipCheckBox;
 
 public:
   ExportScenePopup(std::vector<TFilePath> scenes);
@@ -172,6 +188,7 @@ protected slots:
   void switchMode(int id);
   void onProjectTreeViweFocusIn();
   void onProjectNameFocusIn();
+  void onLonelyModeFocusIn();
   void onExport();
 
 protected:

@@ -38,7 +38,7 @@ SVNLockFrameRangeDialog::SVNLockFrameRangeDialog(QWidget *parent,
 
   QVBoxLayout *mainLayout = new QVBoxLayout;
   mainLayout->setAlignment(Qt::AlignHCenter);
-  mainLayout->setMargin(0);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
 
   QHBoxLayout *hLayout = new QHBoxLayout;
 
@@ -124,7 +124,7 @@ SVNLockFrameRangeDialog::SVNLockFrameRangeDialog(QWidget *parent,
 
   addButtonBarWidget(m_lockButton, m_cancelButton);
 
-  // 0. Connect for svn errors (that may occurs)
+  // 0. Connect for svn errors (that may occur)
   connect(&m_thread, SIGNAL(error(const QString &)), this,
           SLOT(onError(const QString &)));
 
@@ -184,6 +184,10 @@ void SVNLockFrameRangeDialog::onPropGetDone(const QString &xmlResponse) {
       m_textLabel->setText(temp);
     }
   }
+
+  int height =
+      180 + (m_lockInfos.isEmpty() ? 0 : ((m_lockInfos.size() - 1) * 25));
+  setMinimumSize(300, height);
 
   m_lockButton->show();
 
@@ -256,44 +260,31 @@ void SVNLockFrameRangeDialog::onCancelButtonClicked() {
 //-----------------------------------------------------------------------------
 
 void SVNLockFrameRangeDialog::onFromLineEditTextChanged() {
-  int value = m_fromLineEdit->getValue();
-
-  // Check if from is inside one range
-  int count = m_lockInfos.size();
-
-  m_fromIsValid = true;
-  for (int i = 0; i < count; i++) {
-    SVNPartialLockInfo lockInfo = m_lockInfos.at(i);
-    if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
-      m_fromIsValid = false;
-      break;
+    unsigned int value = static_cast<unsigned int>(m_fromLineEdit->getValue());
+    m_fromIsValid = true;
+    for (const SVNPartialLockInfo& lockInfo : m_lockInfos) {
+        if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
+            m_fromIsValid = false;
+            break;
+        }
     }
-  }
-
-  m_fromLineEdit->setStyleSheet(
-      m_fromIsValid ? "" : "color: red; background-color: red;");
-  m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
+    m_fromLineEdit->setStyleSheet(m_fromIsValid ? "" : "color: red; background-color: red;");
+    m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
 }
 
 //-----------------------------------------------------------------------------
 
 void SVNLockFrameRangeDialog::onToLineEditTextChanged() {
-  int value = m_toLineEdit->getValue();
-
-  // Check if from is inside one range
-  int count   = m_lockInfos.size();
-  m_toIsValid = true;
-  for (int i = 0; i < count; i++) {
-    SVNPartialLockInfo lockInfo = m_lockInfos.at(i);
-    if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
-      m_toIsValid = false;
-      break;
+    unsigned int value = static_cast<unsigned int>(m_toLineEdit->getValue());
+    m_toIsValid = true;
+    for (const SVNPartialLockInfo& lockInfo : m_lockInfos) {
+        if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
+            m_toIsValid = false;
+            break;
+        }
     }
-  }
-
-  m_toLineEdit->setStyleSheet(
-      m_toIsValid ? "" : "color: red; background-color: red;");
-  m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
+    m_toLineEdit->setStyleSheet(m_toIsValid ? "" : "color: red; background-color: red;");
+    m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
 }
 
 //-----------------------------------------------------------------------------
@@ -304,10 +295,10 @@ void SVNLockFrameRangeDialog::onLockDone() {
 
     // Step 2: propget
     QStringList args;
-    args << "propget";
-    args << "partial-lock";
+    args << "proplist";
     args << m_file;
     args << "--xml";
+    args << "-v";
 
     m_thread.disconnect(SIGNAL(done(const QString &)));
     connect(&m_thread, SIGNAL(done(const QString &)), this,
@@ -364,7 +355,7 @@ SVNLockMultiFrameRangeDialog::SVNLockMultiFrameRangeDialog(
 
   QVBoxLayout *mainLayout = new QVBoxLayout;
   mainLayout->setAlignment(Qt::AlignHCenter);
-  mainLayout->setMargin(0);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
 
   QHBoxLayout *hLayout = new QHBoxLayout;
 
@@ -454,7 +445,7 @@ SVNLockMultiFrameRangeDialog::SVNLockMultiFrameRangeDialog(
 
   addButtonBarWidget(m_lockButton, m_cancelButton);
 
-  // 0. Connect for svn errors (that may occurs)
+  // 0. Connect for svn errors (that may occur)
   connect(&m_thread, SIGNAL(error(const QString &)), this,
           SLOT(onError(const QString &)));
 
@@ -531,6 +522,10 @@ void SVNLockMultiFrameRangeDialog::onStatusRetrieved(
     m_textLabel->setText(temp);
   }
 
+  int height =
+      180 + (m_lockInfos.isEmpty() ? 0 : ((m_lockInfos.size() - 1) * 25));
+  setMinimumSize(300, height);
+
   m_lockButton->show();
 
   m_cancelButton->show();
@@ -552,44 +547,31 @@ void SVNLockMultiFrameRangeDialog::onStatusRetrieved(
 //-----------------------------------------------------------------------------
 
 void SVNLockMultiFrameRangeDialog::onFromLineEditTextChanged() {
-  int value = m_fromLineEdit->getValue();
-
-  // Check if from is inside one range
-  int count = m_lockInfos.size();
-
-  m_fromIsValid = true;
-  for (int i = 0; i < count; i++) {
-    SVNPartialLockInfo lockInfo = m_lockInfos.at(i);
-    if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
-      m_fromIsValid = false;
-      break;
+    unsigned int value = static_cast<unsigned int>(m_fromLineEdit->getValue());
+    m_fromIsValid = true;
+    for (const SVNPartialLockInfo& lockInfo : m_lockInfos) {
+        if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
+            m_fromIsValid = false;
+            break;
+        }
     }
-  }
-
-  m_fromLineEdit->setStyleSheet(
-      m_fromIsValid ? "" : "color: red; background-color: red;");
-  m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
+    m_fromLineEdit->setStyleSheet(m_fromIsValid ? "" : "color: red; background-color: red;");
+    m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
 }
 
 //-----------------------------------------------------------------------------
 
 void SVNLockMultiFrameRangeDialog::onToLineEditTextChanged() {
-  int value = m_toLineEdit->getValue();
-
-  // Check if from is inside one range
-  int count   = m_lockInfos.size();
-  m_toIsValid = true;
-  for (int i = 0; i < count; i++) {
-    SVNPartialLockInfo lockInfo = m_lockInfos.at(i);
-    if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
-      m_toIsValid = false;
-      break;
+    unsigned int value = static_cast<unsigned int>(m_toLineEdit->getValue());
+    m_toIsValid = true;
+    for (const SVNPartialLockInfo& lockInfo : m_lockInfos) {
+        if (value >= lockInfo.m_from && value <= lockInfo.m_to) {
+            m_toIsValid = false;
+            break;
+        }
     }
-  }
-
-  m_toLineEdit->setStyleSheet(
-      m_toIsValid ? "" : "color: red; background-color: red;");
-  m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
+    m_toLineEdit->setStyleSheet(m_toIsValid ? "" : "color: red; background-color: red;");
+    m_lockButton->setEnabled(m_fromIsValid && m_toIsValid);
 }
 
 //-----------------------------------------------------------------------------
@@ -658,7 +640,7 @@ SVNUnlockFrameRangeDialog::SVNUnlockFrameRangeDialog(QWidget *parent,
 
   QVBoxLayout *mainLayout = new QVBoxLayout;
   mainLayout->setAlignment(Qt::AlignHCenter);
-  mainLayout->setMargin(0);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
 
   QHBoxLayout *hLayout = new QHBoxLayout;
 
@@ -698,7 +680,7 @@ SVNUnlockFrameRangeDialog::SVNUnlockFrameRangeDialog(QWidget *parent,
 
   addButtonBarWidget(m_unlockButton, m_cancelButton);
 
-  // 0. Connect for svn errors (that may occurs)
+  // 0. Connect for svn errors (that may occur)
   connect(&m_thread, SIGNAL(error(const QString &)), this,
           SLOT(onError(const QString &)));
 }
@@ -736,10 +718,10 @@ void SVNUnlockFrameRangeDialog::onLockDone() {
 
   // Step 3: propget
   QStringList args;
-  args << "propget";
-  args << "partial-lock";
+  args << "proplist";
   args << m_file;
   args << "--xml";
+  args << "-v";
 
   m_thread.disconnect(SIGNAL(done(const QString &)));
   connect(&m_thread, SIGNAL(done(const QString &)), this,
@@ -893,7 +875,7 @@ SVNUnlockMultiFrameRangeDialog::SVNUnlockMultiFrameRangeDialog(
 
   QVBoxLayout *mainLayout = new QVBoxLayout;
   mainLayout->setAlignment(Qt::AlignHCenter);
-  mainLayout->setMargin(0);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
 
   QHBoxLayout *hLayout = new QHBoxLayout;
 
@@ -934,7 +916,7 @@ SVNUnlockMultiFrameRangeDialog::SVNUnlockMultiFrameRangeDialog(
 
   addButtonBarWidget(m_unlockButton, m_cancelButton);
 
-  // 0. Connect for svn errors (that may occurs)
+  // 0. Connect for svn errors (that may occur)
   connect(&m_thread, SIGNAL(error(const QString &)), this,
           SLOT(onError(const QString &)));
 
@@ -1068,16 +1050,16 @@ SVNFrameRangeLockInfoDialog::SVNFrameRangeLockInfoDialog(
 
   addButtonBarWidget(closeButton);
 
-  // 0. Connect for svn errors (that may occurs)
+  // 0. Connect for svn errors (that may occur)
   connect(&m_thread, SIGNAL(error(const QString &)), this,
           SLOT(onError(const QString &)));
 
   // 1. propget
   QStringList args;
-  args << "propget";
-  args << "partial-lock";
+  args << "proplist";
   args << m_file;
   args << "--xml";
+  args << "-v";
 
   connect(&m_thread, SIGNAL(done(const QString &)), this,
           SLOT(onPropGetDone(const QString &)));
@@ -1115,6 +1097,9 @@ void SVNFrameRangeLockInfoDialog::onPropGetDone(const QString &xmlResponse) {
                         .arg(lock.m_from)
                         .arg(lock.m_to));
       }
+      int height = 100 + ((lockInfos.size() - 1) * 25);
+      setMinimumSize(300, height);
+
       m_textLabel->setText(temp);
     }
   }
@@ -1163,7 +1148,7 @@ SVNMultiFrameRangeLockInfoDialog::SVNMultiFrameRangeLockInfoDialog(
 
   addButtonBarWidget(closeButton);
 
-  // 0. Connect for svn errors (that may occurs)
+  // 0. Connect for svn errors (that may occur)
   connect(&m_thread, SIGNAL(error(const QString &)), this,
           SLOT(onError(const QString &)));
 
@@ -1224,6 +1209,9 @@ void SVNMultiFrameRangeLockInfoDialog::onStatusRetrieved(
                       .arg(lock.m_from)
                       .arg(lock.m_to));
     }
+    int height = 100 + ((lockInfos.size() - 1) * 25);
+    setMinimumSize(300, height);
+
     m_textLabel->setText(temp);
   }
 }

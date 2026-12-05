@@ -373,7 +373,7 @@ public:
   TFx *clone(TFx *fx, bool recursive) const;
 
   void unlinkParams();
-  void linkParams(TFx *src);
+  virtual void linkParams(TFx *src);
 
   TFx *getLinkedFx() const;
 
@@ -472,6 +472,9 @@ public:
   void loadData(TIStream &is) override;
   void saveData(TOStream &os) override;
 
+  // Precision-sensitive effects opt in for both scene and preset parameters.
+  virtual bool requiresFullPrecisionSerialization() const { return false; }
+
   void loadPreset(TIStream &is);  // solleva un eccezione se il preset non
                                   // corrisponde all'effetto
   void savePreset(TOStream &os);
@@ -488,10 +491,10 @@ public:
   virtual void compatibilityTranslatePort(int majorVersion, int minorVersion,
                                           std::string &portName) {}
 
-  /*-- Rendering（目玉）ボタンがOFFのときに使用されるInputPort --*/
+  /*-- InputPort used when the Rendering (eye) button is OFF --*/
   virtual int getPreferredInputPort() { return 0; }
 
-  /* RasterFxPluginHost 用の仮想関数 */
+  /* Virtual function for RasterFxPluginHost */
   virtual void callStartRenderHandler() {}
   virtual void callEndRenderHandler() {}
   virtual void callStartRenderFrameHandler(const TRenderSettings *rs,
@@ -502,6 +505,10 @@ public:
   // This function will be called in TFx::loadData whenever the obsolete
   // parameter is loaded. Do nothing by default.
   virtual void onObsoleteParamLoaded(const std::string &paramName) {}
+
+  void setFxVersion(int);
+  int getFxVersion() const;
+  virtual void onFxVersionSet() {}
 
 public:
   // Id-related functions
@@ -543,7 +550,7 @@ inline std::string TFx::getFxType() const { return getDeclaration()->getId(); }
 //-------------------------------------------------------------------
 
 #define FX_DECLARATION(T)                                                      \
-  \
+                                                                               \
 public:                                                                        \
   const TPersistDeclaration *getDeclaration() const override;
 

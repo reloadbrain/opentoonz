@@ -4,6 +4,7 @@
 #define TAPP_H
 
 #include <QObject>
+#include <QString>
 
 #include "tools/tool.h"
 
@@ -27,6 +28,7 @@ class TMainWindow;
 class ComboViewerPanel;
 class SceneViewer;
 class XsheetViewer;
+class LocatorPopup;
 
 //=============================================================================
 // TXsheeHandle
@@ -81,15 +83,18 @@ class TApp final : public QObject,
 
   QMainWindow *m_mainWindow;
 
-  // keep a pointer of the inknpaint viewer in order to enable navigator pan in
-  // the filmstrip
-  ComboViewerPanel *m_inknPaintViewerPanel;
   SceneViewer *m_activeViewer;
   XsheetViewer *m_xsheetViewer;
+  LocatorPopup *m_activeLocator;
 
   int m_autosavePeriod;  // minutes
   bool m_autosaveSuspended;
+  bool m_saveInProgress;
   QTimer *m_autosaveTimer;
+
+  // Assistant level auto-switch: stores tool name when auto-switching to
+  // T_EditAssistants, restored when leaving assistant level
+  QString m_toolBeforeAssistantLevel;
 
   TApp();
 
@@ -163,7 +168,7 @@ public:
 
   int getCurrentLevelStyleIndex() const override;
 
-  void setCurrentLevelStyleIndex(int index) override;
+  void setCurrentLevelStyleIndex(int index, bool forceUpdate = false) override;
 
   void setMainWindow(QMainWindow *mainWindow) { m_mainWindow = mainWindow; }
   /*!
@@ -190,16 +195,11 @@ public:
 
   QString getCurrentRoomName() const;
 
-  // keep a pointer of the inknpaint viewer in order to enable navigator pan in
-  // the filmstrip
-  void setInknPaintViewerPanel(ComboViewerPanel *panel) {
-    m_inknPaintViewerPanel = panel;
+  void setActiveViewer(SceneViewer *viewer) {
+    if (m_activeViewer == viewer) return;
+    m_activeViewer = viewer;
+    emit activeViewerChanged();
   }
-  ComboViewerPanel *getInknPaintViewerPanel() const {
-    return m_inknPaintViewerPanel;
-  }
-
-  void setActiveViewer(SceneViewer *viewer) { m_activeViewer = viewer; }
 
   SceneViewer *getActiveViewer() const { return m_activeViewer; }
 
@@ -212,6 +212,17 @@ public:
   void setCurrentXsheetViewer(XsheetViewer *viewer) { m_xsheetViewer = viewer; }
 
   XsheetViewer *getCurrentXsheetViewer() const { return m_xsheetViewer; }
+
+  bool isSaveInProgress() { return m_saveInProgress; }
+  void setSaveInProgress(bool inProgress) { m_saveInProgress = inProgress; }
+
+  void setActiveLocator(LocatorPopup *locator) {
+    if (m_activeLocator == locator) return;
+    m_activeLocator = locator;
+    emit activeLocatorChanged();
+  }
+
+  LocatorPopup *getActiveLocator() const { return m_activeLocator; }
 
 protected:
   bool eventFilter(QObject *obj, QEvent *event) override;
@@ -254,6 +265,10 @@ signals:
   // NOTE: For now QEvent::TabletLeaveProximity is NOT detected on Windows. See
   // QTBUG-53628.
   void tabletLeft();
+
+  void
+  activeViewerChanged();  // TODO: put widgets-related stuffs in some new handle
+  void activeLocatorChanged();
 };
 
 #endif  // TAPP_H

@@ -5,20 +5,21 @@
 Building OpenToonz from source requires the following dependencies:
 - Git
 - GCC or Clang
-- CMake (3.4.1 or newer).
-- Qt5 (5.9 or newer)
+- CMake (3.10 or newer)
+- Qt 5.x (5.15 or newer)
 - Boost (1.55 or newer)
-- SDL2
 - LibPNG
 - SuperLU
 - Lzo2
 - FreeType
 - LibMyPaint (1.3 or newer)
+- Jpeg-Turbo (1.4 or newer)
+- OpenCV 3.2 or newer
 
 ### Installing Dependencies on Debian / Ubuntu
 
 ```
-$ sudo apt-get install build-essential git cmake pkg-config libboost-all-dev qt5-default qtbase5-dev libqt5svg5-dev qtscript5-dev qttools5-dev qttools5-dev-tools libqt5opengl5-dev qtmultimedia5-dev libsuperlu-dev liblz4-dev libusb-1.0-0-dev liblzo2-dev libpng-dev libjpeg-dev libglew-dev freeglut3-dev libsdl2-dev libfreetype6-dev libjson-c-dev
+$sudo apt-get install build-essential git cmake pkg-config libboost-all-dev qtbase5-dev libqt5svg5-dev qtscript5-dev qttools5-dev qttools5-dev-tools libqt5opengl5-dev qtmultimedia5-dev libqt5multimedia5-plugins libqt5serialport5-dev libsuperlu-dev liblz4-dev libusb-1.0-0-dev liblzo2-dev libpng-dev libjpeg-dev libglew-dev freeglut3-dev libfreetype6-dev libjson-c-dev qtwayland5 libmypaint-dev libopencv-dev libturbojpeg-dev
 ```
 
 For newest versions of OS you may install libmypaint from repository and don't need to build it from source:
@@ -29,25 +30,26 @@ $ sudo apt-get install libmypaint-dev
 
 Notes:
 * It's possible we also need `libgsl2` (or maybe `libopenblas-dev`)
+* We may also need `libegl1-mesa-dev libgles2-mesa-dev libglib2.0-dev liblzma-dev`
+* For Qt, MyPaint and OpenCV, you can alternatively build and install from source.
 
 ### Installing Dependencies on Fedora
-(it may include some useless packages)
+
+This is the same dependency set used by the `Fedora` job in
+`.github/workflows/workflow_linux.yml`, so it is verified on every push.
 
 ```
-$ sudo dnf install gcc gcc-c++ automake git cmake boost boost-devel SuperLU SuperLU-devel lz4-devel lzma libusb-devel lzo-devel libjpeg-turbo-devel libGLEW glew-devel freeglut-devel freeglut SDL2 SDL2-devel freetype-devel libpng-devel qt5-qtbase-devel qt5-qtsvg qt5-qtsvg-devel qt5-qtscript qt5-qtscript-devel qt5-qttools qt5-qttools-devel qt5-qtmultimedia-devel blas blas-devel json-c-devel
+$ sudo dnf install gcc gcc-c++ automake libtool make git cmake ninja-build boost boost-devel SuperLU SuperLU-devel lz4-devel xz-devel libusb1-devel lzo-devel libjpeg-turbo-devel turbojpeg-devel glew glew-devel freeglut freeglut-devel freetype-devel libpng-devel blas blas-devel json-c-devel opencv-devel libmypaint-devel qt5-qtbase-devel qt5-qtsvg qt5-qtsvg-devel qt5-qtscript qt5-qtscript-devel qt5-qttools qt5-qttools-devel qt5-qttools-static qt5-qtmultimedia qt5-qtmultimedia-devel qt5-qtserialport-devel qt5-qtwayland pkgconf-pkg-config
 ```
 
-For newest versions of OS you may install libmypaint from repository and don't need to build it from source:
-
-```
-$ sudo dnf install libmypaint-devel
-```
+`libmypaint-devel` is included above, so there is no need to build libmypaint
+from source on Fedora.
 
 
 ### Installing Dependencies on ArchLinux
 
 ```
-$ sudo pacman -S base-devel git cmake boost boost-libs qt5-base qt5-svg qt5-script qt5-tools qt5-multimedia lz4 libusb lzo libjpeg-turbo glew freeglut sdl2 freetype2
+$ sudo pacman -S base-devel git cmake boost boost-libs qt5-base qt5-svg qt5-script qt5-tools qt5-multimedia lz4 libusb lzo libjpeg-turbo glew freeglut freetype2
 $ sudo pacman -S blas cblas
 ```
 From AUR, using eg. yaourt:
@@ -61,7 +63,7 @@ Notes:
 ### Installing Dependencies on openSUSE
 
 ```
-$ zypper in boost-devel cmake freeglut-devel freetype2-devel gcc-c++ glew-devel libQt5OpenGL-devel libSDL2-devel libjpeg-devel liblz4-devel libpng16-compat-devel libqt5-linguist-devel libqt5-qtbase-devel libqt5-qtmultimedia-devel libqt5-qtscript-devel libqt5-qtsvg-devel libtiff-devel libusb-devel lzo-devel openblas-devel pkgconfig sed superlu-devel zlib-devel json-c-devel
+$ zypper in boost-devel cmake freeglut-devel freetype2-devel gcc-c++ glew-devel libQt5OpenGL-devel libjpeg-devel liblz4-devel libpng16-compat-devel libqt5-linguist-devel libqt5-qtbase-devel libqt5-qtmultimedia-devel libqt5-qtscript-devel libqt5-qtsvg-devel libtiff-devel libusb-devel lzo-devel openblas-devel pkgconfig sed superlu-devel zlib-devel json-c-devel libqt5-qtmultimedia
 ```
 
 For newest versions of OS you may install libmypaint from repository and don't need to build it from source:
@@ -101,7 +103,7 @@ Until then we just follow the Win32/OSX layout.
 
 The `~/.config/OpenToonz/` directory contains your settings, work and other files.
 
-Initialize this path with the folling commands:
+Initialize this path with the following commands:
 
 ```
 $ mkdir -p $HOME/.config/OpenToonz
@@ -109,27 +111,6 @@ $ cp -r opentoonz/stuff $HOME/.config/OpenToonz/
 ```
 
 *Currently this is required to run OpenToonz.*
-
-### Creating SystemVar.ini
-
-TODO: fix the code to discover it automatically
-
-```
-$ cat << EOF > $HOME/.config/OpenToonz/SystemVar.ini
-[General]
-OPENTOONZROOT="$HOME/.config/OpenToonz/stuff"
-OpenToonzPROFILES="$HOME/.config/OpenToonz/stuff/profiles"
-TOONZCACHEROOT="$HOME/.config/OpenToonz/stuff/cache"
-TOONZCONFIG="$HOME/.config/OpenToonz/stuff/config"
-TOONZFXPRESETS="$HOME/.config/OpenToonz/stuff/projects/fxs"
-TOONZLIBRARY="$HOME/.config/OpenToonz/stuff/projects/library"
-TOONZPROFILES="$HOME/.config/OpenToonz/stuff/profiles"
-TOONZPROJECTS="$HOME/.config/OpenToonz/stuff/projects"
-TOONZROOT="$HOME/.config/OpenToonz/stuff"
-TOONZSTUDIOPALETTE="$HOME/.config/OpenToonz/stuff/studiopalette"
-EOF
-```
-Note the generated file must not actually contain `$HOME`, this expands to an absolute path in the generated file.
 
 ### Building LibTIFF
 
@@ -155,6 +136,13 @@ $ make -j$(nproc)
 
 The build takes a lot of time, be patient.
 
+CMake may not pick up all the required dependencies. If SuperLU is not found,
+point CMake at it explicitly:
+```
+$ cmake ../sources/ -DSUPERLU_INCLUDE_DIR=/usr/include/SuperLU
+```
+On current Fedora this is not needed; SuperLU is detected automatically.
+
 ### Troubleshooting Build Errors
 
 If something doesn't compile or link, please run `make` this way to help spot the problem:
@@ -171,7 +159,8 @@ If you need to debug the application, you should be able to use `cmake -DCMAKE_B
 You can now run the application:
 
 ```
-$ LD_LIBRARY_PATH=./lib/opentoonz:$LD_LIBRARY_PATH ./bin/OpenToonz_1.2
+$ LD_LIBRARY_PATH=./lib/opentoonz:$LD_LIBRARY_PATH
+$ ./bin/OpenToonz
 ```
 
 ### Performing a System Installation
@@ -201,3 +190,10 @@ It may be helpful to use existing packages as a reference when creating a packag
 - App-Image (Portable):
   https://github.com/morevnaproject/morevna-builds
 
+
+## Translation workflow
+
+See [Contributing and maintaining translations](../toonz/sources/translations/README.md)
+for editing/submitting `.ts` files, explicit extraction targets, manual `lrelease`,
+and package/runtime paths. Translation-only edits may not refresh catalogs through
+an otherwise no-op application build; confirm the affected `.qm` was regenerated.

@@ -16,9 +16,9 @@
 
 // TnzQt includes
 #include "toonzqt/dvdialog.h"
+#include "toonzqt/tselectionhandle.h"
 #include "toonzqt/icongenerator.h"
 #include "toonzqt/menubarcommand.h"
-#include "toonzqt/dvdialog.h"
 #include "toonzqt/gutil.h"
 #include "toonzqt/trepetitionguard.h"
 
@@ -27,7 +27,6 @@
 #include "toonz/toonzscene.h"
 #include "toonz/txshsimplelevel.h"
 #include "toonz/txshsoundlevel.h"
-#include "toonz/screensavermaker.h"
 #include "toonz/tproject.h"
 #include "toonz/txshlevelhandle.h"
 #include "toonz/namebuilder.h"
@@ -60,8 +59,8 @@
 #include <QDir>
 #include <QPixmap>
 #include <QUrl>
-#include <QRegExp>
 #include <QScrollBar>
+#include <QTimer>
 #include <QMap>
 #include <QPushButton>
 #include <QPalette>
@@ -82,10 +81,12 @@
 #include "tcg/boost/permuted_range.h"
 
 // boost includes
-#include <boost/bind.hpp>
 #include <boost/iterator/counting_iterator.hpp>
 #include <boost/range/adaptor/filtered.hpp>
 #include <boost/range/adaptor/transformed.hpp>
+
+// C++ includes
+#include <memory>  // std::unique_ptr, std::make_unique
 
 namespace ba = boost::adaptors;
 
@@ -95,9 +96,9 @@ using namespace DVGui;
 //      Local declarations
 //=============================================================================
 
-//============================
+//=============================================================================
 //    FrameCountTask class
-//----------------------------
+//-----------------------------------------------------------------------------
 
 class FrameCountTask final : public TThread::Runnable {
   bool m_started;
@@ -107,22 +108,19 @@ class FrameCountTask final : public TThread::Runnable {
 
 public:
   FrameCountTask(const TFilePath &path, const QDateTime &modifiedDate);
-
   ~FrameCountTask();
 
   void run() override;
-
   QThread::Priority runningPriority() override;
 
 public slots:
-
   void onStarted(TThread::RunnableP thisTask) override;
   void onCanceled(TThread::RunnableP thisTask) override;
 };
 
-//============================
+//=============================================================================
 //    FCData struct
-//----------------------------
+//-----------------------------------------------------------------------------
 
 struct FCData {
   QDateTime m_date;
@@ -130,8 +128,8 @@ struct FCData {
   bool m_underProgress;
   int m_retryCount;
 
-  FCData() {}
-  FCData(const QDateTime &date);
+  FCData() = default;
+  explicit FCData(const QDateTime &date);
 };
 
 //=============================================================================
@@ -143,27 +141,15 @@ std::set<FileBrowser *> activeBrowsers;
 std::map<TFilePath, FCData> frameCountMap;
 QMutex frameCountMapMutex;
 QMutex levelFileMutex;
-
 }  // namespace
-
-inline bool isMultipleFrameType(std::string type) {
-  return (type == "tlv" || type == "tzl" || type == "pli" || type == "mov" ||
-          type == "avi" || type == "3gp" || type == "gif" || type == "mp4" ||
-          type == "webm");
-}
 
 //=============================================================================
 // FileBrowser
 //-----------------------------------------------------------------------------
 
-#if QT_VERSION >= 0x050500
 FileBrowser::FileBrowser(QWidget *parent, Qt::WindowFlags flags,
                          bool noContextMenu, bool multiSelectionEnabled)
-#else
-FileBrowser::FileBrowser(QWidget *parent, Qt::WFlags flags, bool noContextMenu,
-                         bool multiSelectionEnabled)
-#endif
-    : QFrame(parent), m_folderName(0), m_itemViewer(0) {
+    : QFrame(parent), m_folderName(nullptr), m_itemViewer(nullptr) {
   // style sheet
   setObjectName("FileBrowser");
   setFrameStyle(QFrame::StyledPanel);
@@ -172,7 +158,7 @@ FileBrowser::FileBrowser(QWidget *parent, Qt::WFlags flags, bool noContextMenu,
   m_folderTreeView    = new DvDirTreeView(this);
   QFrame *box         = new QFrame(this);
   QLabel *folderLabel = new QLabel(tr("Folder: "), this);
-  m_folderName        = new QLineEdit();
+  m_folderName        = new QLineEdit(this);
   m_itemViewer = new DvItemViewer(box, noContextMenu, multiSelectionEnabled,
                                   DvItemViewer::Browser);
   DvItemViewerTitleBar *titleBar = new DvItemViewerTitleBar(m_itemViewer, box);
@@ -202,13 +188,13 @@ FileBrowser::FileBrowser(QWidget *parent, Qt::WFlags flags, bool noContextMenu,
 
   // layout
   QVBoxLayout *mainLayout = new QVBoxLayout();
-  mainLayout->setMargin(3);
+  mainLayout->setContentsMargins(3, 3, 3, 3);
   mainLayout->setSpacing(2);
   {
     mainLayout->addWidget(buttonBar);
 
     QHBoxLayout *folderLay = new QHBoxLayout();
-    folderLay->setMargin(0);
+    folderLay->setContentsMargins(0, 0, 0, 0);
     folderLay->setSpacing(0);
     {
       folderLay->addWidget(folderLabel, 0);
@@ -218,7 +204,7 @@ FileBrowser::FileBrowser(QWidget *parent, Qt::WFlags flags, bool noContextMenu,
 
     m_mainSplitter->addWidget(m_folderTreeView);
     QVBoxLayout *boxLayout = new QVBoxLayout(box);
-    boxLayout->setMargin(0);
+    boxLayout->setContentsMargins(0, 0, 0, 0);
     boxLayout->setSpacing(0);
     {
       boxLayout->addWidget(titleBar, 0);
@@ -231,74 +217,87 @@ FileBrowser::FileBrowser(QWidget *parent, Qt::WFlags flags, bool noContextMenu,
 
   m_mainSplitter->setSizes(QList<int>() << 270 << 500);
 
-  // signal-slot connections
-  bool ret = connect(m_folderTreeView, SIGNAL(currentNodeChanged()),
-                     itemViewPlayDelegate, SLOT(resetPlayWidget()));
-  // if the current forder is changed in the folder tree, then update in the
-  // item view
-  ret = ret && connect(m_folderTreeView, SIGNAL(currentNodeChanged()), this,
-                       SLOT(onTreeFolderChanged()));
+  connect(m_folderTreeView, &DvDirTreeView::currentNodeChanged,
+          itemViewPlayDelegate, &DVItemViewPlayDelegate::resetPlayWidget);
+  connect(m_folderTreeView, &DvDirTreeView::currentNodeChanged, this,
+          &FileBrowser::onTreeFolderChanged);
+  connect(m_folderTreeView, &DvDirTreeView::emptySpacePressed, this, [this]() {
+    if (FileSelection *fs = dynamic_cast<FileSelection *>(
+            m_itemViewer->getPanel()->getSelection())) {
+      fs->selectNone();
+      fs->makeCurrent();
+    }
+    onSelectedItems(std::set<int>());
+    m_itemViewer->getPanel()->update();
+  });
 
-  ret = ret && connect(m_itemViewer, SIGNAL(clickedItem(int)), this,
-                       SLOT(onClickedItem(int)));
-  ret =
-      ret && connect(m_itemViewer, SIGNAL(selectedItems(const std::set<int> &)),
-                     this, SLOT(onSelectedItems(const std::set<int> &)));
-  ret = ret && connect(buttonBar, SIGNAL(folderUp()), this, SLOT(folderUp()));
-  ret = ret && connect(buttonBar, SIGNAL(newFolder()), this, SLOT(newFolder()));
+  connect(m_itemViewer, &DvItemViewer::clickedItem, this,
+          &FileBrowser::onClickedItem);
+  connect(m_itemViewer, &DvItemViewer::doubleClickedItem, this,
+          &FileBrowser::onDoubleClickedItem);
+  connect(m_itemViewer, &DvItemViewer::selectedItems, this,
+          [this](const std::set<int> &indexes) {
+            m_holdRestoredReport = false;
+            onSelectedItems(indexes);
+          });
+  connect(TSelectionHandle::getCurrent(), &TSelectionHandle::selectionSwitched,
+          this, [this](TSelection *, TSelection *) {
+            m_itemViewer->getPanel()->update();
+            m_folderTreeView->update();
+          });
+  connect(buttonBar, &DvItemViewerButtonBar::folderUp, this,
+          &FileBrowser::folderUp);
+  connect(buttonBar, &DvItemViewerButtonBar::newFolder, this,
+          &FileBrowser::newFolder);
 
-  ret = ret && connect(&m_frameCountReader, SIGNAL(calculatedFrameCount()),
-                       m_itemViewer->getPanel(), SLOT(update()));
+  connect(&m_frameCountReader, &FrameCountReader::calculatedFrameCount,
+          m_itemViewer->getPanel(), qOverload<>(&DvItemViewerPanel::update));
 
   QAction *refresh = CommandManager::instance()->getAction(MI_RefreshTree);
-  ret = ret && connect(refresh, SIGNAL(triggered()), this, SLOT(refresh()));
+  connect(refresh, &QAction::triggered, this, &FileBrowser::refresh);
   addAction(refresh);
 
   // Version Control instance connection
-  if (Preferences::instance()->isSVNEnabled())
-    ret =
-        ret && connect(VersionControl::instance(),
-                       SIGNAL(commandDone(const QStringList &)), this,
-                       SLOT(onVersionControlCommandDone(const QStringList &)));
+  if (Preferences::instance()->isSVNEnabled()) {
+    connect(VersionControl::instance(), &VersionControl::commandDone, this,
+            &FileBrowser::onVersionControlCommandDone);
+  }
 
   // if the folderName is edited, move the current folder accordingly
-  ret = ret && connect(m_folderName, SIGNAL(editingFinished()), this,
-                       SLOT(onFolderEdited()));
+  connect(m_folderName, &QLineEdit::editingFinished, this,
+          &FileBrowser::onFolderEdited);
 
   // folder history
-  ret = ret && connect(m_folderTreeView, SIGNAL(currentNodeChanged()), this,
-                       SLOT(storeFolderHistory()));
-  ret = ret && connect(buttonBar, SIGNAL(folderBack()), this,
-                       SLOT(onBackButtonPushed()));
-  ret = ret && connect(buttonBar, SIGNAL(folderFwd()), this,
-                       SLOT(onFwdButtonPushed()));
+  connect(m_folderTreeView, &DvDirTreeView::currentNodeChanged, this,
+          &FileBrowser::storeFolderHistory);
+  connect(buttonBar, &DvItemViewerButtonBar::folderBack, this,
+          &FileBrowser::onBackButtonPushed);
+  connect(buttonBar, &DvItemViewerButtonBar::folderFwd, this,
+          &FileBrowser::onFwdButtonPushed);
   // when the history changes, enable/disable the history buttons accordingly
-  ret = ret && connect(this, SIGNAL(historyChanged(bool, bool)), buttonBar,
-                       SLOT(onHistoryChanged(bool, bool)));
+  connect(this, &FileBrowser::historyChanged, buttonBar,
+          &DvItemViewerButtonBar::onHistoryChanged);
 
   // check out the update of the current folder.
   // Use MyFileSystemWatcher which is shared by all browsers.
   // Adding and removing paths to the watcher is done in DvDirTreeView.
-  ret = ret && connect(MyFileSystemWatcher::instance(),
-                       SIGNAL(directoryChanged(const QString &)), this,
-                       SLOT(onFileSystemChanged(const QString &)));
+  connect(MyFileSystemWatcher::instance(),
+          &MyFileSystemWatcher::directoryChanged, this,
+          &FileBrowser::onFileSystemChanged);
 
   // store the first item("Root") in the history
   m_indexHistoryList.append(m_folderTreeView->currentIndex());
   m_currentPosition = 0;
 
   refreshHistoryButtons();
-
-  assert(ret);
 }
 
 //-----------------------------------------------------------------------------
 
-FileBrowser::~FileBrowser() {}
+FileBrowser::~FileBrowser() = default;  // all child widgets are auto-deleted
 
 //-----------------------------------------------------------------------------
-/*! when the m_folderName is edited, move the current folder accordingly
-*/
+
 void FileBrowser::onFolderEdited() {
   TFilePath inputPath(m_folderName->text().toStdWString());
   QModelIndex index = DvDirModel::instance()->getIndexByPath(inputPath);
@@ -330,27 +329,26 @@ void FileBrowser::storeFolderHistory() {
   QModelIndex currentModelIndex = m_folderTreeView->currentIndex();
 
   if (!currentModelIndex.isValid()) return;
-
   if (m_indexHistoryList[m_currentPosition] == currentModelIndex) return;
 
   // If there is no next history item, then create it
   if (m_currentPosition == m_indexHistoryList.size() - 1) {
     m_indexHistoryList << currentModelIndex;
-    m_currentPosition++;
+    ++m_currentPosition;
   }
-  // If the next hitory item is the same as the current one, just move to it
+  // If the next history item is the same as the current one, just move to it
   else if (m_indexHistoryList[m_currentPosition + 1] == currentModelIndex) {
-    m_currentPosition++;
+    ++m_currentPosition;
   }
   // If the next history item is different from the current one, then replace
   // with the new one
   else {
     int size = m_indexHistoryList.size();
     // remove the old history items
-    for (int i = m_currentPosition + 1; i < size; i++)
+    for (int i = m_currentPosition + 1; i < size; ++i)
       m_indexHistoryList.removeLast();
     m_indexHistoryList << currentModelIndex;
-    m_currentPosition++;
+    ++m_currentPosition;
   }
   refreshHistoryButtons();
 }
@@ -358,24 +356,25 @@ void FileBrowser::storeFolderHistory() {
 //-----------------------------------------------------------------------------
 
 void FileBrowser::refreshHistoryButtons() {
-  emit historyChanged((m_currentPosition != 0),
-                      (m_currentPosition != m_indexHistoryList.size() - 1));
+  emit historyChanged(m_currentPosition != 0,
+                      m_currentPosition != m_indexHistoryList.size() - 1);
 }
 
 //-----------------------------------------------------------------------------
 
 void FileBrowser::onBackButtonPushed() {
   if (m_currentPosition == 0) return;
-  m_currentPosition--;
+  --m_currentPosition;
   QModelIndex currentIndex = m_indexHistoryList[m_currentPosition];
+  m_giveCommandToRestoredFiles = true;
   m_folderTreeView->setCurrentIndex(currentIndex);
+  m_giveCommandToRestoredFiles = false;
   m_folderTreeView->collapseAll();
   while (currentIndex.isValid()) {
     currentIndex = currentIndex.parent();
     m_folderTreeView->expand(currentIndex);
   }
   m_folderTreeView->update();
-
   refreshHistoryButtons();
 }
 
@@ -383,33 +382,34 @@ void FileBrowser::onBackButtonPushed() {
 
 void FileBrowser::onFwdButtonPushed() {
   if (m_currentPosition >= m_indexHistoryList.size() - 1) return;
-  m_currentPosition++;
+  ++m_currentPosition;
   QModelIndex currentIndex = m_indexHistoryList[m_currentPosition];
+  m_giveCommandToRestoredFiles = true;
   m_folderTreeView->setCurrentIndex(currentIndex);
+  m_giveCommandToRestoredFiles = false;
   m_folderTreeView->collapseAll();
   while (currentIndex.isValid()) {
     currentIndex = currentIndex.parent();
     m_folderTreeView->expand(currentIndex);
   }
   m_folderTreeView->update();
-
   refreshHistoryButtons();
 }
 
 //-----------------------------------------------------------------------------
 /*! clear the history when the tree date is replaced
-*/
+ */
 void FileBrowser::clearHistory() {
   int size = m_indexHistoryList.size();
   // leave the last item
-  for (int i        = 1; i < size; i++) m_indexHistoryList.removeLast();
+  for (int i = 1; i < size; ++i) m_indexHistoryList.removeLast();
   m_currentPosition = 0;
   refreshHistoryButtons();
 }
 
 //-----------------------------------------------------------------------------
 /*! update the current folder when changes detected from QFileSystemWatcher
-*/
+ */
 void FileBrowser::onFileSystemChanged(const QString &folderPath) {
   if (folderPath != m_folder.getQString()) return;
   // changes may create/delete of folder, so update the DvDirModel
@@ -425,18 +425,18 @@ void FileBrowser::sortByDataModel(DataType dataType, bool isDiscendent) {
   struct locals {
     static inline bool itemLess(int aIdx, int bIdx, FileBrowser &fb,
                                 DataType dataType) {
-      return (fb.compareData(dataType, aIdx, bIdx) > 0);
+      return fb.compareData(dataType, aIdx, bIdx) > 0;
     }
 
     static inline bool indexLess(int aIdx, int bIdx,
                                  const std::vector<int> &vec) {
-      return (vec[aIdx] < vec[bIdx]);
+      return vec[aIdx] < vec[bIdx];
     }
 
     static inline int complement(int val, int max) {
       return (assert(0 <= val && val <= max), max - val);
     }
-  };  // locals
+  };
 
   if (dataType != getCurrentOrderType()) {
     // Build the permutation table
@@ -444,9 +444,10 @@ void FileBrowser::sortByDataModel(DataType dataType, bool isDiscendent) {
         boost::make_counting_iterator(0),
         boost::make_counting_iterator(int(m_items.size())));
 
-    std::stable_sort(
-        new2OldIdx.begin(), new2OldIdx.end(),
-        boost::bind(locals::itemLess, _1, _2, boost::ref(*this), dataType));
+    std::stable_sort(new2OldIdx.begin(), new2OldIdx.end(),
+                     [this, dataType](int x, int y) {
+                       return locals::itemLess(x, y, *this, dataType);
+                     });
 
     // Use the renumbering table to permutate elements
     std::vector<Item>(
@@ -464,15 +465,17 @@ void FileBrowser::sortByDataModel(DataType dataType, bool isDiscendent) {
           boost::make_counting_iterator(int(m_items.size())));
 
       std::sort(old2NewIdx.begin(), old2NewIdx.end(),
-                boost::bind(locals::indexLess, _1, _2, boost::ref(new2OldIdx)));
+                [&new2OldIdx](int aIdx, int bIdx) {
+                  return locals::indexLess(aIdx, bIdx, new2OldIdx);
+                });
 
       std::vector<int> newSelectedIndices;
-      tcg::substitute(
-          newSelectedIndices,
-          tcg::permuted_range(old2NewIdx, fs->getSelectedIndices() |
-                                              ba::filtered(boost::bind(
-                                                  std::less<int>(), _1,
-                                                  int(old2NewIdx.size())))));
+      tcg::substitute(newSelectedIndices,
+                      tcg::permuted_range(
+                          old2NewIdx, fs->getSelectedIndices() |
+                                          ba::filtered([&old2NewIdx](int x) {
+                                            return x < old2NewIdx.size();
+                                          })));
 
       fs->select(!newSelectedIndices.empty() ? &newSelectedIndices.front() : 0,
                  int(newSelectedIndices.size()));
@@ -490,15 +493,18 @@ void FileBrowser::sortByDataModel(DataType dataType, bool isDiscendent) {
     FileSelection *fs =
         dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
 
-    if (!fs->isEmpty()) {
+    if (!fs || fs->isEmpty()) {
+      // nothing to do
+    } else {
       int iCount = int(m_items.size()), lastIdx = iCount - 1;
 
       std::vector<int> newSelectedIndices;
-      tcg::substitute(
-          newSelectedIndices,
-          fs->getSelectedIndices() |
-              ba::filtered(boost::bind(std::less<int>(), _1, iCount)) |
-              ba::transformed(boost::bind(locals::complement, _1, lastIdx)));
+      tcg::substitute(newSelectedIndices,
+                      fs->getSelectedIndices() | ba::filtered([iCount](int x) {
+                        return x < iCount;
+                      }) | ba::transformed([lastIdx](int x) {
+                        return locals::complement(x, lastIdx);
+                      }));
 
       fs->select(!newSelectedIndices.empty() ? &newSelectedIndices.front() : 0,
                  int(newSelectedIndices.size()));
@@ -534,13 +540,13 @@ void FileBrowser::refreshCurrentFolderItems() {
   // put the parent directory item
   TFilePath parentFp = m_folder.getParentDir();
   if (parentFp != TFilePath("") && parentFp != m_folder)
-    m_items.push_back(Item(parentFp, true, false));
+    m_items.emplace_back(parentFp, true, false);
 
-  // register the all folder items by using the folde tree model
+  // register all folder items by using the folder tree model
   DvDirModel *model        = DvDirModel::instance();
   QModelIndex currentIndex = model->getIndexByPath(m_folder);
   if (currentIndex.isValid()) {
-    for (int i = 0; i < model->rowCount(currentIndex); i++) {
+    for (int i = 0; i < model->rowCount(currentIndex); ++i) {
       QModelIndex tmpIndex = model->index(i, 0, currentIndex);
       if (tmpIndex.isValid()) {
         DvDirModelFileFolderNode *node =
@@ -548,11 +554,11 @@ void FileBrowser::refreshCurrentFolderItems() {
         if (node) {
           TFilePath childFolderPath = node->getPath();
           if (TFileStatus(childFolderPath).isLink())
-            m_items.push_back(Item(childFolderPath, true, true,
-                                   QString::fromStdWString(node->getName())));
+            m_items.emplace_back(childFolderPath, true, true,
+                                 QString::fromStdWString(node->getName()));
           else
-            m_items.push_back(Item(childFolderPath, true, false,
-                                   QString::fromStdWString(node->getName())));
+            m_items.emplace_back(childFolderPath, true, false,
+                                 QString::fromStdWString(node->getName()));
         }
       }
     }
@@ -578,61 +584,67 @@ void FileBrowser::refreshCurrentFolderItems() {
       } catch (...) {
       }
     }
-    TFilePathSet::iterator it;
-    for (it = files.begin(); it != files.end(); ++it) {
+
+    for (const TFilePath &it : files) {
+#ifdef _WIN32
+      // include folder shortcut items
+      if (it.getType() == "lnk") {
+        TFileStatus info(it);
+        if (info.isLink() && info.isDirectory()) {
+          m_items.emplace_back(it, true, true,
+                               QString::fromStdString(it.getName()));
+        }
+        continue;
+      }
+#endif
       // skip the plt file (Palette file for TOONZ 4.6 and earlier)
-      if (it->getType() == "plt") continue;
+      if (it.getType() == "plt") continue;
 
       // filter the file
       else if (m_filter.isEmpty()) {
-        if (it->getType() != "tnz" && it->getType() != "scr" &&
-            it->getType() != "tnzbat" && it->getType() != "mpath" &&
-            it->getType() != "curve" && it->getType() != "tpl" &&
-            TFileType::getInfo(*it) == TFileType::UNKNOW_FILE)
+        if (it.getType() != "tnz" && it.getType() != "scr" &&
+            it.getType() != "tnzbat" && it.getType() != "mpath" &&
+            it.getType() != "curve" && it.getType() != "tpl" &&
+            TFileType::getInfo(it) == TFileType::UNKNOW_FILE)
           continue;
-      } else if (!m_filter.contains(QString::fromStdString(it->getType())))
+      } else if (!m_filter.contains(QString::fromStdString(it.getType())))
         continue;
       // store the filtered file paths
-      m_items.push_back(Item(*it));
+      m_items.emplace_back(it);
     }
 
     // update the m_multiFileItemMap
     m_multiFileItemMap.clear();
 
-    for (it = all_files.begin(); it != all_files.end(); it++) {
-      TFrameId tFrameId;
-      try {
-        tFrameId = it->getFrame();
-      } catch (TMalformedFrameException tmfe) {
-        // Incorrect frame name sequence. Warning to the user in the message
-        // center.
-        DVGui::warning(QString::fromStdWString(
-            tmfe.getMessage() + L": " +
-            QObject::tr("Skipping frame.").toStdWString()));
-        continue;
-      }
-
-      TFilePath levelName(it->getLevelName());
+    for (const TFilePath &it : all_files) {
+      TFrameId tFrameId = it.getFrame();
+      TFilePath levelName(it.getLevelName());
 
       if (levelName.isLevelName()) {
         Item &levelItem = m_multiFileItemMap[levelName];
 
         // TODO:
-        // とりあえず残すが、FileInfoの取得に時間がかかるようならオプション化も検討
-        // 2015/12/28 shun_iwasawa
-        QFileInfo fileInfo(QString::fromStdWString(it->getWideString()));
+        // For now, leave it as is, but if obtaining FileInfo takes too much
+        // time, consider making it optional 2015/12/28 shun_iwasawa
+        QFileInfo fileInfo(QString::fromStdWString(it.getWideString()));
+        // Get creation time safely across platforms
+        QDateTime creationTime = fileInfo.birthTime();
+        if (!creationTime.isValid())
+          creationTime = fileInfo.metadataChangeTime();
+
         // Update level infos
         if (levelItem.m_creationDate.isNull() ||
-            (fileInfo.created() < levelItem.m_creationDate))
-          levelItem.m_creationDate = fileInfo.created();
+            creationTime < levelItem.m_creationDate)
+          levelItem.m_creationDate = creationTime;
+
         if (levelItem.m_modifiedDate.isNull() ||
-            (fileInfo.lastModified() > levelItem.m_modifiedDate))
+            fileInfo.lastModified() > levelItem.m_modifiedDate)
           levelItem.m_modifiedDate = fileInfo.lastModified();
+
         levelItem.m_fileSize += fileInfo.size();
 
-        // store frameId
+        // Store frame ID
         levelItem.m_frameIds.push_back(tFrameId);
-
         levelItem.m_frameCount++;
       }
     }
@@ -645,8 +657,7 @@ void FileBrowser::refreshCurrentFolderItems() {
   if (node) {
     QList<TFilePath> list = node->getMissingFiles();
     missingItemCount      = list.size();
-    for (int i = 0; i < missingItemCount; i++)
-      m_items.push_back(Item(list.at(i)));
+    for (int i = 0; i < missingItemCount; ++i) m_items.emplace_back(list.at(i));
   }
 
   // Refresh Data (fill Item field)
@@ -655,12 +666,11 @@ void FileBrowser::refreshCurrentFolderItems() {
   // If I added some missing items I need to sort items.
   if (missingItemCount > 0) {
     DataType currentDataType = getCurrentOrderType();
-    int i;
-    for (i = 1; i < m_items.size(); i++) {
+    for (int i = 1; i < (int)m_items.size(); ++i) {
       int index = i;
       while (index > 0 && compareData(currentDataType, index - 1, index) > 0) {
         std::swap(m_items[index - 1], m_items[index]);
-        index = index - 1;
+        --index;
       }
     }
   }
@@ -670,6 +680,7 @@ void FileBrowser::refreshCurrentFolderItems() {
   setOrderType(Name);
   setIsDiscendentOrder(true);
   sortByDataModel(currentDataType, discendentOrder);
+  restorePersistedSelection();
 }
 
 //-----------------------------------------------------------------------------
@@ -677,6 +688,11 @@ void FileBrowser::refreshCurrentFolderItems() {
 void FileBrowser::setFolder(const TFilePath &fp, bool expandNode,
                             bool forceUpdate) {
   if (fp == m_folder && !forceUpdate) return;
+
+  storePersistedSelection();
+  if (FileSelection *fs = dynamic_cast<FileSelection *>(
+          m_itemViewer->getPanel()->getSelection()))
+    fs->selectNone();
 
   // set the current folder path
   m_folder        = fp;
@@ -694,7 +710,7 @@ void FileBrowser::setFolder(const TFilePath &fp, bool expandNode,
 }
 
 //-----------------------------------------------------------------------------
-/*! process when inputting the folder which is not regitered in the folder tree
+/*! process when inputting the folder which is not registered in the folder tree
    (e.g. UNC path in Windows)
  */
 void FileBrowser::setUnregisteredFolder(const TFilePath &fp) {
@@ -723,40 +739,49 @@ void FileBrowser::setUnregisteredFolder(const TFilePath &fp) {
       }
     }
 
-    TFilePathSet::iterator it;
-
     // register all folder items
-    for (it = folders.begin(); it != folders.end(); ++it) {
-      if (TFileStatus(*it).isLink())
-        m_items.push_back(Item(*it, true, true));
+    for (const TFilePath &it : folders) {
+      if (TFileStatus(it).isLink())
+        m_items.emplace_back(it, true, true);
       else
-        m_items.push_back(Item(*it, true, false));
+        m_items.emplace_back(it, true, false);
     }
 
-    for (it = files.begin(); it != files.end(); ++it) {
+    for (const TFilePath &it : files) {
+#ifdef _WIN32
+      // include folder shortcut items
+      if (it.getType() == "lnk") {
+        TFileStatus info(it);
+        if (info.isLink() && info.isDirectory()) {
+          m_items.emplace_back(it, true, true,
+                               QString::fromStdString(it.getName()));
+        }
+        continue;
+      }
+#endif
       // skip the plt file (Palette file for TOONZ 4.6 and earlier)
-      if (it->getType() == "plt") continue;
+      if (it.getType() == "plt") continue;
 
       // filtering
       else if (m_filter.isEmpty()) {
-        if (it->getType() != "tnz" && it->getType() != "scr" &&
-            it->getType() != "tnzbat" && it->getType() != "mpath" &&
-            it->getType() != "curve" && it->getType() != "tpl" &&
-            TFileType::getInfo(*it) == TFileType::UNKNOW_FILE)
+        if (it.getType() != "tnz" && it.getType() != "scr" &&
+            it.getType() != "tnzbat" && it.getType() != "mpath" &&
+            it.getType() != "curve" && it.getType() != "tpl" &&
+            TFileType::getInfo(it) == TFileType::UNKNOW_FILE)
           continue;
-      } else if (!m_filter.contains(QString::fromStdString(it->getType())))
+      } else if (!m_filter.contains(QString::fromStdString(it.getType())))
         continue;
 
-      m_items.push_back(Item(*it));
+      m_items.emplace_back(it);
     }
 
     // update the m_multiFileItemMap
     m_multiFileItemMap.clear();
-    for (it = all_files.begin(); it != all_files.end(); it++) {
-      TFilePath levelName(it->getLevelName());
+    for (const TFilePath &it : all_files) {
+      TFilePath levelName(it.getLevelName());
       if (levelName.isLevelName()) {
         Item &levelItem = m_multiFileItemMap[levelName];
-        levelItem.m_frameIds.push_back(it->getFrame());
+        levelItem.m_frameIds.push_back(it.getFrame());
         levelItem.m_frameCount++;
       }
     }
@@ -771,6 +796,7 @@ void FileBrowser::setUnregisteredFolder(const TFilePath &fp) {
   setOrderType(Name);
   setIsDiscendentOrder(true);
   sortByDataModel(currentDataType, discendentOrder);
+  restorePersistedSelection();
 
   m_itemViewer->repaint();
 }
@@ -778,38 +804,41 @@ void FileBrowser::setUnregisteredFolder(const TFilePath &fp) {
 //-----------------------------------------------------------------------------
 
 void FileBrowser::setHistoryDay(std::string dayDateString) {
+  storePersistedSelection();
+  if (FileSelection *fs = dynamic_cast<FileSelection *>(
+          m_itemViewer->getPanel()->getSelection()))
+    fs->selectNone();
+
   m_folder                = TFilePath();
   m_dayDateString         = dayDateString;
   const History::Day *day = History::instance()->getDay(dayDateString);
   m_items.clear();
-  if (day == 0) {
+  if (day == nullptr) {
     m_folderName->setText("");
   } else {
     m_folderName->setText(QString::fromStdString(dayDateString));
     std::vector<TFilePath> files;
     day->getFiles(files);
-    std::vector<TFilePath>::iterator it;
-    for (it = files.begin(); it != files.end(); ++it)
-      m_items.push_back(Item(*it));
+    for (const TFilePath &it : files) m_items.emplace_back(it);
   }
   refreshData();
+  restorePersistedSelection();
 }
 
 //-----------------------------------------------------------------------------
 /*! for all items in the folder, retrieve the file names(m_name) from the
  * paths(m_path)
-*/
+ */
 void FileBrowser::refreshData() {
-  std::vector<Item>::iterator it;
-  for (it = m_items.begin(); it != m_items.end(); ++it) {
-    if (it->m_name == QString(""))
-      it->m_name = toQString(it->m_path.withoutParentDir());
+  for (Item &it : m_items) {
+    if (it.m_name.isEmpty())
+      it.m_name = toQString(it.m_path.withoutParentDir());
   }
 }
 
 //-----------------------------------------------------------------------------
 
-int FileBrowser::getItemCount() const { return m_items.size(); }
+int FileBrowser::getItemCount() const { return int(m_items.size()); }
 
 //-----------------------------------------------------------------------------
 
@@ -817,7 +846,10 @@ void FileBrowser::readInfo(Item &item) {
   TFilePath fp = item.m_path;
   QFileInfo info(toQString(fp));
   if (info.exists()) {
-    item.m_creationDate = info.created();
+    // Use birthTime(), fall back to metadataChangeTime() if unavailable
+    item.m_creationDate = info.birthTime();
+    if (!item.m_creationDate.isValid())
+      item.m_creationDate = info.metadataChangeTime();
     item.m_modifiedDate = info.lastModified();
     item.m_fileType     = info.suffix();
     item.m_fileSize     = info.size();
@@ -831,12 +863,10 @@ void FileBrowser::readInfo(Item &item) {
       readFrameCount(item);
 
     item.m_validInfo = true;
-  } else if (fp.isLevelName())  // for levels johndoe..tif etc.
-  {
+  } else if (fp.isLevelName()) {
     try {
       // Find this level's item
-      std::map<TFilePath, Item>::iterator it =
-          m_multiFileItemMap.find(TFilePath(item.m_path.getLevelName()));
+      auto it = m_multiFileItemMap.find(TFilePath(item.m_path.getLevelName()));
       if (it == m_multiFileItemMap.end()) throw "";
 
       item.m_creationDate = it->second.m_creationDate;
@@ -848,14 +878,6 @@ void FileBrowser::readInfo(Item &item) {
 
       // keep the list of frameIds at the first time and try to reuse it.
       item.m_frameIds = it->second.m_frameIds;
-
-      // The old way
-      /*TLevelReaderP lr(fp);
-item.m_frameCount = lr->loadInfo()->getFrameCount();
-item.m_creationDate = QDateTime();
-item.m_modifiedDate = QDateTime();
-item.m_fileSize = -1;
-item.m_validInfo = true;*/
     } catch (...) {
       item.m_frameCount = 0;
     }
@@ -867,11 +889,11 @@ item.m_validInfo = true;*/
 //-----------------------------------------------------------------------------
 
 //! Frame count needs a special access function for viewable types - for they
-//! are
-//! calculated by using a dedicated thread and therefore cannot be simply
+//! are calculated by using a dedicated thread and therefore cannot be simply
 //! classified as *valid* or *invalid* infos...
 void FileBrowser::readFrameCount(Item &item) {
-  if (TFileType::isViewable(TFileType::getInfo(item.m_path))) {
+  if (!item.m_isFolder &&
+      TFileType::isViewable(TFileType::getInfo(item.m_path))) {
     if (isMultipleFrameType(item.m_path.getType()))
       item.m_frameCount = m_frameCountReader.getFrameCount(item.m_path);
     else
@@ -884,10 +906,10 @@ void FileBrowser::readFrameCount(Item &item) {
 
 QVariant FileBrowser::getItemData(int index, DataType dataType,
                                   bool isSelected) {
-  if (index < 0 || index >= (int)m_items.size()) return QVariant();
+  if (index < 0 || index >= getItemCount()) return QVariant();
   Item &item = m_items[index];
   if (dataType == Name) {
-    // show two dots( ".." ) for the paret directory item
+    // show two dots( ".." ) for the parent directory item
     if (item.m_path == m_folder.getParentDir())
       return QString("..");
     else
@@ -896,20 +918,20 @@ QVariant FileBrowser::getItemData(int index, DataType dataType,
     QSize iconSize = m_itemViewer->getPanel()->getIconSize();
     // parent folder icons
     if (item.m_path == m_folder.getParentDir()) {
-      static QPixmap folderUpPixmap(svgToPixmap(":Resources/folderup_icon.svg",
-                                                iconSize, Qt::KeepAspectRatio));
+      // rendered at device resolution, not scaled from 1x
+      static QPixmap folderUpPixmap(
+          svgToPixmap(getIconPath("folder_browser_up")));
       return folderUpPixmap;
     }
     // folder icons
     else if (item.m_isFolder) {
       if (item.m_isLink) {
-        static QPixmap linkIcon(svgToPixmap(":Resources/link_icon.svg",
-                                            iconSize, Qt::KeepAspectRatio));
-        return linkIcon;
+        static QPixmap folderLinkPixmap(
+            svgToPixmap(getIconPath("folder_browser_link")));
+        return folderLinkPixmap;
       } else {
-        static QPixmap folderIcon(svgToPixmap(":Resources/folder_icon.svg",
-                                              iconSize, Qt::KeepAspectRatio));
-        return folderIcon;
+        static QPixmap folderPixmap(svgToPixmap(getIconPath("folder_browser")));
+        return folderPixmap;
       }
     }
 
@@ -924,9 +946,8 @@ QVariant FileBrowser::getItemData(int index, DataType dataType,
   else if (dataType == ToolTip || dataType == FullPath)
     return QString::fromStdWString(item.m_path.getWideString());
 
-  else if (dataType == IsFolder) {
+  else if (dataType == IsFolder)
     return item.m_isFolder;
-  }
 
   if (!item.m_validInfo) {
     readInfo(item);
@@ -960,16 +981,16 @@ QVariant FileBrowser::getItemData(int index, DataType dataType,
 //-----------------------------------------------------------------------------
 
 bool FileBrowser::isSceneItem(int index) const {
-  return 0 <= index && index < (int)m_items.size() &&
+  return 0 <= index && index < getItemCount() &&
          m_items[index].m_path.getType() == "tnz";
 }
 
 //-----------------------------------------------------------------------------
 
 bool FileBrowser::canRenameItem(int index) const {
-  // se sto guardando la history non posso rinominare nulla
+  // if viewing history, cannot rename anything
   if (getFolder() == TFilePath()) return false;
-  if (index < 0 || index >= (int)m_items.size()) return false;
+  if (index < 0 || index >= getItemCount()) return false;
   // for now, disable rename for folders
   if (m_items[index].m_isFolder) return false;
   TFilePath fp = m_items[index].m_path;
@@ -979,10 +1000,100 @@ bool FileBrowser::canRenameItem(int index) const {
 //-----------------------------------------------------------------------------
 
 int FileBrowser::findIndexWithPath(TFilePath path) {
-  int i;
-  for (i = 0; i < m_items.size(); i++)
+  for (int i = 0; i < (int)m_items.size(); ++i)
     if (m_items[i].m_path == path) return i;
   return -1;
+}
+
+//-----------------------------------------------------------------------------
+
+std::wstring FileBrowser::selectionPlace() const {
+  if (m_folder != TFilePath()) return m_folder.getWideString();
+  return std::wstring(L"\n") +
+         QString::fromStdString(m_dayDateString).toStdWString();
+}
+
+//-----------------------------------------------------------------------------
+
+void FileBrowser::storePersistedSelection() {
+  FileSelection *fs =
+      dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
+  // Ignore an empty selection so leaving a folder does not forget its files.
+  if (!fs || fs->isEmpty()) return;
+  const std::set<int> &indices = fs->getSelectedIndices();
+  std::vector<TFilePath> paths;
+  paths.reserve(indices.size());
+  for (int idx : indices) {
+    if (idx < 0 || idx >= (int)m_items.size()) continue;
+    paths.push_back(m_items[idx].m_path);
+  }
+  if (!paths.empty()) m_selectionByFolder[selectionPlace()] = std::move(paths);
+}
+
+//-----------------------------------------------------------------------------
+
+void FileBrowser::restorePersistedSelection() {
+  FileSelection *fs =
+      dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
+  if (!fs) return;
+
+  std::vector<int> indices;
+  const auto found = m_selectionByFolder.find(selectionPlace());
+  if (found != m_selectionByFolder.end()) {
+    indices.reserve(found->second.size());
+    for (const TFilePath &fp : found->second) {
+      const int idx = findIndexWithPath(fp);
+      if (idx >= 0) indices.push_back(idx);
+    }
+  }
+
+  if (indices.empty())
+    fs->selectNone();
+  else {
+    fs->select(&indices.front(), (int)indices.size());
+    if (m_giveCommandToRestoredFiles) fs->makeCurrent();
+  }
+  m_itemViewer->getPanel()->update();
+
+  // Report the restored files once the folder change has finished.
+  const auto place = selectionPlace();
+  QTimer::singleShot(0, this, [this, place]() {
+    if (!isVisible() || selectionPlace() != place) return;
+    if (m_holdRestoredReport) {
+      if (m_holdRestoredReportPlace.empty()) m_holdRestoredReportPlace = place;
+      if (place == m_holdRestoredReportPlace) return;
+      m_holdRestoredReport = false;
+    }
+    FileSelection *selection =
+        dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
+    if (!selection) return;
+    onSelectedItems(selection->getSelectedIndices());
+  });
+}
+
+//-----------------------------------------------------------------------------
+
+void FileBrowser::holdRestoredSelectionReport() {
+  m_holdRestoredReport = true;
+  m_holdRestoredReportPlace.clear();
+}
+
+//-----------------------------------------------------------------------------
+
+void FileBrowser::replacePersistedPath(const TFilePath &from,
+                                       const TFilePath &to) {
+  if (from == to) return;
+  for (FileBrowser *browser : activeBrowsers) {
+    for (Item &item : browser->m_items) {
+      if (item.m_path != from) continue;
+      item.m_path = to;
+      item.m_name = QString::fromStdWString(to.getLevelNameW());
+    }
+    for (auto &entry : browser->m_selectionByFolder) {
+      for (TFilePath &fp : entry.second)
+        if (fp == from) fp = to;
+    }
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -997,7 +1108,7 @@ void FileBrowser::renameItem(int index, const QString &newName) {
     m_items[index].m_name = QString::fromStdWString(newFp.getLevelNameW());
     m_items[index].m_path = newFp;
 
-    // ho rinominato anche la palette devo aggiornarla.
+    // I have also renamed the palette, I must update it.
     if (newFp.getType() == "tlv" || newFp.getType() == "tzp" ||
         newFp.getType() == "tzu") {
       const char *type = (newFp.getType() == "tlv") ? "tpl" : "plt";
@@ -1007,17 +1118,18 @@ void FileBrowser::renameItem(int index, const QString &newName) {
         m_items[paletteIndex].m_name =
             QString::fromStdWString(palettePath.getLevelNameW());
         m_items[paletteIndex].m_path = palettePath;
+        replacePersistedPath(fp.withNoFrame().withType(type), palettePath);
       }
     }
+    replacePersistedPath(fp, newFp);
     m_itemViewer->update();
 
     if (fp.getType() == "tnz") {
-      // ho cambiato il folder _files. Devo aggiornare il folder che lo contiene
-      // nel tree view
+      // I changed the _files folder. I must update the folder that contains it
+      // in the tree view
       QModelIndex index = m_folderTreeView->currentIndex();
       if (index.isValid()) {
         DvDirModel::instance()->refresh(index);
-        // m_folderTreeView->getDvDirModel()->refresh(index);
         m_folderTreeView->update();
       }
     }
@@ -1030,11 +1142,11 @@ bool FileBrowser::renameFile(TFilePath &fp, QString newName) {
   if (isSpaceString(newName)) return true;
 
   TFilePath newFp(newName.toStdWString());
-  if (newFp.getType() != "" && newFp.getType() != fp.getType()) {
+  if (!newFp.getType().empty() && newFp.getType() != fp.getType()) {
     DVGui::error(tr("Can't change file extension"));
     return false;
   }
-  if (newFp.getType() == "") newFp = newFp.withType(fp.getType());
+  if (newFp.getType().empty()) newFp = newFp.withType(fp.getType());
   if (newFp.getFrame() != TFrameId::EMPTY_FRAME &&
       newFp.getFrame() != TFrameId::NO_FRAME) {
     DVGui::error(tr("Can't set a drawing number"));
@@ -1048,7 +1160,7 @@ bool FileBrowser::renameFile(TFilePath &fp, QString newName) {
   }
   newFp = newFp.withParentDir(fp.getParentDir());
 
-  // se sono uguali non devo rinominare nulla
+  // if they are the same, I don't need to rename anything
   if (newFp == fp) return false;
 
   if (TSystem::doesExistFileOrLevel(newFp)) {
@@ -1060,10 +1172,6 @@ bool FileBrowser::renameFile(TFilePath &fp, QString newName) {
     TSystem::renameFileOrLevel_throw(newFp, fp, true);
     IconGenerator::instance()->remove(fp);
     if (fp.getType() == "tnz") {
-      /* TFilePath folder = fp.getParentDir() + (fp.getName() + "_files");
-TFilePath newFolder = newFp.getParentDir() + (newFp.getName() + "_files");
-TSystem::renameFile(newFolder, folder);
-*/
       TFilePath sceneIconFp    = ToonzScene::getIconPath(fp);
       TFilePath sceneIconNewFp = ToonzScene::getIconPath(newFp);
       if (TFileStatus(sceneIconFp).doesExist()) {
@@ -1086,21 +1194,37 @@ TSystem::renameFile(newFolder, folder);
 //-----------------------------------------------------------------------------
 
 QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
-  auto isOldLevelType = [](TFilePath &path) -> bool {
+  auto isOldLevelType = [](const TFilePath &path) -> bool {
     return path.getType() == "tzp" || path.getType() == "tzu";
   };
 
-  bool ret = true;
-
-  // TODO: spostare in questa classe anche la definizione delle azioni?
   FileSelection *fs =
       dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
-  if (!fs) return 0;
+  if (!fs) return nullptr;
   std::vector<TFilePath> files;
   fs->getSelectedFiles(files);
 
-  QMenu *menu        = new QMenu(parent);
+  // Use unique_ptr for automatic memory management
+  auto menu          = std::make_unique<QMenu>(parent);
   CommandManager *cm = CommandManager::instance();
+
+  // when folder item is right-clicked
+  if (0 <= index && index < (int)m_items.size() && m_items[index].m_isFolder) {
+    DvDirModel *model    = DvDirModel::instance();
+    DvDirModelNode *node = model->getNode(model->getIndexByPath(files[0]));
+
+    if (!node || !node->isRenameEnabled()) return nullptr;
+
+    DvDirModelFileFolderNode *fnode =
+        dynamic_cast<DvDirModelFileFolderNode *>(node);
+    if (!fnode || fnode->isProjectFolder()) return nullptr;
+
+    menu->addAction(cm->getAction(MI_Clear));
+    QAction *action =
+        menu->addAction(QIcon(createQIcon("rename")), tr("Rename"));
+    connect(action, &QAction::triggered, this, &FileBrowser::renameFolder);
+    return menu.release();
+  }
 
   if (files.empty()) {
     menu->addAction(cm->getAction(MI_ShowFolderContents));
@@ -1108,38 +1232,24 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
     if (!Preferences::instance()->isWatchFileSystemEnabled()) {
       menu->addAction(cm->getAction(MI_RefreshTree));
     }
-    return menu;
+    return menu.release();
   }
 
   if (files.size() == 1 && files[0].getType() == "tnz") {
     menu->addAction(cm->getAction(MI_LoadScene));
   }
-#ifdef _WIN32
-  else if (files.size() == 1 && files[0].getType() == "scr") {
-    QAction *action;
-    action = new QAction(tr("Preview Screensaver"), menu);
-    ret    = ret && connect(action, SIGNAL(triggered()), this,
-                         SLOT(previewScreenSaver()));
-    menu->addAction(action);
-    action = new QAction(tr("Install Screensaver"), menu);
-    ret    = ret && connect(action, SIGNAL(triggered()), this,
-                         SLOT(installScreenSaver()));
-    menu->addAction(action);
-  }
-#endif
 
   bool areResources = true;
   bool areScenes    = false;
-  int i, j;
-  for (i = 0; i < (int)files.size(); i++) {
-    TFileType::Type type = TFileType::getInfo(files[i]);
+  for (const TFilePath &f : files) {
+    TFileType::Type type = TFileType::getInfo(f);
     if (areResources && !TFileType::isResource(type)) areResources = false;
-    if (!areScenes && TFileType::isScene(type)) areScenes          = true;
+    if (!areScenes && TFileType::isScene(type)) areScenes = true;
   }
 
   bool areFullcolor = true;
-  for (i = 0; i < (int)files.size(); i++) {
-    TFileType::Type type = TFileType::getInfo(files[i]);
+  for (const TFilePath &f : files) {
+    TFileType::Type type = TFileType::getInfo(f);
     if (!TFileType::isFullColor(type)) {
       areFullcolor = false;
       break;
@@ -1155,11 +1265,9 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
     if (clickedFile != TFilePath() && clickedFile.getType() == "tnz")
       title = tr("Load As Sub-xsheet");
     else
-      title         = tr("Load");
-    QAction *action = new QAction(title, menu);
-    ret             = ret &&
-          connect(action, SIGNAL(triggered()), this, SLOT(loadResources()));
-    menu->addAction(action);
+      title = tr("Load");
+    QAction *action = menu->addAction(QIcon(createQIcon("import")), title);
+    connect(action, &QAction::triggered, this, &FileBrowser::loadResources);
     menu->addSeparator();
   }
 
@@ -1179,15 +1287,19 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
     menu->addAction(cm->getAction(MI_AddToBatchCleanupList));
   }
 
-  for (i = 0; i < files.size(); i++)
-    if (!TFileType::isViewable(TFileType::getInfo(files[i]))) break;
-  if (i == files.size()) {
+  int i;
+  for (i = 0; i < (int)files.size(); ++i)
+    if (!TFileType::isViewable(TFileType::getInfo(files[i])) &&
+        files[i].getType() != "tpl")
+      break;
+  if (i == (int)files.size()) {
     std::string type = files[0].getType();
-    for (j = 0; j < files.size(); j++)
+    int j;
+    for (j = 0; j < (int)files.size(); ++j)
       if (isOldLevelType(files[j])) break;
-    if (j == files.size()) menu->addAction(cm->getAction(MI_ViewFile));
+    if (j == (int)files.size()) menu->addAction(cm->getAction(MI_ViewFile));
 
-    for (j = 0; j < files.size(); j++) {
+    for (j = 0; j < (int)files.size(); ++j) {
       if ((files[0].getType() == "pli" && files[j].getType() != "pli") ||
           (files[0].getType() != "pli" && files[j].getType() == "pli"))
         break;
@@ -1195,17 +1307,20 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
                (!isOldLevelType(files[0]) && isOldLevelType(files[j])))
         break;
     }
-    if (j == files.size()) {
+    if (j == (int)files.size()) {
       menu->addAction(cm->getAction(MI_ConvertFiles));
       // iwsw commented out temporarily
       // menu->addAction(cm->getAction(MI_ToonShadedImageToTLV));
     }
+    if (areFullcolor) menu->addAction(cm->getAction(MI_SeparateColors));
+
     if (!areFullcolor) menu->addSeparator();
   }
   if (files.size() == 1 && files[0].getType() != "tnz") {
-    QAction *action = new QAction(tr("Rename"), menu);
-    ret             = ret && connect(action, SIGNAL(triggered()), this,
-                         SLOT(renameAsToonzLevel()));
+    QAction *action =
+        menu->addAction(QIcon(createQIcon("rename")), tr("Rename"));
+    connect(action, &QAction::triggered, this,
+            &FileBrowser::renameAsToonzLevel);
     menu->addAction(action);
   }
 #ifdef LEVO
@@ -1218,14 +1333,14 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
        files[1].getType() == "png" || files[1].getType() == "TIF" ||
        files[1].getType() == "TIFF" || files[1].getType() == "PNG")) {
     QAction *action = new QAction(tr("Convert to Painted TLV"), menu);
-    ret             = ret && connect(action, SIGNAL(triggered()), this,
-                         SLOT(convertToPaintedTlv()));
+    connect(action, &QAction::triggered, this,
+            &FileBrowser::convertToPaintedTlv);
     menu->addAction(action);
   }
   if (areFullcolor) {
     QAction *action = new QAction(tr("Convert to Unpainted TLV"), menu);
-    ret             = ret && connect(action, SIGNAL(triggered()), this,
-                         SLOT(convertToUnpaintedTlv()));
+    connect(action, &QAction::triggered, this,
+            &FileBrowser::convertToUnpaintedTlv);
     menu->addAction(action);
     menu->addSeparator();
   }
@@ -1242,58 +1357,58 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
       m_folderTreeView->getCurrentNode());
   if (node) {
     // Check Version Control Status
-    DvItemListModel::Status status =
-        (DvItemListModel::Status)m_itemViewer->getModel()
+    DvItemListModel::Status status = DvItemListModel::Status(
+        m_itemViewer->getModel()
             ->getItemData(index, DvItemListModel::VersionControlStatus)
-            .toInt();
+            .toInt());
 
     // Remove the added actions
     if (status == DvItemListModel::VC_Missing) menu->clear();
 
-    QMenu *vcMenu = new QMenu(tr("Version Control"), parent);
-    QAction *action;
+    auto vcMenu     = std::make_unique<QMenu>(tr("Version Control"), parent);
+    QAction *action = nullptr;
 
     if (status == DvItemListModel::VC_ReadOnly ||
         (status == DvItemListModel::VC_ToUpdate && files.size() == 1)) {
       if (status == DvItemListModel::VC_ReadOnly) {
         action = vcMenu->addAction(tr("Edit"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(editVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::editVersionControl);
 
         TFilePath path       = files.at(0);
         std::string fileType = path.getType();
         if (fileType == "tlv" || fileType == "pli" || path.getDots() == "..") {
           action = vcMenu->addAction(tr("Edit Frame Range..."));
-          ret    = ret && connect(action, SIGNAL(triggered()), this,
-                               SLOT(editFrameRangeVersionControl()));
+          connect(action, &QAction::triggered, this,
+                  &FileBrowser::editFrameRangeVersionControl);
         }
       } else {
         action = vcMenu->addAction(tr("Edit"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(updateAndEditVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::updateAndEditVersionControl);
       }
     }
 
     if (status == DvItemListModel::VC_Modified) {
       action = vcMenu->addAction(tr("Put..."));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(putVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::putVersionControl);
 
       action = vcMenu->addAction(tr("Revert"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(revertVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::revertVersionControl);
     }
 
     if (status == DvItemListModel::VC_ReadOnly ||
         status == DvItemListModel::VC_ToUpdate) {
       action = vcMenu->addAction(tr("Get"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(getVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::getVersionControl);
 
       if (status == DvItemListModel::VC_ReadOnly) {
         action = vcMenu->addAction(tr("Delete"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(deleteVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::deleteVersionControl);
       }
 
       vcMenu->addSeparator();
@@ -1302,101 +1417,104 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
         action         = vcMenu->addAction(tr("Get Revision..."));
         TFilePath path = files.at(0);
         if (path.getDots() == "..")
-          ret = ret && connect(action, SIGNAL(triggered()), this,
-                               SLOT(getRevisionVersionControl()));
+          connect(action, &QAction::triggered, this,
+                  &FileBrowser::getRevisionVersionControl);
         else
-          ret = ret && connect(action, SIGNAL(triggered()), this,
-                               SLOT(getRevisionHistory()));
+          connect(action, &QAction::triggered, this,
+                  &FileBrowser::getRevisionHistory);
       } else if (files.size() > 1) {
         action = vcMenu->addAction("Get Revision...");
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(getRevisionVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::getRevisionVersionControl);
       }
     }
 
     if (status == DvItemListModel::VC_Edited) {
       action = vcMenu->addAction(tr("Unlock"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(unlockVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::unlockVersionControl);
     }
 
     if (status == DvItemListModel::VC_Unversioned) {
       action = vcMenu->addAction(tr("Put..."));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(putVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::putVersionControl);
     }
 
     if (status == DvItemListModel::VC_Locked && files.size() == 1) {
+      action = vcMenu->addAction(tr("Unlock"));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::unlockVersionControl);
+
       action = vcMenu->addAction(tr("Edit Info"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(showLockInformation()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::showLockInformation);
     }
 
     if (status == DvItemListModel::VC_Missing) {
       action = vcMenu->addAction(tr("Get"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(getVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::getVersionControl);
 
       if (files.size() == 1) {
         vcMenu->addSeparator();
         action         = vcMenu->addAction(tr("Revision History..."));
         TFilePath path = files.at(0);
         if (path.getDots() == "..")
-          ret = ret && connect(action, SIGNAL(triggered()), this,
-                               SLOT(getRevisionVersionControl()));
+          connect(action, &QAction::triggered, this,
+                  &FileBrowser::getRevisionVersionControl);
         else
-          ret = ret && connect(action, SIGNAL(triggered()), this,
-                               SLOT(getRevisionHistory()));
+          connect(action, &QAction::triggered, this,
+                  &FileBrowser::getRevisionHistory);
       }
     }
 
     if (status == DvItemListModel::VC_PartialLocked) {
       action = vcMenu->addAction(tr("Get"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(getVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::getVersionControl);
       if (files.size() == 1) {
         action = vcMenu->addAction(tr("Edit Frame Range..."));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(editFrameRangeVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::editFrameRangeVersionControl);
 
         action = vcMenu->addAction(tr("Edit Info"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(showFrameRangeLockInfo()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::showFrameRangeLockInfo);
       }
-
     } else if (status == DvItemListModel::VC_PartialEdited) {
       action = vcMenu->addAction(tr("Get"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(getVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::getVersionControl);
 
       if (files.size() == 1) {
         action = vcMenu->addAction(tr("Unlock Frame Range"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(unlockFrameRangeVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::unlockFrameRangeVersionControl);
 
         action = vcMenu->addAction(tr("Edit Info"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(showFrameRangeLockInfo()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::showFrameRangeLockInfo);
       }
     } else if (status == DvItemListModel::VC_PartialModified) {
       action = vcMenu->addAction(tr("Get"));
-      ret    = ret && connect(action, SIGNAL(triggered()), this,
-                           SLOT(getVersionControl()));
+      connect(action, &QAction::triggered, this,
+              &FileBrowser::getVersionControl);
 
       if (files.size() == 1) {
         action = vcMenu->addAction(tr("Put..."));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(putFrameRangeVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::putFrameRangeVersionControl);
 
         action = vcMenu->addAction(tr("Revert"));
-        ret    = ret && connect(action, SIGNAL(triggered()), this,
-                             SLOT(revertFrameRangeVersionControl()));
+        connect(action, &QAction::triggered, this,
+                &FileBrowser::revertFrameRangeVersionControl);
       }
     }
 
     if (!vcMenu->isEmpty()) {
       menu->addSeparator();
-      menu->addMenu(vcMenu);
+      menu->addMenu(vcMenu.release());  // transfer ownership to menu
     }
   }
 
@@ -1405,9 +1523,7 @@ QMenu *FileBrowser::getContextMenu(QWidget *parent, int index) {
     menu->addAction(cm->getAction(MI_RefreshTree));
   }
 
-  assert(ret);
-
-  return menu;
+  return menu.release();
 }
 
 //-----------------------------------------------------------------------------
@@ -1424,10 +1540,10 @@ void FileBrowser::startDragDrop() {
   if (files.empty()) return;
 
   QList<QUrl> urls;
-  for (int i = 0; i < (int)files.size(); i++) {
-    if (TSystem::doesExistFileOrLevel(files[i]))
-      urls.append(QUrl::fromLocalFile(
-          QString::fromStdWString(files[i].getWideString())));
+  for (const TFilePath &f : files) {
+    if (TSystem::doesExistFileOrLevel(f))
+      urls.append(
+          QUrl::fromLocalFile(QString::fromStdWString(f.getWideString())));
   }
   if (urls.isEmpty()) return;
 
@@ -1440,13 +1556,14 @@ void FileBrowser::startDragDrop() {
       scalePixmapKeepingAspectRatio(icon, iconSize, Qt::transparent);
   if (!dropThumbnail.isNull()) drag->setPixmap(dropThumbnail);
   drag->setMimeData(mimeData);
-  Qt::DropAction dropAction = drag->exec(Qt::CopyAction);
+
+  drag->exec(Qt::CopyAction);
 }
 
 //-----------------------------------------------------------------------------
 
-bool FileBrowser::dropMimeData(QTreeWidgetItem *parent, int index,
-                               const QMimeData *data, Qt::DropAction action) {
+bool FileBrowser::dropMimeData(QTreeWidgetItem *, int, const QMimeData *,
+                               Qt::DropAction) {
   return false;
 }
 
@@ -1471,20 +1588,18 @@ void FileBrowser::onTreeFolderChanged() {
 
 //-----------------------------------------------------------------------------
 
-void FileBrowser::changeFolder(const QModelIndex &index) {}
+void FileBrowser::changeFolder(const QModelIndex &) {}
 
 //-----------------------------------------------------------------------------
 
-void FileBrowser::onDataChanged(const QModelIndex &topLeft,
-                                const QModelIndex &bottomRight) {
+void FileBrowser::onDataChanged(const QModelIndex &, const QModelIndex &) {
   onTreeFolderChanged();
 }
 
 //-----------------------------------------------------------------------------
 
 bool FileBrowser::acceptDrop(const QMimeData *data) const {
-  // se il browser non sta visualizzando un folder standard non posso accettare
-  // nessun drop
+  // if the browser is not displaying a standard folder, cannot accept any drop
   if (getFolder() == TFilePath()) return false;
 
   if (data->hasFormat("application/vnd.toonz.levels") ||
@@ -1499,8 +1614,7 @@ bool FileBrowser::acceptDrop(const QMimeData *data) const {
 //-----------------------------------------------------------------------------
 
 bool FileBrowser::drop(const QMimeData *mimeData) {
-  // se il browser non sta visualizzando un folder standard non posso accettare
-  // nessun drop
+  // if the browser is not displaying a standard folder, cannot accept any drop
   TFilePath folderPath = getFolder();
   if (folderPath == TFilePath()) return false;
 
@@ -1508,8 +1622,7 @@ bool FileBrowser::drop(const QMimeData *mimeData) {
     const CastItems *items = dynamic_cast<const CastItems *>(mimeData);
     if (!items) return false;
 
-    int i;
-    for (i = 0; i < items->getItemCount(); i++) {
+    for (int i = 0; i < items->getItemCount(); ++i) {
       CastItem *item = items->getItem(i);
       if (TXshSimpleLevel *sl = item->getSimpleLevel()) {
         TFilePath levelPath = sl->getPath().withParentDir(getFolder());
@@ -1529,7 +1642,7 @@ bool FileBrowser::drop(const QMimeData *mimeData) {
       QString sceneName =
           QInputDialog::getText(this, tr("Save Scene"), tr("Scene name:"),
                                 QLineEdit::Normal, QString(), &ok);
-      if (!ok || sceneName == "") return false;
+      if (!ok || sceneName.isEmpty()) return false;
       scenePath = folderPath + sceneName.toStdWString();
     } else
       scenePath = folderPath + scene->getSceneName();
@@ -1545,16 +1658,16 @@ bool FileBrowser::drop(const QMimeData *mimeData) {
     folderPath +=
         TFilePath(levelName + ::to_wstring(sl->getPath().getDottedType()));
     if (TSystem::doesExistFileOrLevel(folderPath)) {
-      QString question = "Level " + toQString(folderPath) +
-                         " already exists\nDo you want to duplicate it?";
-      int ret = DVGui::MsgBox(question, QObject::tr("Duplicate"),
-                              QObject::tr("Don't Duplicate"), 0);
+      QString question =
+          tr("Level %1 already exists\nDo you want to duplicate it?")
+              .arg(toQString(folderPath));
+      int ret =
+          DVGui::MsgBox(question, tr("Duplicate"), tr("Don't Duplicate"), 0);
       if (ret == 2 || ret == 0) return false;
       TFilePath path = folderPath;
       NameBuilder *nameBuilder =
           NameBuilder::getBuilder(::to_wstring(path.getName()));
-      do
-        levelName = nameBuilder->getNext();
+      do levelName = nameBuilder->getNext();
       while (TSystem::doesExistFileOrLevel(path.withName(levelName)));
       folderPath = path.withName(levelName);
     }
@@ -1567,7 +1680,7 @@ bool FileBrowser::drop(const QMimeData *mimeData) {
     newSl->setPalette(sl->getPalette());
     newSl->setScene(sl->getScene());
     std::set<TFrameId> frames = s->getSelectedFids();
-    for (auto const &fid : frames) {
+    for (const TFrameId &fid : frames) {
       newSl->setFrame(fid, sl->getFrame(fid, false));
     }
 
@@ -1575,8 +1688,7 @@ bool FileBrowser::drop(const QMimeData *mimeData) {
     refreshFolder(folderPath.getParentDir());
     return true;
   } else if (mimeData->hasUrls()) {
-    int count = 0;
-    foreach (QUrl url, mimeData->urls()) {
+    for (const QUrl &url : mimeData->urls()) {
       TFilePath srcFp(url.toLocalFile().toStdWString());
       TFilePath dstFp = srcFp.withParentDir(folderPath);
       if (dstFp != srcFp) {
@@ -1601,13 +1713,61 @@ void FileBrowser::loadResources() {
 
   std::vector<TFilePath> filePaths;
   fs->getSelectedFiles(filePaths);
-
   if (filePaths.empty()) return;
 
   IoCmd::LoadResourceArguments args;
   args.resourceDatas.assign(filePaths.begin(), filePaths.end());
-
   IoCmd::loadResources(args);
+}
+
+//-----------------------------------------------------------------------------
+
+RenameAsToonzPopup::RenameAsToonzPopup(const QString &name, int frames,
+                                       bool isFolder)
+    : Dialog(TApp::instance()->getMainWindow(), true, true, "RenameAsToonz") {
+  setWindowTitle(tr("Rename"));
+
+  beginHLayout();
+
+  QLabel *lbl;
+  if (frames == -1) {
+    if (isFolder)
+      lbl = new QLabel(tr("Renaming Folder ") + name, this);
+    else
+      lbl = new QLabel(tr("Renaming File ") + name, this);
+  } else
+    lbl = new QLabel(tr("Creating an animation level of %1 frames").arg(frames),
+                     this);
+  lbl->setFixedHeight(20);
+  lbl->setObjectName("TitleTxtLabel");
+
+  m_name = new LineEdit(frames == -1 ? QString() : name, this);
+  m_name->setFixedHeight(20);
+
+  m_overwrite = new QCheckBox(tr("Delete Original Files"), this);
+  m_overwrite->setFixedHeight(20);
+
+  QFormLayout *formLayout  = new QFormLayout(this);
+  QHBoxLayout *labelLayout = new QHBoxLayout;
+  labelLayout->addStretch();
+  labelLayout->addWidget(lbl);
+  labelLayout->addStretch();
+
+  formLayout->addRow(labelLayout);
+  formLayout->addRow((isFolder) ? tr("Folder Name:") : tr("Level Name:"),
+                     m_name);
+  if (!isFolder) formLayout->addRow(m_overwrite);
+
+  addLayout(formLayout);
+  endHLayout();
+
+  m_okBtn = new QPushButton(tr("Rename"), this);
+  m_okBtn->setDefault(true);
+  m_cancelBtn = new QPushButton(tr("Cancel"), this);
+
+  connect(m_okBtn, &QPushButton::clicked, this, &RenameAsToonzPopup::onOk);
+  connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+  addButtonBarWidget(m_okBtn, m_cancelBtn);
 }
 
 //-----------------------------------------------------------------------------
@@ -1619,61 +1779,17 @@ void RenameAsToonzPopup::onOk() {
            "characters:(new line)  \\ / : * ? \"  |"));
     return;
   }
+  if (isReservedFileName_message(m_name->text())) return;
   accept();
 }
 
-RenameAsToonzPopup::RenameAsToonzPopup(const QString name, int frames)
-    : Dialog(TApp::instance()->getMainWindow(), true, true, "RenameAsToonz") {
-  setWindowTitle(QString(tr("Rename")));
-
-  beginHLayout();
-
-  QLabel *lbl;
-  if (frames == -1)
-    lbl = new QLabel(QString(tr("Renaming File ")) + name);
-  else
-    lbl = new QLabel(
-        QString(tr("Creating an animation level of %1 frames").arg(frames)));
-  lbl->setFixedHeight(20);
-  lbl->setObjectName("TitleTxtLabel");
-
-  m_name = new LineEdit(frames == -1 ? "" : name);
-  m_name->setFixedHeight(20);
-  // connect(m_name, SIGNAL(editingFinished()), SLOT(onNameChanged()));
-  // addWidget(tr("Level Name:"),m_name);
-
-  m_overwrite = new QCheckBox(tr("Delete Original Files"));
-  m_overwrite->setFixedHeight(20);
-  // addWidget(m_overwrite, false);
-
-  QFormLayout *formLayout = new QFormLayout;
-
-  QHBoxLayout *labelLayout = new QHBoxLayout;
-  labelLayout->addStretch();
-  labelLayout->addWidget(lbl);
-  labelLayout->addStretch();
-
-  formLayout->addRow(labelLayout);
-  formLayout->addRow(tr("Level Name:"), m_name);
-  formLayout->addRow(m_overwrite);
-
-  addLayout(formLayout);
-
-  endHLayout();
-
-  m_okBtn = new QPushButton(tr("Rename"), this);
-  m_okBtn->setDefault(true);
-  m_cancelBtn = new QPushButton(tr("Cancel"), this);
-  connect(m_okBtn, SIGNAL(clicked()), this, SLOT(onOk()));
-  connect(m_cancelBtn, SIGNAL(clicked()), this, SLOT(reject()));
-  addButtonBarWidget(m_okBtn, m_cancelBtn);
-}
+//-----------------------------------------------------------------------------
 
 namespace {
 
 bool parsePathName(const QString &fullpath, QString &parentPath, QString &name,
                    QString &format) {
-  int index              = fullpath.lastIndexOf('\\');
+  int index = fullpath.lastIndexOf('\\');
   if (index == -1) index = fullpath.lastIndexOf('/');
 
   QString filename;
@@ -1691,12 +1807,12 @@ bool parsePathName(const QString &fullpath, QString &parentPath, QString &name,
   if (index <= 0) return false;
 
   format = filename.right(filename.size() - index - 1);
-  if (format == "") return false;
+  if (format.isEmpty()) return false;
 
-  index--;
+  --index;
   if (!filename.at(index).isDigit()) return false;
 
-  while (index >= 0 && filename.at(index).isDigit()) index--;
+  while (index >= 0 && filename.at(index).isDigit()) --index;
 
   if (index < 0) return false;
 
@@ -1709,16 +1825,14 @@ bool parsePathName(const QString &fullpath, QString &parentPath, QString &name,
 
 void getLevelFiles(const QString &parentPath, const QString &name,
                    const QString &format, QStringList &pathIn) {
-  QString dummy, dummy1, filter = "*." + format;
+  QString filter = "*." + format;
   QDir dir(parentPath, filter);
   QStringList list = dir.entryList();
 
-  for (int i = 0; i < list.size(); i++) {
-    QString item = list.at(i);
-    QString itemName;
+  for (const QString &item : list) {
+    QString dummy, dummy1, itemName;
     if (!parsePathName(item, dummy, itemName, dummy1) || name != itemName)
       continue;
-
     pathIn.push_back(item);
   }
 }
@@ -1728,85 +1842,79 @@ void getLevelFiles(const QString &parentPath, const QString &name,
 QString getFrame(const QString &filename) {
   int index = filename.lastIndexOf('.');
 
-  if (index <= 0) return "";
+  if (index <= 0) return QString();
 
-  index--;
-  if (!filename.at(index).isDigit()) return "";
+  --index;
+  if (!filename.at(index).isDigit()) return QString();
 
-  int to, from;
-  to = from = index;
-  while (from >= 0 && filename.at(from).isDigit()) from--;
+  int to = index, from = index;
+  while (from >= 0 && filename.at(from).isDigit()) --from;
 
-  if (from < 0) return "";
+  if (from < 0) return QString();
 
-  char padStr[5];
-  padStr[4] = '\0';
-
-  int i, frame = 0;
-
+  char padStr[5] = {0};
   QString number = filename.mid(from + 1, to - from);
-  for (i = 0; i < 4 - number.size(); i++) padStr[i] = '0';
-  for (i = 0; i < number.size(); i++)
-#if QT_VERSION >= 0x050500
+  for (int i = 0; i < 4 - number.size(); ++i) padStr[i] = '0';
+  for (int i = 0; i < number.size(); ++i)
     padStr[4 - number.size() + i] = number.at(i).toLatin1();
-#else
-    padStr[4 - number.size() + i] = number.at(i).toAscii();
-#endif
   return QString(padStr);
 }
 
-//------------------------------------------------------------------
-
 //-----------------------------------------------------------
 
-void renameSingleFileOrToonzLevel(const QString &fullpath) {
+TFilePath renameSingleFileOrToonzLevel(const QString &fullpath) {
   TFilePath fpin(fullpath.toStdString());
 
   RenameAsToonzPopup popup(
       QString::fromStdWString(fpin.withoutParentDir().getWideString()));
-  if (popup.exec() != QDialog::Accepted) return;
+  if (popup.exec() != QDialog::Accepted) return TFilePath();
 
   std::string name = popup.getName().toStdString();
 
   if (name == fpin.getName()) {
-    DVGui::error(QString(
+    DVGui::error(
         QObject::tr("The specified name is already assigned to the %1 file.")
-            .arg(fullpath)));
-    return;
+            .arg(fullpath));
+    return TFilePath();
   }
 
-  if (popup.doOverwrite())
-    TSystem::renameFileOrLevel(fpin.withName(name), fpin, true);
-  else
-    TSystem::copyFileOrLevel(fpin.withName(name), fpin);
+  TFilePath dst = fpin.withName(name);
+  if (popup.doOverwrite()) {
+    TSystem::renameFileOrLevel(dst, fpin, true);
+    return dst;
+  }
+  if (TSystem::doesExistFileOrLevel(dst)) {
+    DVGui::error(
+        QObject::tr("The specified name is already assigned to the %1 file.")
+            .arg(dst.getQString()));
+    return TFilePath();
+  }
+  TSystem::copyFileOrLevel(dst, fpin);
+  return TFilePath();
 }
 
 //----------------------------------------------------------
 
-void doRenameAsToonzLevel(const QString &fullpath) {
+TFilePath doRenameAsToonzLevel(const QString &fullpath) {
   QString parentPath, name, format;
 
-  if (!parsePathName(fullpath, parentPath, name, format)) {
-    renameSingleFileOrToonzLevel(fullpath);
-    return;
-  }
+  if (!parsePathName(fullpath, parentPath, name, format))
+    return renameSingleFileOrToonzLevel(fullpath);
 
   QStringList pathIn;
-
   getLevelFiles(parentPath, name, format, pathIn);
 
-  if (pathIn.empty()) return;
+  if (pathIn.empty()) return TFilePath();
 
   while (name.endsWith('_') || name.endsWith('.') || name.endsWith(' '))
     name.chop(1);
 
   RenameAsToonzPopup popup(name, pathIn.size());
-  if (popup.exec() != QDialog::Accepted) return;
+  if (popup.exec() != QDialog::Accepted) return TFilePath();
 
   name = popup.getName();
 
   QString levelOutStr = parentPath + "/" + name + ".." + format;
-
   TFilePath levelOut(levelOutStr.toStdWString());
   if (TSystem::doesExistFileOrLevel(levelOut)) {
     QApplication::restoreOverrideCursor();
@@ -1815,31 +1923,32 @@ void doRenameAsToonzLevel(const QString &fullpath) {
             .arg(toQString(levelOut)),
         QObject::tr("Yes"), QObject::tr("No"), 1);
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    if (ret == 2 || ret == 0) return;
+    if (ret == 2 || ret == 0) return TFilePath();
     TSystem::removeFileOrLevel(levelOut);
   }
 
-  int i;
-  for (i = 0; i < pathIn.size(); i++) {
-    QString padStr = getFrame(pathIn[i]);
-    if (padStr == "") continue;
+  const bool overwrite = popup.doOverwrite();
+  for (const QString &fname : pathIn) {
+    QString padStr = getFrame(fname);
+    if (padStr.isEmpty()) continue;
     QString pathOut = parentPath + "/" + name + "." + padStr + "." + format;
 
-    if (popup.doOverwrite()) {
-      if (!QFile::rename(parentPath + "/" + pathIn[i], pathOut)) {
-        QString tmp(parentPath + "/" + pathIn[i]);
-        DVGui::error(QString(
-            QObject::tr("It is not possible to rename the %1 file.").arg(tmp)));
-        return;
+    if (overwrite) {
+      if (!QFile::rename(parentPath + "/" + fname, pathOut)) {
+        QString tmp(parentPath + "/" + fname);
+        DVGui::error(
+            QObject::tr("It is not possible to rename the %1 file.").arg(tmp));
+        return TFilePath();
       }
-    } else if (!QFile::copy(parentPath + "/" + pathIn[i], pathOut)) {
-      QString tmp(parentPath + "/" + pathIn[i]);
-      DVGui::error(QString(
-          QObject::tr("It is not possible to copy the %1 file.").arg(tmp)));
-
-      return;
+    } else if (!QFile::copy(parentPath + "/" + fname, pathOut)) {
+      QString tmp(parentPath + "/" + fname);
+      DVGui::error(
+          QObject::tr("It is not possible to copy the %1 file.").arg(tmp));
+      return TFilePath();
     }
   }
+  if (!overwrite) return TFilePath();
+  return levelOut;
 }
 
 }  // namespace
@@ -1854,11 +1963,47 @@ void FileBrowser::renameAsToonzLevel() {
   fs->getSelectedFiles(filePaths);
   if (filePaths.size() != 1) return;
 
-  doRenameAsToonzLevel(QString::fromStdWString(filePaths[0].getWideString()));
+  TFilePath renamedTo = doRenameAsToonzLevel(
+      QString::fromStdWString(filePaths[0].getWideString()));
+  if (!renamedTo.isEmpty()) replacePersistedPath(filePaths[0], renamedTo);
 
   QApplication::restoreOverrideCursor();
 
   FileBrowser::refreshFolder(filePaths[0].getParentDir());
+}
+
+//-------------------------------------------------------------------------------
+
+void FileBrowser::renameFolder() {
+  std::vector<TFilePath> filePaths;
+  FileSelection *fs =
+      dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
+  if (!fs) return;
+  fs->getSelectedFiles(filePaths);
+  if (filePaths.size() != 1) return;
+
+  TFilePath srcPath = filePaths[0];
+
+  RenameAsToonzPopup popup(srcPath.withoutParentDir().getQString(), -1, true);
+  if (popup.exec() != QDialog::Accepted) return;
+  std::string name = popup.getName().toStdString();
+  if (name == srcPath.getName()) {
+    DVGui::error(
+        QObject::tr("The specified name is already assigned to the folder."));
+    return;
+  }
+
+  TFilePath dstPath = srcPath.getParentDir() + TFilePath(popup.getName());
+
+  try {
+    TSystem::renameFile(dstPath, srcPath);
+  } catch (...) {
+    return;
+  }
+
+  replacePersistedPath(srcPath, dstPath);
+  QApplication::restoreOverrideCursor();
+  refreshFolder(srcPath.getParentDir());
 }
 
 #ifdef LEVO
@@ -2039,21 +2184,27 @@ void FileBrowser::convertToPaintedTlv() {
 //-----------------------------------------------------------------------------
 
 void FileBrowser::onSelectedItems(const std::set<int> &indexes) {
-  if (indexes.empty()) return;
-
   std::set<TFilePath> filePaths;
-  std::set<int>::const_iterator it;
-
-  // pass the frameId list for reuse
   std::list<std::vector<TFrameId>> frameIDs;
 
-  for (it = indexes.begin(); it != indexes.end(); ++it) {
-    filePaths.insert(m_items[*it].m_path);
-    frameIDs.insert(frameIDs.begin(), m_items[*it].m_frameIds);
+  if (indexes.empty()) {
+    m_selectionByFolder.erase(selectionPlace());
+    emit filePathsSelected(filePaths, frameIDs);
+    return;
   }
 
-  // reuse the list of TFrameId in order to skip loadInfo() when loading the
-  // level with sequencial frames.
+  size_t itemsSize = m_items.size();
+  std::vector<TFilePath> paths;
+  paths.reserve(indexes.size());
+  for (int idx : indexes) {
+    if (idx < 0 || static_cast<size_t>(idx) >= itemsSize) continue;
+
+    filePaths.insert(m_items[idx].m_path);
+    frameIDs.push_back(m_items[idx].m_frameIds);
+    paths.push_back(m_items[idx].m_path);
+  }
+  if (!paths.empty()) m_selectionByFolder[selectionPlace()] = std::move(paths);
+
   emit filePathsSelected(filePaths, frameIDs);
 }
 
@@ -2061,12 +2212,13 @@ void FileBrowser::onSelectedItems(const std::set<int> &indexes) {
 
 void FileBrowser::onClickedItem(int index) {
   if (0 <= index && index < (int)m_items.size()) {
-    // if the folder is clicked, then move the current folder
     TFilePath fp = m_items[index].m_path;
     if (m_items[index].m_isFolder) {
-      setFolder(fp, true);
-      QModelIndex index = m_folderTreeView->currentIndex();
-      if (index.isValid()) m_folderTreeView->scrollTo(index);
+      if (!Preferences::instance()->isFileBrowserFolderDoubleClick()) {
+        setFolder(fp, true);
+        QModelIndex idx = m_folderTreeView->currentIndex();
+        if (idx.isValid()) m_folderTreeView->scrollTo(idx);
+      }
     } else
       emit filePathClicked(fp);
   }
@@ -2074,14 +2226,35 @@ void FileBrowser::onClickedItem(int index) {
 
 //-----------------------------------------------------------------------------
 
+void FileBrowser::onDoubleClickedItem(int index) {
+  // TODO: Avoid duplicate code with onClickedItem().
+  if (0 <= index && index < (int)m_items.size()) {
+    TFilePath fp = m_items[index].m_path;
+    if (m_items[index].m_isFolder) {
+      setFolder(fp, true);
+      QModelIndex idx = m_folderTreeView->currentIndex();
+      if (idx.isValid()) m_folderTreeView->scrollTo(idx);
+    } else
+      emit filePathDoubleClicked(fp);
+  }
+}
+
+//-----------------------------------------------------------------------------
+
 void FileBrowser::refreshFolder(const TFilePath &folderPath) {
-  std::set<FileBrowser *>::iterator it;
-  for (it = activeBrowsers.begin(); it != activeBrowsers.end(); ++it) {
-    FileBrowser *browser = *it;
+  for (FileBrowser *browser : activeBrowsers) {
     DvDirModel::instance()->refreshFolder(folderPath);
     if (browser->getFolder() == folderPath) {
       browser->setFolder(folderPath, false, true);
     }
+  }
+}
+
+//-----------------------------------------------------------------------------
+
+void FileBrowser::updateItemViewerPanel() {
+  for (FileBrowser *browser : activeBrowsers) {
+    browser->m_itemViewer->getPanel()->update();
   }
 }
 
@@ -2094,16 +2267,14 @@ void FileBrowser::getExpandedFolders(DvDirModelNode *node,
   if (!m_folderTreeView->isExpanded(newIndex)) return;
   expandedNodes.push_back(node);
 
-  int i = 0;
-  for (i = 0; i < node->getChildCount(); i++)
+  for (int i = 0; i < node->getChildCount(); ++i)
     getExpandedFolders(node->getChild(i), expandedNodes);
 }
 
 //-----------------------------------------------------------------------------
 
 void FileBrowser::refresh() {
-  TFilePath originalFolder(
-      m_folder);  // setFolder is invoked by Qt throughout the following...
+  TFilePath originalFolder(m_folder);
 
   int dx                   = m_folderTreeView->verticalScrollBar()->value();
   DvDirModelNode *rootNode = DvDirModel::instance()->getNode(QModelIndex());
@@ -2117,12 +2288,10 @@ void FileBrowser::refresh() {
   m_folderTreeView->setRefreshVersionControlEnabled(vcEnabled);
 
   QList<DvDirModelNode *> expandedNodes;
-  int i;
-  for (i = 0; i < rootNode->getChildCount(); i++)
+  for (int i = 0; i < rootNode->getChildCount(); ++i)
     getExpandedFolders(rootNode->getChild(i), expandedNodes);
 
-  for (i = 0; i < expandedNodes.size(); i++) {
-    DvDirModelNode *node = expandedNodes[i];
+  for (DvDirModelNode *node : expandedNodes) {
     if (!node || !node->hasChildren()) continue;
     QModelIndex ind = DvDirModel::instance()->getIndexByNode(node);
     if (!ind.isValid()) continue;
@@ -2137,7 +2306,14 @@ void FileBrowser::refresh() {
 
 void FileBrowser::folderUp() {
   QModelIndex index = m_folderTreeView->currentIndex();
-  if (!index.isValid() || !index.parent().isValid()) return;
+  if (!index.isValid() || !index.parent().isValid()) {
+    // cannot go up tree view, so try going to parent directory
+    TFilePath parentFp = m_folder.getParentDir();
+    if (parentFp != TFilePath("") && parentFp != m_folder) {
+      setFolder(parentFp, true);
+    }
+    return;
+  }
   m_folderTreeView->setCurrentIndex(index.parent());
   m_folderTreeView->scrollTo(index.parent());
 }
@@ -2157,7 +2333,6 @@ void FileBrowser::newFolder() {
 
   try {
     TSystem::mkDir(folderPath);
-
   } catch (...) {
     DVGui::error(tr("It is not possible to create the %1 folder.")
                      .arg(toQString(folderPath)));
@@ -2176,45 +2351,26 @@ void FileBrowser::newFolder() {
   if (newFolderIndex.isValid()) {
     m_folderTreeView->setCurrentIndex(newFolderIndex);
     m_folderTreeView->scrollTo(newFolderIndex);
-    m_folderTreeView->QAbstractItemView::edit(newFolderIndex);
+    m_folderTreeView->QTreeView::edit(newFolderIndex);
   }
-}
-
-//-----------------------------------------------------------------------------
-
-void FileBrowser::previewScreenSaver() {
-  std::vector<TFilePath> files;
-  FileSelection *fs =
-      dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
-  if (!fs) return;
-  fs->getSelectedFiles(files);
-  if (files.size() != 1 || files[0].getType() != "scr") return;
-
-  QDesktopServices::openUrl(QUrl(toQString(files[0])));
-}
-
-//-----------------------------------------------------------------------------
-
-void FileBrowser::installScreenSaver() {
-  std::vector<TFilePath> files;
-  FileSelection *fs =
-      dynamic_cast<FileSelection *>(m_itemViewer->getPanel()->getSelection());
-  if (!fs) return;
-  fs->getSelectedFiles(files);
-  if (files.size() != 1 || files[0].getType() != "scr") return;
-  ::installScreenSaver(files[0]);
 }
 
 //-----------------------------------------------------------------------------
 
 void FileBrowser::showEvent(QShowEvent *) {
   activeBrowsers.insert(this);
+
+  storePersistedSelection();
+
   // refresh
   if (getFolder() != TFilePath())
     setFolder(getFolder(), false, true);
-  else if (getDayDateString() != "")
+  else if (!getDayDateString().empty())
     setHistoryDay(getDayDateString());
   m_folderTreeView->scrollTo(m_folderTreeView->currentIndex());
+
+  // A room change can clear the selection after the refresh above.
+  QTimer::singleShot(0, this, [this]() { restorePersistedSelection(); });
 
   // Refresh SVN
   DvDirVersionControlNode *vcNode = dynamic_cast<DvDirVersionControlNode *>(
@@ -2225,6 +2381,8 @@ void FileBrowser::showEvent(QShowEvent *) {
 //-----------------------------------------------------------------------------
 
 void FileBrowser::hideEvent(QHideEvent *) {
+  m_holdRestoredReport = false;
+  storePersistedSelection();
   activeBrowsers.erase(this);
   m_itemViewer->getPanel()->getItemViewPlayDelegate()->resetPlayWidget();
 }
@@ -2244,6 +2402,21 @@ void FileBrowser::enableGlobalSelection(bool enabled) {
 
 void FileBrowser::selectNone() { m_itemViewer->selectNone(); }
 
+//-----------------------------------------------------------------------------
+
+void FileBrowser::enableDoubleClickToOpenScenes() {
+  connect(this, &FileBrowser::filePathDoubleClicked, this,
+          &FileBrowser::tryToOpenScene);
+}
+
+//-----------------------------------------------------------------------------
+
+void FileBrowser::tryToOpenScene(const TFilePath &filePath) {
+  if (filePath.getType() == "tnz") {
+    IoCmd::loadScene(filePath);
+  }
+}
+
 //=============================================================================
 // FCData methods
 //-----------------------------------------------------------------------------
@@ -2261,54 +2434,45 @@ FrameCountReader::FrameCountReader() : m_executor() {
 
 //-----------------------------------------------------------------------------
 
-FrameCountReader::~FrameCountReader() {}
+FrameCountReader::~FrameCountReader() = default;
 
 //-----------------------------------------------------------------------------
 
 int FrameCountReader::getFrameCount(const TFilePath &fp) {
   QDateTime modifiedDate =
       QFileInfo(QString::fromStdWString(fp.getWideString())).lastModified();
-  std::map<TFilePath, FCData>::iterator it;
 
   {
-    // Access the static map to find an occurrence of the path.
     QMutexLocker locker(&frameCountMapMutex);
-    it = frameCountMap.find(fp);
+    auto it = frameCountMap.find(fp);
 
     if (it != frameCountMap.end()) {
       if (it->second.m_frameCount > 0 && it->second.m_date == modifiedDate) {
-        // Found an unmodified occurrence with correctly calculated frame count
         return it->second.m_frameCount;
       }
+      if ((modifiedDate == it->second.m_date) &&
+          (it->second.m_underProgress || it->second.m_retryCount < 0)) {
+        return -1;
+      }
     } else {
-      // First time this frame count is calculated - initialize FC data
       frameCountMap[fp] = FCData(modifiedDate);
-      goto calculateTask;
     }
-
-    if ((modifiedDate == it->second.m_date) &&
-        (it->second.m_underProgress || it->second.m_retryCount < 0))
-      return -1;
   }
 
-calculateTask:
-
-  // Now, we have to calculate the frame count; first, create a frame count
-  // calculation task and submit it.
-  FrameCountTask *task = new FrameCountTask(fp, modifiedDate);
-  connect(task, SIGNAL(finished(TThread::RunnableP)), this,
-          SIGNAL(calculatedFrameCount()));
-  connect(task, SIGNAL(exception(TThread::RunnableP)), this,
-          SIGNAL(calculatedFrameCount()));
+  // We have to calculate the frame count; create a task and submit it.
+  auto *task = new FrameCountTask(fp, modifiedDate);
+  connect(task, &FrameCountTask::finished, this,
+          &FrameCountReader::calculatedFrameCount);
+  connect(task, &FrameCountTask::exception, this,
+          &FrameCountReader::calculatedFrameCount);
 
   m_executor.addTask(task);
-
-  return -1;  // FrameCount has not yet been calculated
+  return -1;
 }
 
 //-----------------------------------------------------------------------------
 
-inline void FrameCountReader::stopReading() { m_executor.cancelAll(); }
+void FrameCountReader::stopReading() { m_executor.cancelAll(); }
 
 //=============================================================================
 // FrameCountTask methods
@@ -2317,15 +2481,13 @@ inline void FrameCountReader::stopReading() { m_executor.cancelAll(); }
 FrameCountTask::FrameCountTask(const TFilePath &path,
                                const QDateTime &modifiedDate)
     : m_path(path), m_modifiedDate(modifiedDate), m_started(false) {
-  connect(this, SIGNAL(started(TThread::RunnableP)), this,
-          SLOT(onStarted(TThread::RunnableP)));
-  connect(this, SIGNAL(canceled(TThread::RunnableP)), this,
-          SLOT(onCanceled(TThread::RunnableP)));
+  connect(this, &FrameCountTask::started, this, &FrameCountTask::onStarted);
+  connect(this, &FrameCountTask::canceled, this, &FrameCountTask::onCanceled);
 }
 
 //-----------------------------------------------------------------------------
 
-FrameCountTask::~FrameCountTask() {}
+FrameCountTask::~FrameCountTask() = default;
 
 //-----------------------------------------------------------------------------
 
@@ -2335,8 +2497,7 @@ void FrameCountTask::run() {
 
   QMutexLocker fCMapMutex(&frameCountMapMutex);
 
-  std::map<TFilePath, FCData>::iterator it = frameCountMap.find(m_path);
-
+  auto it = frameCountMap.find(m_path);
   if (it == frameCountMap.end()) return;
 
   // Memorize the found frameCount into the frameCountMap
@@ -2345,8 +2506,7 @@ void FrameCountTask::run() {
     it->second.m_date       = m_modifiedDate;
   } else {
     // Seems that tlv reads sometimes may fail, returning invalid frame counts
-    // (typically 0).
-    // However, if no exception was thrown, we try to recover it
+    // (typically 0). However, if no exception was thrown, we try to recover it
     it->second.m_underProgress = false;
     it->second.m_retryCount--;
   }
@@ -2360,18 +2520,13 @@ QThread::Priority FrameCountTask::runningPriority() {
 
 //-----------------------------------------------------------------------------
 
-// NOTE: onStarted and onCanceled are invoked on the same thread - so m_started
-// operations are serialized, it can be non-thread-guarded.
-void FrameCountTask::onStarted(TThread::RunnableP thisTask) {
-  m_started = true;
-}
+void FrameCountTask::onStarted(TThread::RunnableP) { m_started = true; }
 
 //-----------------------------------------------------------------------------
 
-void FrameCountTask::onCanceled(TThread::RunnableP thisTask) {
+void FrameCountTask::onCanceled(TThread::RunnableP) {
   if (!m_started) {
     QMutexLocker fCMapMutex(&frameCountMapMutex);
-
     frameCountMap.erase(m_path);
   }
 }

@@ -10,6 +10,12 @@
 #include <QAction>
 #include <QFocusEvent>
 #include <QPainter>
+#include <QPushButton>
+#include <QSignalBlocker>
+
+namespace {
+const int NonLinearSliderPrecision = 2;
+}
 
 using namespace DVGui;
 
@@ -59,13 +65,13 @@ void RollerField::getRange(double &minValue, double &maxValue) {
 
 void RollerField::paintEvent(QPaintEvent *e) {
   QPainter p(this);
+  const QColor color = palette().color(QPalette::WindowText);
 
   int w = width();
 
-  drawArrow(p, QPointF(3, 3), QPointF(5, 5), QPointF(5, 1), true, Qt::black,
-            Qt::black);
+  drawArrow(p, QPointF(3, 3), QPointF(5, 5), QPointF(5, 1), true, color, color);
   drawArrow(p, QPointF(w - 4, 3), QPointF(w - 6, 5), QPointF(w - 6, 1), true,
-            Qt::black, Qt::black);
+            color, color);
 
   p.drawLine(QPoint(3, 3), QPoint(w - 4, 3));
 }
@@ -124,7 +130,7 @@ void RollerField::removeValue(bool isDragging) {
 IntLineEdit::IntLineEdit(QWidget *parent, int value, int minValue, int maxValue,
                          int showedDigits)
     : LineEdit(parent), m_showedDigits(showedDigits) {
-  setFixedWidth(54);
+  setFixedWidth(40);
 
   m_validator = new QIntValidator(this);
   setValue(value);
@@ -198,11 +204,25 @@ void IntLineEdit::focusOutEvent(QFocusEvent *e) {
 
 // for fps edit in flip console
 void IntLineEdit::setLineEditBackgroundColor(QColor color) {
-  QString sheet = QString("background-color: rgb(") +
-                  QString::number(color.red()) + QString(",") +
-                  QString::number(color.green()) + QString(",") +
-                  QString::number(color.blue()) + QString(",") +
-                  QString::number(color.alpha()) + QString(");");
+  // Set text color based on luminescence of bg color
+  int value           = 0;
+  double luminescence = ((0.299 * color.red()) + (0.587 * color.green()) +
+                         (0.114 * color.blue())) /
+                        255;
+  if (luminescence > 0.5)
+    value = 0;  // black
+  else
+    value = 255;  // white
+
+  QString sheet =
+      QString("background-color: rgba(") + QString::number(color.red()) +
+      QString(",") + QString::number(color.green()) + QString(",") +
+      QString::number(color.blue()) + QString(",") +
+      QString::number(color.alpha()) +
+      QString(");" +
+              QString("color: rgb(" + QString::number(value) + QString(",") +
+                      QString::number(value) + QString(",") +
+                      QString::number(value) + QString(");")));
   setStyleSheet(sheet);
 }
 
@@ -245,21 +265,25 @@ void IntLineEdit::mouseReleaseEvent(QMouseEvent *e) {
 // IntField
 //-----------------------------------------------------------------------------
 
-IntField::IntField(QWidget *parent, bool isMaxRangeLimited, bool isRollerHide)
+IntField::IntField(QWidget *parent, bool isMaxRangeLimited, bool isRollerHide,
+                   bool isSpinnerHide)
     : QWidget(parent)
+    , m_roller(0)
     , m_lineEdit(0)
     , m_slider(0)
-    , m_roller(0)
-    , m_isMaxRangeLimited(isMaxRangeLimited) {
+    , m_inc(0)
+    , m_dec(0)
+    , m_isMaxRangeLimited(isMaxRangeLimited)
+    , m_isLinearSlider(true) {
   setObjectName("IntField");
   QHBoxLayout *layout = new QHBoxLayout(this);
-  layout->setMargin(0);
+  layout->setContentsMargins(0, 0, 0, 0);
   layout->setSpacing(5);
 
   QWidget *field = new QWidget(this);
   field->setMaximumWidth(43);
   QVBoxLayout *vLayout = new QVBoxLayout(field);
-  vLayout->setMargin(0);
+  vLayout->setContentsMargins(0, 0, 0, 0);
   vLayout->setSpacing(0);
 
   m_lineEdit = new DVGui::IntLineEdit(field);
@@ -276,10 +300,28 @@ IntField::IntField(QWidget *parent, bool isMaxRangeLimited, bool isRollerHide)
 
   layout->addWidget(field);
 
+  m_inc = new QPushButton(QString("+"));
+  m_dec = new QPushButton(QString("-"));
+  m_inc->setFixedSize(QSize(20, 20));
+  m_dec->setFixedSize(QSize(20, 20));
+  ret = ret
+     && connect(m_inc, SIGNAL(clicked()), this, SLOT(onIncClicked()))
+     && connect(m_dec, SIGNAL(clicked()), this, SLOT(onDecClicked()));
+   
+  if (isSpinnerHide) enableSpinner(false);
+  
+  // TODO:
+  // Commonly in OpenToonz spin-buttons has been placed in that order: [+][-]
+  // This seems unusual behavior.
+  // And in this particular case buttons has been placed in another order: [-][+]
+  // We need to know what is better
+  layout->addWidget(m_dec);
+  layout->addWidget(m_inc);
+  
   m_slider = new QSlider(Qt::Horizontal, this);
   ret      = ret && connect(m_slider, SIGNAL(valueChanged(int)), this,
                        SLOT(onSliderChanged(int)));
-  ret = ret && connect(m_slider, SIGNAL(sliderReleased()), this,
+  ret      = ret && connect(m_slider, SIGNAL(sliderReleased()), this,
                        SLOT(onSliderReleased()));
 
   ret = ret && connect(m_lineEdit, SIGNAL(editingFinished()), this,
@@ -309,7 +351,18 @@ void IntField::setRange(int minValue, int maxValue) {
   m_lineEdit->setRange(minValue, m_isMaxRangeLimited
                                      ? maxValue
                                      : (std::numeric_limits<int>::max)());
-  m_slider->setRange(minValue, maxValue);
+  if (m_isLinearSlider)
+    m_slider->setRange(minValue, maxValue);
+  else
+    m_slider->setRange(minValue * pow(10., NonLinearSliderPrecision),
+                       maxValue * pow(10., NonLinearSliderPrecision));
+  m_roller->setRange(minValue, maxValue);
+}
+
+//-----------------------------------------------------------------------------
+
+void IntField::setInputRange(int minValue, int maxValue) {
+  m_lineEdit->setRange(minValue, maxValue);
   m_roller->setRange(minValue, maxValue);
 }
 
@@ -318,7 +371,8 @@ void IntField::setRange(int minValue, int maxValue) {
 void IntField::setValue(int value) {
   if (m_lineEdit->getValue() == value) return;
   m_lineEdit->setValue(value);
-  m_slider->setSliderPosition(value);
+  const QSignalBlocker blocker(m_slider);
+  m_slider->setSliderPosition(value2pos(value));
   m_roller->setValue((double)value);
 }
 
@@ -363,13 +417,74 @@ bool IntField::rollerIsEnabled() { return m_roller->isEnabled(); }
 
 //-----------------------------------------------------------------------------
 
+void IntField::enableSpinner(bool enable) {
+  m_inc->setEnabled(enable);
+  m_dec->setEnabled(enable);
+  if (enable) {
+    m_inc->show();
+    m_dec->show();
+  } else {
+    m_inc->hide();
+    m_dec->hide();
+  }
+}
+
+//-----------------------------------------------------------------------------
+
+bool IntField::spinnerIsEnabled() { return m_inc->isEnabled(); }
+
+//-----------------------------------------------------------------------------
+
 void IntField::setLineEditBackgroundColor(QColor color) {
   m_lineEdit->setLineEditBackgroundColor(color);
 }
 
 //-----------------------------------------------------------------------------
 
-void IntField::onSliderChanged(int value) {
+int IntField::pos2value(int x) const {
+  if (m_isLinearSlider) return x;
+
+  // nonlinear slider case
+  double rangeSize = (double)(m_slider->maximum() - m_slider->minimum());
+  double posRatio  = (double)(x - m_slider->minimum()) / rangeSize;
+  double t;
+  if (posRatio <= 0.5)
+    t = 0.04 * posRatio;
+  else if (posRatio <= 0.75)
+    t = -0.02 + 0.08 * posRatio;
+  else if (posRatio <= 0.9)
+    t = -0.26 + 0.4 * posRatio;
+  else
+    t = -8.0 + 9.0 * posRatio;
+  double sliderVal = (double)m_slider->minimum() + rangeSize * t;
+  return (int)round(sliderVal * pow(0.1, NonLinearSliderPrecision));
+}
+
+//-----------------------------------------------------------------------------
+
+int IntField::value2pos(int v) const {
+  if (m_isLinearSlider) return v;
+
+  // nonlinear slider case
+  double sliderVal  = (double)v * pow(10., NonLinearSliderPrecision);
+  double rangeSize  = (double)(m_slider->maximum() - m_slider->minimum());
+  double valueRatio = (double)(sliderVal - m_slider->minimum()) / rangeSize;
+  double t;
+  if (valueRatio <= 0.02)
+    t = valueRatio / 0.04;
+  else if (valueRatio <= 0.04)
+    t = (valueRatio + 0.02) / 0.08;
+  else if (valueRatio <= 0.1)
+    t = (valueRatio + 0.26) / 0.4;
+  else
+    t = (valueRatio + 8.0) / 9.0;
+  return m_slider->minimum() + (int)(t * rangeSize);
+}
+
+//-----------------------------------------------------------------------------
+
+void IntField::onSliderChanged(int sliderPos) {
+  int value = pos2value(sliderPos);
   // Controllo necessario per evitare che il segnale di cambiamento venga emesso
   // piu' volte.
   if (m_lineEdit->getValue() == value ||
@@ -386,14 +501,37 @@ void IntField::onSliderChanged(int value) {
 
 //-----------------------------------------------------------------------------
 
+void IntField::onIncClicked() {
+  int value = m_lineEdit->getValue() + 1;
+  m_lineEdit->setValue(value);
+  m_slider->setValue(value2pos(value));
+  m_roller->setValue((double)value);
+  m_lineEdit->setCursorPosition(0);
+  emit valueChanged(false);
+}
+
+//-----------------------------------------------------------------------------
+
+void IntField::onDecClicked() {
+  int value = m_lineEdit->getValue() - 1;
+  m_lineEdit->setValue(value);
+  m_slider->setValue(value2pos(value));
+  m_roller->setValue((double)value);
+  m_lineEdit->setCursorPosition(0);
+  emit valueChanged(false);
+}
+
+//-----------------------------------------------------------------------------
+
 void IntField::onEditingFinished() {
   double value = m_lineEdit->getValue();
   // Controllo necessario per evitare che il segnale di cambiamento venga emesso
   // piu' volte.
-  if ((m_slider->value() == value && m_slider->isVisible()) ||
-      (int)m_roller->getValue() == value && m_roller->isVisible())
+  if ((pos2value(m_slider->value()) == value && m_slider->isVisible()) ||
+      ((int)m_roller->getValue() == value && m_roller->isVisible()))
     return;
-  m_slider->setValue(value);
+  const QSignalBlocker blocker(m_slider);
+  m_slider->setValue(value2pos(value));
   m_roller->setValue((double)value);
   emit valueChanged(false);
 }
@@ -403,13 +541,13 @@ void IntField::onEditingFinished() {
 void IntField::onRollerValueChanged(bool isDragging) {
   int value = m_roller->getValue();
   if (value == m_lineEdit->getValue()) {
-    assert(m_slider->value() == value || !m_slider->isVisible());
+    assert(pos2value(m_slider->value()) == value || !m_slider->isVisible());
     // Se isDragging e' falso e' giusto che venga emessa la notifica di
     // cambiamento.
     if (!isDragging) emit valueChanged(isDragging);
     return;
   }
-  m_slider->setValue(value);
+  m_slider->setValue(value2pos(value));
   m_lineEdit->setValue(value);
 
   // Faccio in modo che il cursore sia sulla prima cifra, cosi' se la stringa

@@ -25,11 +25,13 @@ namespace {
 
 inline bool supportsRandomAccess(const TFilePath &fp) {
   const std::string &type = fp.getType();
+
+  if (type == "pli") return false;
+
   return type == "tlv" ||  // TLVs do support random access
-         // type == "pli" ||                                       // PLIs... I
-         // thought they would - but no :(
-         // type == "mov" ||                                       // MOVs are
-         // 'on the way' to support it... for now, no
+                           // type == "pli" || // PLIs... I thought they would -
+                           // but no :( type == "mov" || // MOVs are 'on the
+                           // way' to support it... for now, no
          fp.getDots() == "..";  // Multi-file levels of course do
 }
 
@@ -98,14 +100,15 @@ LevelUpdater::LevelUpdater(TXshSimpleLevel *sl)
 
 //-----------------------------------------------------------------------------
 
-LevelUpdater::LevelUpdater(const TFilePath &fp, TPropertyGroup *lwProperties)
+LevelUpdater::LevelUpdater(const TFilePath &fp, TPropertyGroup *lwProperties,
+                           const TFrameId &tmplFId)
     : m_pg(0)
     , m_inputLevel(0)
     , m_imageInfo(0)
     , m_currIdx(0)
     , m_opened(false)
     , m_usingTemporaryFile(false) {
-  open(fp, lwProperties);
+  open(fp, lwProperties, tmplFId);
 }
 
 //-----------------------------------------------------------------------------
@@ -207,7 +210,8 @@ void LevelUpdater::buildProperties(const TFilePath &fp) {
 
 //-----------------------------------------------------------------------------
 
-void LevelUpdater::open(const TFilePath &fp, TPropertyGroup *pg) {
+void LevelUpdater::open(const TFilePath &fp, TPropertyGroup *pg,
+                        const TFrameId &tmplFId) {
   assert(!m_lw);
 
   // Find out if a corresponding level already exists on disk - in that case,
@@ -243,10 +247,11 @@ void LevelUpdater::open(const TFilePath &fp, TPropertyGroup *pg) {
           TLevelReaderP();  // Release the reader. This is necessary since the
       m_lw = TLevelWriterP(
           fp, m_pg->clone());  // original file itself will be MODIFIED.
-      m_lwPath = fp;
+      m_lwPath = m_lw->getFilePath();
     }
   } catch (...) {
-    // In this case, TLevelWriterP(..) failed, that object was never contructed,
+    // In this case, TLevelWriterP(..) failed, that object was never
+    // constructed,
     // the assignment m_lw never took place. And m_lw == 0.
 
     // Reset state and rethrow
@@ -259,6 +264,10 @@ void LevelUpdater::open(const TFilePath &fp, TPropertyGroup *pg) {
   TDimension iconSize = Preferences::instance()->getIconSize();
   assert(iconSize.lx > 0 && iconSize.ly > 0);
   m_lw->setIconSize(iconSize);
+
+  // set the frame format template (to be used in
+  // TLevelWriter::getFrameWriter())
+  if (!tmplFId.isNoFrame()) m_lw->setFrameFormatTemplateFId(tmplFId);
 
   m_opened = true;
 }
@@ -342,7 +351,9 @@ TFilePath LevelUpdater::getNewTemporaryFilePath(const TFilePath &fp) {
   int count = 1;
 
   for (;;) {
-    fp2 = fp.withName(fp.getWideName() + L"__" + std::to_wstring(count++));
+    // changed the temporary name as the previous naming (like
+    // "filename__1.png") had been misteken as sequential images
+    fp2 = fp.withName(fp.getWideName() + L"_ottmp" + std::to_wstring(count++));
     if (!TSystem::doesExistFileOrLevel(fp2)) break;
   }
 
@@ -439,6 +450,10 @@ void LevelUpdater::close() {
         //       in destructors is bad. I'm not sure this is actually guaranteed
         //       in Toonz, however :(
         m_lr = TLevelReaderP(), m_lw = TLevelWriterP();
+
+        // A temp file didn't get created. What happened?  Force failure!
+        if (!TFileStatus(tempPath).doesExist())
+          throw TSystemException(tempPath, "cant find!");
 
         // Rename the level
         TSystem::removeFileOrLevel_throw(finalPath);

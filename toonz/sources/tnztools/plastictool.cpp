@@ -23,6 +23,7 @@
 #include "toonz/doubleparamcmd.h"
 #include "toonz/palettecontroller.h"
 #include "toonz/txshsimplelevel.h"
+#include "tools/toolhandle.h"
 
 // TnzExt includes
 #include "ext/plasticskeleton.h"
@@ -45,7 +46,6 @@
 #include "tcg/tcg_macros.h"
 #include "tcg/tcg_point_ops.h"
 #include "tcg/tcg_list.h"
-#include "tcg/tcg_function_types.h"
 #include "tcg/tcg_iterator_ops.h"
 
 //****************************************************************************************
@@ -402,19 +402,23 @@ PlasticToolOptionsBox::PlasticToolOptionsBox(QWidget *parent, TTool *tool,
       return space;
     }
   };
-
+  setObjectName("toolOptionsPanel");
   // Create Mesh button
   QPushButton *meshifyButton = new QPushButton(tr("Create Mesh"));
+
   // Add skeleton id-related widgets
   QLabel *skelIdLabel = new QLabel(tr("Skeleton:"));
   m_skelIdComboBox    = new SkelIdsComboBox;
   m_addSkelButton     = new QPushButton("+");  // Connected in the show event
   m_removeSkelButton  = new QPushButton("-");  // Connected in the show event
   // Add sub-options for each mode group
-  for (int m         = 0; m != PlasticTool::MODES_COUNT; ++m)
-    m_subToolbars[m] = new GenericToolOptionsBox(0, tool, pltHandle, m);
+  for (int m = 0; m != PlasticTool::MODES_COUNT; ++m)
+    m_subToolbars[m] =
+        new GenericToolOptionsBox(0, tool, pltHandle, m, toolHandle, false);
 
   meshifyButton->setFixedHeight(20);
+  int buttonWidth = fontMetrics().horizontalAdvance(meshifyButton->text()) + 20;
+  meshifyButton->setFixedWidth(buttonWidth);
   QAction *meshifyAction =
       CommandManager::instance()->getAction("A_ToolOption_Meshify");
   meshifyButton->addAction(meshifyAction);
@@ -442,7 +446,7 @@ PlasticToolOptionsBox::PlasticToolOptionsBox(QWidget *parent, TTool *tool,
 
   bool ret = true;
   ret      = ret && connect(meshifyButton, SIGNAL(clicked()), meshifyAction,
-                       SLOT(trigger()));
+                            SLOT(trigger()));
   assert(ret);
 
   // Add Animation mode fields corresponding to vertex properties
@@ -639,8 +643,9 @@ PlasticTool::PlasticTool()
     , m_showSkeletonOS(true)
     , m_recompileOnMouseRelease(false) {
   // And now, a little trick about tool binding
-  bind(TTool::AllImages);   // Attach the tool to all types :)
-  bind(TTool::MeshLevels);  // But disable it for all but meshes :0
+  bind(TTool::AllImages |
+       TTool::EmptyTarget);  // Attach the tool to all types :)
+  bind(TTool::MeshLevels);   // But disable it for all but meshes :0
 
   // This little trick is needed to associate the tool to common levels (the
   // toolbar must appear), in
@@ -694,6 +699,36 @@ PlasticTool::~PlasticTool() {
 
 //------------------------------------------------------------------------
 
+int PlasticTool::currentSkeletonId() const {
+  return PlasticToolLocals::skeletonId();
+}
+
+//------------------------------------------------------------------------
+
+void PlasticTool::keyframePlasticRelays(
+    TDoubleParamRelayProperty *editedRelay) {
+  auto setKeyframe = [](TDoubleParamRelayProperty *prop) {
+    if (!prop) return;
+    TDoubleParam *p = prop->getParam().getPointer();
+    if (!p) return;
+    const double f = prop->frame();
+    if (!p->isKeyframe(f)) {
+      KeyframeSetter setter(p, -1, true);
+      setter.createKeyframe(f);
+    }
+  };
+
+  if (m_globalKey.getValue()) {
+    setKeyframe(&m_distanceRelay);
+    setKeyframe(&m_angleRelay);
+    setKeyframe(&m_soRelay);
+  } else {
+    setKeyframe(editedRelay);
+  }
+}
+
+//------------------------------------------------------------------------
+
 TTool::ToolType PlasticTool::getToolType() const {
   switch (m_mode.getIndex()) {
   case MESH_IDX:
@@ -712,13 +747,18 @@ TTool::ToolType PlasticTool::getToolType() const {
 //------------------------------------------------------------------------
 
 void PlasticTool::updateTranslation() {
+  const int modeIndex = m_mode.getIndex();
+
   m_mode.setQStringName(tr("Mode:"));
   m_mode.deleteAllValues();
   m_mode.addValue(tr("Edit Mesh").toStdWString());
   m_mode.addValue(tr("Paint Rigid").toStdWString());
   m_mode.addValue(tr("Build Skeleton").toStdWString());
   m_mode.addValue(tr("Animate").toStdWString());
-  m_mode.setIndex(BUILD_IDX);
+  if (modeIndex >= 0 && modeIndex < MODES_COUNT)
+    m_mode.setIndex(modeIndex);
+  else
+    m_mode.setIndex(BUILD_IDX);
 
   m_vertexName.setQStringName(tr("Vertex Name:"));
   m_interpolate.setQStringName(tr("Allow Stretching"));
@@ -761,11 +801,9 @@ PlasticSkeletonP PlasticTool::skeleton() const {
 //------------------------------------------------------------------------
 
 PlasticSkeleton &PlasticTool::deformedSkeleton() {
-  typedef tcg::function<void (PlasticTool::*)(PlasticSkeleton &),
-                        &PlasticTool::updateDeformedSkeleton>
-      Func;
-
-  return m_deformedSkeleton(tcg::bind1st(Func(), *this));
+  return m_deformedSkeleton([this](PlasticSkeleton &deformedSkeleton) {
+    updateDeformedSkeleton(deformedSkeleton);
+  });
 }
 
 //------------------------------------------------------------------------
@@ -886,7 +924,7 @@ void PlasticTool::onColumnSwitched() {
 void PlasticTool::onXsheetChanged() {
   onColumnSwitched();
   TTool::updateEnabled();  // Current cell may no longer be a mesh one (or
-                           // viceversa),
+                           // vice versa),
 }  // so tool enabled status must be updated.
 
 //------------------------------------------------------------------------
@@ -925,7 +963,7 @@ void PlasticTool::onChange() {
   }
 
   // Passing through Qt's event system to compress repaints in a single one
-  TTool::Viewer *viewer = getViewer();
+  TToolViewer *viewer = getViewer();
   if (viewer)                 // This goes through paintEvent(),
     viewer->invalidateAll();  // \a unlike TTool::invalidate()
 }
@@ -941,7 +979,7 @@ void PlasticTool::onChange(const TParamChange &pc) {
 //------------------------------------------------------------------------
 
 void PlasticTool::onSetViewer() {
-  Viewer *viewer = getViewer();
+  TToolViewer *viewer = getViewer();
   if (viewer) {
     PlasticVisualSettings &pvs =
         viewer->visualSettings().m_plasticVisualSettings;
@@ -996,10 +1034,14 @@ void PlasticTool::onDeactivate() {
                    SIGNAL(xsheetSwitched()), this, SLOT(onXsheetChanged())),
   assert(ret);
 
-  Viewer *viewer = getViewer();
-  if (viewer)
+  TToolViewer *viewer = getViewer();
+  if (viewer) {
     viewer->visualSettings().m_plasticVisualSettings = PlasticVisualSettings();
-
+    // Only the mesh visibility is not reset in order to enable to keep the mesh
+    // hidden while using other tools
+    viewer->visualSettings().m_plasticVisualSettings.m_drawMeshesWireframe =
+        m_pvs.m_drawMeshesWireframe;
+  }
   m_sd = PlasticSkeletonDeformationP();
 }
 
@@ -1064,6 +1106,9 @@ void PlasticTool::onSelectionChanged() {
   m_distanceRelay.notifyListeners();
   m_angleRelay.notifyListeners();
   m_soRelay.notifyListeners();
+
+  if (ToolHandle *th = TTool::getApplication()->getCurrentTool())
+    th->notifyToolChanged();
 }
 
 //------------------------------------------------------------------------
@@ -1601,12 +1646,16 @@ bool PlasticTool::onPropertyChanged(std::string propertyName) {
       m_sd->skeleton(skelId)->vertex(m_svSel).m_interpolate =
           m_interpolate.getValue();
 
-      m_interpolate.notifyListeners();  // NOTE: This should NOT invoke this
-                                        // function recursively
-
       PlasticDeformerStorage::instance()->invalidateSkeleton(
           m_sd.getPointer(), skelId, PlasticDeformerStorage::ALL);
     }
+    m_interpolate.notifyListeners();
+  } else if (propertyName == "snapToMesh") {
+    m_snapToMesh.notifyListeners();
+  } else if (propertyName == "globalKeyframe") {
+    m_globalKey.notifyListeners();
+  } else if (propertyName == "keepDistance") {
+    m_keepDistance.notifyListeners();
   } else if (propertyName == "minAngle") {
     if (m_sd && m_svSel >= 0) {
       // Set maxAngle property to the associated skeleton vertex
@@ -1968,9 +2017,8 @@ void PlasticTool::drawOnionSkinSkeletons_animate(double pixelSize) {
     PlasticSkeleton skel;
     m_sd->storeDeformedSkeleton(m_sd->skeletonId(sdFrame), sdFrame, skel);
 
-    UCHAR alpha =
-        255 -
-        255.0 * OnionSkinMask::getOnionSkinFade(abs(osRows[r] - currentRow));
+    UCHAR alpha = 255 - 255.0 * OnionSkinMask::getOnionSkinFade(
+                                    abs(osRows[r] - currentRow));
     drawSkeleton(skel, pixelSize, alpha);
   }
 }
@@ -2109,6 +2157,7 @@ void PlasticTool::draw() {
   glPushAttrib(GL_LINE_BIT | GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT);
 
   glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glEnable(GL_LINE_SMOOTH);
 
   switch (m_mode.getIndex()) {

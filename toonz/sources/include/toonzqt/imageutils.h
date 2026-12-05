@@ -98,10 +98,15 @@ void DVAPI convert(
     const TPixel &bgColor =
         TPixel::Transparent,  //!< Destination Background color.
     bool removeDotBeforeFrameNumber =
-        false /*-- ConvertPopup
-                 での指定に合わせて、[レベル名].[フレーム番号].[拡張子]のうち、
-                                                                                          [レベル名]と[フレーム番号]の間のドットを消す。 --*/
-    );        //!< Converts a saved level to fullcolor, and saves the result.
+        false,                            /*-- ConvertPopup
+                                            での指定に合わせて、[レベル名].[フレーム番号].[拡張子]のうち、
+                                                                                                                     [レベル名]と[フレーム番号]の間のドットを消す。 --*/
+    const TFrameId &tmplFId = TFrameId()  //!< frame format template
+);  //!< Converts a saved level to fullcolor, and saves the result.
+
+bool DVAPI isAAImage(TFilePath path);
+
+bool DVAPI isPaintedImage(TFilePath path);
 
 void DVAPI convertNaa2Tlv(
     const TFilePath &source,  //!< Level path to convert from.
@@ -114,7 +119,8 @@ void DVAPI convertNaa2Tlv(
         0,  //!< Special conversion function from an antialiased level to tlv.
             //!  \sa  Function ImageUtils::convert().
     bool removeUnusedStyles = false,
-    double dpi = 0.0);  //! Remove unused styles from input palette.
+    double dpi              = 0.0,  //! Remove unused styles from input palette.
+    bool allowOnlyWhiteBG   = false);
 
 // convert old levels (tzp / tzu) to tlv
 void DVAPI convertOldLevel2Tlv(
@@ -124,7 +130,7 @@ void DVAPI convertOldLevel2Tlv(
     const TFrameId &to,       //!< Last source frame to convert.
     FrameTaskNotifier
         *frameNotifier  //!< Observer class for frame success notifications.
-    );
+);
 
 double DVAPI getQuantizedZoomFactor(double zf, bool forward);
 
@@ -140,8 +146,9 @@ void DVAPI assignFillingInformation(TVectorImage &vi,
                                     const std::vector<TFilledRegionInf> &regs);
 
 void DVAPI getStrokeStyleInformationInArea(
-    const TVectorImageP &vi, std::vector<std::pair<int, int>>
-                                 &strokesInfo,  // pair:strokeIndex, styleIndex
+    const TVectorImageP &vi,
+    std::vector<std::pair<int, int>>
+        &strokesInfo,  // pair:strokeIndex, styleIndex
     const TRectD &area);
 
 //*********************************************************************************************
@@ -169,8 +176,10 @@ public:
   QWidget *widget() const { return m_widget; }
 
 public slots:
-
   bool toggleFullScreen(bool quit = false);
+
+private slots:
+  void opacityChanged(int value, bool &hideMain);
 };
 
 //*********************************************************************************************
@@ -210,6 +219,8 @@ public:
   ShortcutZoomer(
       QWidget *viewerWidget);  //!< Constructs on the specified viewer widget.
 
+  virtual ~ShortcutZoomer() {}
+
   QWidget *getWidget() {
     return m_widget;
   }  //!< Returns the processed viewer widget.
@@ -221,7 +232,7 @@ public:
 protected:
   virtual bool zoom(
       bool zoomin,
-      bool resetZoom) = 0;  //!< Handler for zoom commands. Required.
+      bool resetView) = 0;  //!< Handler for zoom commands. Required.
   virtual bool fit() {
     return false;
   }  //!< Handler for 'fit to image' commands.
@@ -234,6 +245,18 @@ protected:
   virtual bool setFlipY() {
     return false;
   }  //!< Handler for 'flip viewer horizontally' commands.
+  // Handler for 'rotate viewer left/right' commands.
+  virtual bool rotateLeft() { return false; }
+  virtual bool rotateRight() { return false; }
+  virtual bool resetZoom() {
+    return false;
+  }  //!< Handler for 'reset zoom' commands.
+  virtual bool resetRotation() {
+    return false;
+  }  //!< Handler for 'reset rotation' commands.
+  virtual bool resetPosition() {
+    return false;
+  }  //!< Handler for 'reset position' commands.
   virtual bool toggleFullScreen(
       bool quit = false)  //!  Handler for 'toggle fullscreen' commands.
   {

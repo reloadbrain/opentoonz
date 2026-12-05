@@ -48,6 +48,7 @@ public:
   static DragTool *makeSelectionTool(XsheetViewer *viewer);
   static DragTool *makeLevelMoverTool(XsheetViewer *viewer);
   static DragTool *makeLevelExtenderTool(XsheetViewer *viewer,
+                                         bool insert = true,
                                          bool invert = false);
   static DragTool *makeSoundLevelModifierTool(XsheetViewer *viewer);
   static DragTool *makeKeyframeMoverTool(XsheetViewer *viewer);
@@ -68,6 +69,8 @@ public:
   static DragTool *makeColumnLinkTool(XsheetViewer *viewer);
   static DragTool *makeColumnMoveTool(XsheetViewer *viewer);
   static DragTool *makeVolumeDragTool(XsheetViewer *viewer);
+
+  static DragTool *makeNavigationTagDragTool(XsheetViewer *viewer);
 };
 
 void setPlayRange(int r0, int r1, int step, bool withUndo = true);

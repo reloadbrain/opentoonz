@@ -9,39 +9,28 @@
 #include <stdlib.h>
 #include <iostream>
 #include <stdexcept>
-namespace {
+#include "igs_line_blur.h"  // "thinnest_ui16_image.h" "pixel_point_root.h" "pixel_line_root.h" "brush_curve_blur.h" "brush_smudge_circle.h" "pixel_select_same_way.h" "pixel_select_curve_blur.h" "igs_line_blur.h"
 
-#ifndef _pri_h_
-#define _pri_h_
+namespace {
 
 /* Windowsではstdint.hが見付からない */
 #if defined _MSC_VER
 typedef int int32_t;
+typedef unsigned short uint16_t;
+#define M_PI 3.14159265358979323846
 #else
 #include <stdint.h> /* for int32_t */
 #endif
 
-#ifdef __cplusplus
-extern "C" {
+#ifndef OK
+#define OK (0)
 #endif
-
-extern void pri_funct_cv_start(int32_t i32_ys);
-extern void pri_funct_cv_run(int32_t i32_y);
-extern void pri_funct_cv_end(void);
-
-extern void pri_funct_set_cp_title(const char *cp_title);
-extern void pri_funct_msg_ttvr(const char *fmt, ...);
-extern void pri_funct_msg_vr(const char *fmt, ...);
-extern void pri_funct_err_bttvr(const char *fmt, ...);
-
-#ifdef __cplusplus
-}
+#ifndef NG
+#define NG (-1)
 #endif
-
-#endif /* !_pri_h_ */
-#include <stdio.h>
-
-#include "igs_line_blur.h"  // "pri.h"
+#ifndef CHANNEL_COUNT
+#define CHANNEL_COUNT (4)
+#endif
 
 static int32_t pri_param_i32_ysize, pri_param_i32_pos_before;
 
@@ -97,16 +86,9 @@ void pri_funct_cv_end(void) {
   (void)fprintf(stdout, "\n");
 }
 
-#include <stdio.h>
-#include <string.h>
-#include <stdarg.h>
-#include <time.h>
-
-#include "igs_line_blur.h"  // "pri.h"
-
 /* Windowsではvsnprintf()の頭にアンダーバーが付く!!! */
 #if defined _WIN32
-#define vsnprintf(buf, len, fmt, ap) _vsnprintf(buf, len, fmt, ap)
+#define vsnprintf(buf, len, fmt, ap) _vsnprintf_s(buf, len, fmt, ap)
 #endif
 
 static const char *pri_param_cp_com_name = "#";
@@ -182,11 +164,6 @@ void pri_funct_err_bttvr(const char *fmt, ...) {
   (void)fflush(stderr);
 }
 
-#ifndef _list_node_h_
-#define _list_node_h_
-
-#include <stdio.h>
-
 class list_node {
 public:
   list_node() {
@@ -203,22 +180,6 @@ public:
 private:
   list_node *_clp_previous, *_clp_next;
 };
-
-#endif /* !_list_node_h_ */
-#ifndef _list_root_h_
-#define _list_root_h_
-
-#include <stdio.h>
-
-/* Windowsではstdint.hが見つからない */
-#if defined _MSC_VER
-typedef int int32_t;
-typedef unsigned short uint16_t;
-#else
-#include <stdint.h> /* for int32_t, uint16_t */
-#endif
-
-#include "igs_line_blur.h"  // "list_node.h"
 
 class list_root {
 public:
@@ -245,11 +206,6 @@ private:
 
   void _connect(list_node *clp_previous, list_node *clp_next);
 };
-
-#endif              /* !_list_root_h_ */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "list_root.h"
 
 /* ピクセルリストを前後でつなげるメソッド */
 void list_root::_connect(list_node *clp_previous, list_node *clp_next) {
@@ -310,45 +266,15 @@ list_node *list_root::pop(list_node *clp_old) {
   return clp_old;
 }
 
-#ifndef _brush_curve_blur_h_
-#define _brush_curve_blur_h_
-
-#include <stdio.h>
-
-/* Windowsではstdint.hが見つからない */
-#if defined _MSC_VER
-typedef int int32_t;
-#else
-#include <stdint.h> /* for int32_t */
-#endif
-
-#ifndef ON
-#define ON (1)
-#endif
-#ifndef OFF
-#define OFF (0)
-#endif
-
-#ifndef OK
-#define OK (0)
-#endif
-#ifndef NG
-#define NG (-1)
-#endif
-
-#ifndef CHANNEL_COUNT
-#define CHANNEL_COUNT (4)
-#endif
-
 class brush_curve_blur {
 public:
-  /* constructer */
+  /* constructor */
   brush_curve_blur(void) {
     int32_t ii;
 
-    this->_i_mv_sw = OFF;
-    this->_i_pv_sw = OFF;
-    this->_i_cv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_pv_sw = false;
+    this->_i_cv_sw = false;
 
     this->_i32_count            = 51;
     this->_i32_subpixel_divide  = 2;
@@ -364,13 +290,13 @@ public:
       this->_da_pixel[ii] = 0.0;
     }
   }
-  /* constructer */
+  /* constructor */
   ~brush_curve_blur(void) { this->mem_free(); }
 
   /* パラメータ設定 */
-  void set_i_mv_sw(int ii) { this->_i_mv_sw = ii; }
-  void set_i_pv_sw(int ii) { this->_i_pv_sw = ii; }
-  void set_i_cv_sw(int ii) { this->_i_cv_sw = ii; }
+  void set_i_mv_sw(bool ii) { this->_i_mv_sw = ii; }
+  void set_i_pv_sw(bool ii) { this->_i_pv_sw = ii; }
+  void set_i_cv_sw(bool ii) { this->_i_cv_sw = ii; }
 
   /* ぼかし線のポイント数 */
   void set_i32_count(int32_t ii) { this->_i32_count = ii; }
@@ -401,9 +327,9 @@ public:
   void debug_print(void);
 
 private:
-  int _i_mv_sw, /* Method    Verbose */
-      _i_pv_sw, /* Parameter Verbose */
-      _i_cv_sw; /* Counter   Verbose */
+  bool _i_mv_sw; /* Method    Verbose */
+  bool _i_pv_sw; /* Parameter Verbose */
+  bool _i_cv_sw; /* Counter   Verbose */
 
   int32_t _i32_count;
   int32_t _i32_subpixel_divide;
@@ -413,17 +339,10 @@ private:
       _da_pixel[CHANNEL_COUNT];
 };
 
-#endif              /* !_brush_curve_blur_h_ */
-#include <math.h>   /* pow() */
-#include <stdlib.h> /* free(), calloc() */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "brush_curve_blur.h"
-
 /* メモリ開放 */
 void brush_curve_blur::mem_free(void) {
   if (NULL != this->_dp_ratio) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("brush_curve_blur::mem_free()");
     }
     free(this->_dp_ratio);
@@ -446,10 +365,10 @@ int brush_curve_blur::mem_alloc(void) {
   }
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("brush_curve_blur::mem_alloc()");
   }
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(
         "alloc brush_curve_blur memory ((%d * %d) + %d) x %d bytes",
         this->_i32_count, (1 + CHANNEL_COUNT + 2), /* ratio,accum,xp,yp */
@@ -587,10 +506,6 @@ void brush_curve_blur::set_pixel_value(void) {
   }
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "brush_curve_blur.h"
-
 int brush_curve_blur::save(double d_xp, double d_yp, const char *cp_fname) {
   FILE *fp;
   int32_t ii;
@@ -613,7 +528,7 @@ int brush_curve_blur::save(double d_xp, double d_yp, const char *cp_fname) {
     /* ピクセル位置から近点位置保存 */
     if (fprintf(fp, "%g %g\n", d_xp + this->_dp_xp[ii],
                 d_yp + this->_dp_yp[ii]) < 0) {
-      pri_funct_err_bttvr("Error : fprintf(avarage x y) returns minus");
+      pri_funct_err_bttvr("Error : fprintf(average x y) returns minus");
       fclose(fp);
       return NG;
     }
@@ -625,39 +540,12 @@ int brush_curve_blur::save(double d_xp, double d_yp, const char *cp_fname) {
   return OK;
 }
 
-#ifndef __brush_smudge_circle_h__
-#define __brush_smudge_circle_h__
-
-#include <stdio.h>
-
-/* Windowsではstdint.hが見つからない */
-#if defined _MSC_VER
-typedef int int32_t;
-typedef unsigned short uint16_t;
-#else
-#include <stdint.h> /* for int32_t, uint16_t */
-#endif
-
-#ifndef ON
-#define ON (1)
-#endif
-#ifndef OFF
-#define OFF (0)
-#endif
-
-#ifndef OK
-#define OK (0)
-#endif
-#ifndef NG
-#define NG (-1)
-#endif
-
 class brush_smudge_circle {
 public:
   brush_smudge_circle() {
-    this->_i_mv_sw = OFF;
-    this->_i_pv_sw = OFF;
-    this->_i_cv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_pv_sw = false;
+    this->_i_cv_sw = false;
 
     this->_i32_size_by_pixel   = 7; /* 画像上の線の最大幅 */
     this->_i32_subpixel_divide = 4;
@@ -670,9 +558,9 @@ public:
   ~brush_smudge_circle() { this->mem_free(); }
 
   /* パラメータ設定 */
-  void set_i_mv_sw(int ii) { this->_i_mv_sw = ii; }
-  void set_i_pv_sw(int ii) { this->_i_pv_sw = ii; }
-  void set_i_cv_sw(int ii) { this->_i_cv_sw = ii; }
+  void set_i_mv_sw(bool ii) { this->_i_mv_sw = ii; }
+  void set_i_pv_sw(bool ii) { this->_i_pv_sw = ii; }
+  void set_i_cv_sw(bool ii) { this->_i_cv_sw = ii; }
 
   void set_i32_size_by_pixel(int32_t ii) { this->_i32_size_by_pixel = ii; }
   void set_i32_subpixel_divide(int32_t ii) { this->_i32_subpixel_divide = ii; }
@@ -707,9 +595,9 @@ public:
   void mem_free(void);
 
 private:
-  int _i_mv_sw, /* Method    Verbose */
-      _i_pv_sw, /* Parameter Verbose */
-      _i_cv_sw; /* Counter   Verbose */
+  bool _i_mv_sw; /* Method    Verbose */
+  bool _i_pv_sw; /* Parameter Verbose */
+  bool _i_cv_sw; /* Counter   Verbose */
 
   int32_t _i32_size_by_pixel, _i32_subpixel_divide;
   double _d_ratio;
@@ -717,18 +605,10 @@ private:
   double *_dp_brush, *_dp_subpixel_image, *_dp_pixel_image;
 };
 
-#endif              /* !__brush_smudge_circle_h__ */
-#include <stdlib.h> /* free(), calloc() */
-#include <math.h>   /* sqrt() */
-#include <string.h> /* memset() */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "brush_smudge_circle.h"
-
 /* メモリ開放 */
 void brush_smudge_circle::mem_free(void) {
   if (NULL != this->_dp_brush) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("brush_smudge_circle::mem_free()");
     }
     free(this->_dp_brush);
@@ -749,11 +629,11 @@ int brush_smudge_circle::mem_alloc(void) {
   i32_sz = this->_i32_size_by_pixel * this->_i32_subpixel_divide;
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("brush_smudge_circle::mem_alloc()");
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr("calloc((%d x %d + %d x %d + %d x %d) x (%d x %d))",
                        i32_sz, i32_sz, i32_sz, i32_sz,
                        (this->_i32_size_by_pixel + 1),
@@ -1014,9 +894,6 @@ void brush_smudge_circle::to_pixel_from_subpixel(double d_x1, double d_y1,
   }
 }
 
-#ifndef __calculator_geometry_h__
-#define __calculator_geometry_h__
-
 class calculator_geometry {
 public:
   double get_d_radian(double d_xv, double d_yv);
@@ -1034,16 +911,6 @@ public:
 private:
 };
 
-#endif            /* !__calculator_geometry_h__ */
-#include <math.h> /* sin(),cos(),atan(), M_PI */
-
-#include "igs_line_blur.h"  // "pri.h" "calculator_geometry.h"
-
-/* WindowsではM_PIが見つからない */
-#if defined _MSC_VER
-#define M_PI 3.14159265358979323846
-#endif
-
 /* ベクトルの角度を"0"から"2*PI"で返す */
 double calculator_geometry::get_d_radian(double d_xv, double d_yv) {
   double d_radian;
@@ -1060,7 +927,7 @@ double calculator_geometry::get_d_radian(double d_xv, double d_yv) {
   }
   /* 第2象限 (第1象限に置き換えて... 0 <= angle < 90) */
   else if ((d_xv <= 0.0) && (0.0 < d_yv)) {
-    d_radian = atan(-d_xv / d_yv) + M_PI_2;
+    d_radian = atan(-d_xv / d_yv) + M_PI / 2.0;
   }
   /* 第3象限 (第1象限に置き換えて... 0 <= angle < 90) */
   else if ((d_xv < 0.0) && (d_yv <= 0.0)) {
@@ -1068,7 +935,7 @@ double calculator_geometry::get_d_radian(double d_xv, double d_yv) {
   }
   /* 第4象限 (第1象限に置き換えて... 0 <= angle < 90) */
   else if ((0.0 <= d_xv) && (d_yv < 0.0)) {
-    d_radian = atan(d_xv / -d_yv) + M_PI + M_PI_2;
+    d_radian = atan(d_xv / -d_yv) + M_PI + M_PI / 2.0;
   }
   return d_radian;
 }
@@ -1131,28 +998,6 @@ void calculator_geometry::get_dd_rotate_by_pos(double d_xp1, double d_yp1,
   *dp_xp2 = d_xp1 + d_xpos;
   *dp_yp2 = d_yp1 + d_ypos;
 }
-
-#ifndef _pixel_point_node_h_
-#define _pixel_point_node_h_
-
-#include <stdio.h>
-
-/* Windowsではstdint.hが見つからない */
-#if defined _MSC_VER
-typedef int int32_t;
-typedef unsigned short uint16_t;
-#else
-#include <stdint.h> /* for int32_t, uint16_t */
-#endif
-
-#include "igs_line_blur.h"  // "list_node.h"
-
-#ifndef OK
-#define OK (0)
-#endif
-#ifndef NG
-#define NG (-1)
-#endif
 
 #ifndef LINK_NEAR_COUNT
 #define LINK_NEAR_COUNT 4
@@ -1220,11 +1065,6 @@ private:
   pixel_point_node *_clp_previous_point, *_clp_next_point;
 };
 
-#endif              /* !_pixel_point_node_h_ */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_point_node.h"
-
 int pixel_point_node::link_near(pixel_point_node *clp_) {
   int32_t ii;
 
@@ -1273,30 +1113,18 @@ void pixel_point_node::print_xy_around(void) {
   }
 }
 
-#ifndef _pixel_point_root_h_
-#define _pixel_point_root_h_
-
-#include "igs_line_blur.h"  // "list_root.h" "pixel_point_node.h"
-
-#ifndef ON
-#define ON (1)
-#endif
-#ifndef OFF
-#define OFF (0)
-#endif
-
 class pixel_point_root final : public list_root {
 public:
   pixel_point_root(void) {
-    this->_i_mv_sw = OFF;
-    this->_i_cv_sw = OFF;
-    this->_i_pv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_cv_sw = false;
+    this->_i_pv_sw = false;
   }
   ~pixel_point_root(void) { this->mem_free(); }
 
-  void set_i_mv_sw(int sw) { this->_i_mv_sw = sw; }
-  void set_i_cv_sw(int sw) { this->_i_cv_sw = sw; }
-  void set_i_pv_sw(int sw) { this->_i_pv_sw = sw; }
+  void set_i_mv_sw(bool sw) { this->_i_mv_sw = sw; }
+  void set_i_cv_sw(bool sw) { this->_i_cv_sw = sw; }
+  void set_i_pv_sw(bool sw) { this->_i_pv_sw = sw; }
 
   /* 16Bits 1channel画像からゼロ以上のピクセルをプロットする */
   int alloc_mem_and_list_node(int32_t i32_xs, int32_t i32_ys,
@@ -1311,16 +1139,11 @@ public:
   void mem_free(void);
 
 private:
-  int _i_mv_sw, _i_cv_sw, _i_pv_sw;
+  bool _i_mv_sw, _i_cv_sw, _i_pv_sw;
 
   /* リストの削除 */
   void _remove(pixel_point_node *clp_target);
 };
-
-#endif              /* !_pixel_point_root_h_ */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_point_root.h"
 
 pixel_point_node *pixel_point_root::append(pixel_point_node *clp_previous) {
   pixel_point_node *clp_new;
@@ -1346,7 +1169,7 @@ void pixel_point_root::mem_free(void) {
   int32_t ii;
 
   if (NULL != this->get_clp_last()) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("pixel_point_root::mem_free()");
     }
     ii = 0;
@@ -1354,7 +1177,7 @@ void pixel_point_root::mem_free(void) {
       this->_remove(clp_);
       ++ii;
     }
-    if (ON == this->_i_pv_sw) {
+    if (this->_i_pv_sw) {
       pri_funct_msg_ttvr("free point node %d", ii);
     }
   }
@@ -1366,19 +1189,19 @@ int pixel_point_root::alloc_mem_and_list_node(int32_t i32_xs, int32_t i32_ys,
   pixel_point_node *clp_pp;
 
   /* 処理実行表示 */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_point_root::alloc_mem_and_list_node()");
   }
 
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start(i32_ys);
   }
 
   clp_pp = NULL;
   for (yy = 0; yy < i32_ys; ++yy) {
     /* カウントダウン表示中 */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       pri_funct_cv_run(yy);
     }
 
@@ -1395,12 +1218,12 @@ int pixel_point_root::alloc_mem_and_list_node(int32_t i32_xs, int32_t i32_ys,
     }
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
   /* 処理結果表示 */
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr("alloc and list %d points", this->get_i32_count());
   }
 
@@ -1425,6 +1248,7 @@ int pixel_point_root::save(const char *cp_fname) {
   /* データ数保存 */
   if (fprintf(fp, "# count %d\n", this->get_i32_count()) < 0) {
     pri_funct_err_bttvr("Error : fprintf(count) returns minus.");
+    fclose(fp);
     return NG;
   }
 
@@ -1435,6 +1259,7 @@ int pixel_point_root::save(const char *cp_fname) {
     if (fprintf(fp, "%d %d\n", clp_pp_node->get_i32_xp(),
                 clp_pp_node->get_i32_yp()) < 0) {
       pri_funct_err_bttvr("Error : fprintf(count xp yp) returns minus.");
+      fclose(fp);  
       return NG;
     }
   }
@@ -1443,18 +1268,6 @@ int pixel_point_root::save(const char *cp_fname) {
 
   return OK;
 }
-
-#ifndef _pixel_line_node_h_
-#define _pixel_line_node_h_
-
-#include "igs_line_blur.h"  // "calculator_geometry.h" "list_node.h" "pixel_point_root.h"
-
-#ifndef OK
-#define OK (0)
-#endif
-#ifndef NG
-#define NG (-1)
-#endif
 
 class pixel_line_node final : public list_node {
 public:
@@ -1565,11 +1378,6 @@ private:
                                             pixel_point_node *clp_crnt,
                                             int32_t i32_count);
 };
-
-#endif /* !_pixel_line_node_h_ */
-#include <assert.h>
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_node.h"
 
 int pixel_line_node::_expand_line_from_one(pixel_point_root *clp_pp_root,
                                            int32_t i32_body_point_count,
@@ -1733,11 +1541,10 @@ int pixel_line_node::expand_line(pixel_point_root *clp_pixel_point_root) {
   /* 始点が端点ならば先へ伸ばす */
   i32_body_point_count = this->_i32_point_count;
   if (NULL == clp_one->get_clp_link_near(1)) { /* 2点目がないなら端点 */
-    if (OK !=
-        this->_expand_line_from_one(clp_pixel_point_root, i32_body_point_count,
-                                    this->get_clp_link_one(),
-                                    this->get_clp_link_another(),
-                                    d_radian_one)) {
+    if (OK != this->_expand_line_from_one(
+                  clp_pixel_point_root, i32_body_point_count,
+                  this->get_clp_link_one(), this->get_clp_link_another(),
+                  d_radian_one)) {
       pri_funct_err_bttvr(
           "Error : this->_expand_line_from_one(-) returns NULL.");
       return NG;
@@ -1746,11 +1553,10 @@ int pixel_line_node::expand_line(pixel_point_root *clp_pixel_point_root) {
 
   /* 終点が端点ならば先へ伸ばす */
   if (NULL == clp_another->get_clp_link_near(1)) { /* 2点目がないなら端点 */
-    if (OK !=
-        this->_expand_line_from_another(
-            clp_pixel_point_root, i32_body_point_count,
-            this->get_clp_link_one(), this->get_clp_link_another(),
-            d_radian_another)) {
+    if (OK != this->_expand_line_from_another(
+                  clp_pixel_point_root, i32_body_point_count,
+                  this->get_clp_link_one(), this->get_clp_link_another(),
+                  d_radian_another)) {
       pri_funct_err_bttvr(
           "Error : this->_expand_line_from_another(-) returns NULL.");
       return NG;
@@ -1759,11 +1565,6 @@ int pixel_line_node::expand_line(pixel_point_root *clp_pixel_point_root) {
 
   return OK;
 }
-
-#include <math.h>   /* sqrt() */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pixel_line_node.h"
 
 void pixel_line_node::get_near_point(double d_xp, double d_yp,
                                      int32_t *i32p_pos,
@@ -1796,10 +1597,6 @@ void pixel_line_node::get_near_point(double d_xp, double d_yp,
   }
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pixel_line_node.h"
-
 void pixel_line_node::int2double_body(void) {
   pixel_point_node *clp_1;
   int32_t ii;
@@ -1815,16 +1612,6 @@ void pixel_line_node::int2double_body(void) {
     clp_1->set_d_yp_tgt((double)clp_1->get_i32_yp());
   }
 }
-
-#include <math.h>   /* M_PI */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_node.h"
-
-/* WindowsではM_PIが見つからない */
-#if defined _MSC_VER
-#define M_PI 3.14159265358979323846
-#endif
 
 void pixel_line_node::_get_link_line_selecter_vector(pixel_point_node *clp_crnt,
                                                      pixel_point_node *clp_next,
@@ -1875,9 +1662,9 @@ void pixel_line_node::_get_link_line_selecter_vector(pixel_point_node *clp_crnt,
 
 pixel_point_node *pixel_line_node::_get_link_line_selecter(
     double d_xv, double d_yv, pixel_point_node *clp_crnt, int32_t i32_count) {
-  int32_t ii, i32_pos;
-  double da_xv[LINK_NEAR_COUNT], da_yv[LINK_NEAR_COUNT],
-      da_radian[LINK_NEAR_COUNT], d_radian;
+  int32_t ii, i32_pos = 0;
+  double da_xv[LINK_NEAR_COUNT] = {0.}, da_yv[LINK_NEAR_COUNT] = {0.},
+         da_radian[LINK_NEAR_COUNT] = {0.}, d_radian;
 
   /* あってはならないプログラムバグのチェック */
   assert((0.0 != d_xv) || (0.0 != d_yv));
@@ -2012,8 +1799,6 @@ void pixel_line_node::link_line(pixel_point_node *clp_crnt,
   return;
 }
 
-#include "igs_line_blur.h"  // "pixel_line_node.h"
-
 /*
 pixel_select_curve_blur.cxx
 の、
@@ -2038,9 +1823,6 @@ pixel_point_node *pixel_line_node::get_prev_point_by_count(
   return clp_point;
 }
 
-#include <assert.h>         /* assert() */
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_node.h"
-
 int pixel_line_node::save_line(FILE *fp) {
   pixel_point_node *clp_crnt;
   int32_t ii;
@@ -2056,6 +1838,7 @@ int pixel_line_node::save_line(FILE *fp) {
         0) {
       pri_funct_err_bttvr("Error : point %d : fprintf(%d %d) returns minus", ii,
                           clp_crnt->get_i32_xp(), clp_crnt->get_i32_yp());
+      fclose(fp);
       return NG;
     }
   }
@@ -2117,10 +1900,6 @@ int pixel_line_node::save_another_point(FILE *fp) {
   return OK;
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_node.h"
-
 int pixel_line_node::save_expand_line(FILE *fp) {
   pixel_point_node *clp_crnt;
   int32_t ii;
@@ -2180,10 +1959,6 @@ int pixel_line_node::save_another_expand_point(FILE *fp) {
   return OK;
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_node.h"
-
 int pixel_line_node::save_expand_vector(FILE *fp) {
   pixel_point_node *clp_term, *clp_expa;
 
@@ -2219,10 +1994,6 @@ int pixel_line_node::save_expand_vector(FILE *fp) {
   return OK;
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pixel_line_node.h"
-
 void pixel_line_node::set_bbox(void) {
   pixel_point_node *clp_point;
   int32_t ii;
@@ -2257,10 +2028,6 @@ void pixel_line_node::set_bbox(void) {
   }
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pixel_line_node.h"
-
 void pixel_line_node::set_middle(void) {
   int32_t ii;
   pixel_point_node *clp_middle;
@@ -2282,10 +2049,6 @@ void pixel_line_node::set_middle(void) {
   /* 中間点を登録 */
   this->link_middle(clp_middle);
 }
-
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pixel_line_node.h"
 
 /* 3点から線分がスムースになるような中点を計算する
         * p1
@@ -2367,6 +2130,10 @@ void pixel_line_node::smooth_expand(int32_t i32_smooth_retry) {
 
       d_x1 = clp_1->get_d_xp_tgt();
       d_y1 = clp_1->get_d_yp_tgt();
+      if (kk == 0 && ii == 0) {
+        d_x2 = d_x1;
+        d_y2 = d_y1;
+      }
 
       /* スムース化 */
       if (NULL != clp_3) {
@@ -2389,13 +2156,6 @@ void pixel_line_node::smooth_expand(int32_t i32_smooth_retry) {
     }
   }
 }
-
-#ifndef _pixel_select_same_way_h_
-#define _pixel_select_same_way_h_
-
-#include <stdio.h>
-
-#include "igs_line_blur.h"  // "list_root.h" "calculator_geometry.h" "pixel_point_root.h" "pixel_line_root.h"
 
 class pixel_select_same_way_node final : public list_node {
 public:
@@ -2422,17 +2182,17 @@ private:
 class pixel_select_same_way_root final : public list_root {
 public:
   pixel_select_same_way_root(void) {
-    this->_i_mv_sw = OFF;
-    this->_i_cv_sw = OFF;
-    this->_i_pv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_cv_sw = false;
+    this->_i_pv_sw = false;
 
     this->_i32_count_max = 4;
     this->_d_length_max  = 160;
   }
   ~pixel_select_same_way_root(void) { this->mem_free(); }
-  void set_i_mv_sw(int sw) { this->_i_mv_sw = sw; }
-  void set_i_cv_sw(int sw) { this->_i_cv_sw = sw; }
-  void set_i_pv_sw(int sw) { this->_i_pv_sw = sw; }
+  void set_i_mv_sw(bool sw) { this->_i_mv_sw = sw; }
+  void set_i_cv_sw(bool sw) { this->_i_cv_sw = sw; }
+  void set_i_pv_sw(bool sw) { this->_i_pv_sw = sw; }
 
   int32_t get_i32_count_max(void) { return this->_i32_count_max; }
   void set_i32_count_max(int32_t ii) { this->_i32_count_max = ii; }
@@ -2448,7 +2208,7 @@ public:
   void mem_free(void);
 
 private:
-  int _i_mv_sw, _i_cv_sw, _i_pv_sw;
+  bool _i_mv_sw, _i_cv_sw, _i_pv_sw;
 
   int32_t _i32_count_max;
   double _d_length_max;
@@ -2464,18 +2224,6 @@ private:
                       pixel_point_node *clp_middle2,
                       pixel_point_node *clp_term2);
 };
-
-#endif              /* !_pixel_select_same_way_h_ */
-#include <math.h>   /* sqrt() */
-#include <stdlib.h> /* free(), calloc() */
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h" "pixel_select_same_way.h"
-
-/* WindowsではM_PIが見つからない */
-#if defined _MSC_VER
-#define M_PI 3.14159265358979323846
-#endif
 
 pixel_select_same_way_node *pixel_select_same_way_root::_append(
     pixel_select_same_way_node *clp_previous) {
@@ -2503,7 +2251,7 @@ void pixel_select_same_way_root::mem_free(void) {
   int32_t ii;
 
   if (NULL != this->get_clp_last()) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("pixel_select_same_way_root::mem_free()");
     }
 
@@ -2513,7 +2261,7 @@ void pixel_select_same_way_root::mem_free(void) {
       this->_remove(clp_);
       ++ii;
     }
-    if (ON == this->_i_pv_sw) {
+    if (this->_i_pv_sw) {
       pri_funct_msg_ttvr("free select same way node %d", ii);
     }
   }
@@ -2708,19 +2456,12 @@ void pixel_select_same_way_root::get_vector(double *dp_xv, double *dp_yv) {
   }
 }
 
-#ifndef _pixel_line_root_h_
-#define _pixel_line_root_h_
-
-#include <stdio.h>
-
-#include "igs_line_blur.h"  // "list_root.h" "calculator_geometry.h" "pixel_point_root.h" "pixel_line_node.h" "pixel_select_same_way.h"
-
 class pixel_line_root final : public list_root {
 public:
   pixel_line_root(void) {
-    this->_i_mv_sw = OFF;
-    this->_i_cv_sw = OFF;
-    this->_i_pv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_cv_sw = false;
+    this->_i_pv_sw = false;
 
     this->_d_bbox_x_min = 0.0;
     this->_d_bbox_x_max = 0.0;
@@ -2728,12 +2469,12 @@ public:
     this->_d_bbox_y_max = 0.0;
 
     this->_i32_smooth_retry   = 100;
-    this->_i_same_way_exec_sw = ON;
+    this->_i_same_way_exec_sw = true;
   }
   ~pixel_line_root(void) { this->mem_free(); }
-  void set_i_mv_sw(int sw) { this->_i_mv_sw = sw; }
-  void set_i_cv_sw(int sw) { this->_i_cv_sw = sw; }
-  void set_i_pv_sw(int sw) { this->_i_pv_sw = sw; }
+  void set_i_mv_sw(bool sw) { this->_i_mv_sw = sw; }
+  void set_i_cv_sw(bool sw) { this->_i_cv_sw = sw; }
+  void set_i_pv_sw(bool sw) { this->_i_pv_sw = sw; }
 
   double get_d_bbox_x_min(void) { return this->_d_bbox_x_min; }
   double get_d_bbox_x_max(void) { return this->_d_bbox_x_max; }
@@ -2742,7 +2483,7 @@ public:
 
   void set_i32_smooth_retry(int32_t i32) { this->_i32_smooth_retry = i32; }
   int32_t get_i32_smooth_retry(void) { return this->_i32_smooth_retry; }
-  void set_i_same_way_exec_sw(int sw) { this->_i_same_way_exec_sw = sw; }
+  void set_i_same_way_exec_sw(bool sw) { this->_i_same_way_exec_sw = sw; }
 
   int exec01020304(pixel_point_root *clp_pixel_point_root);
   void exec05_set_middle(void);
@@ -2768,12 +2509,12 @@ public:
   void mem_free(void);
 
 private:
-  int _i_mv_sw, _i_cv_sw, _i_pv_sw;
+  bool _i_mv_sw, _i_cv_sw, _i_pv_sw;
 
   double _d_bbox_x_min, _d_bbox_x_max, _d_bbox_y_min, _d_bbox_y_max;
 
   int32_t _i32_smooth_retry;
-  int _i_same_way_exec_sw;
+  bool _i_same_way_exec_sw;
 
   calculator_geometry _cl_cal_geom;
 
@@ -2790,9 +2531,6 @@ private:
                                       pixel_point_node *clp_point_term_expand,
                                       pixel_select_same_way_root *clp_select);
 };
-
-#endif                      /* !_pixel_line_root_h_ */
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
 
 int pixel_line_root::exec01020304(pixel_point_root *clp_pixel_point_root) {
   /* ピクセルノードの左右リンク */
@@ -2827,7 +2565,7 @@ int pixel_line_root::_exec01_link_left_right(
   pixel_point_node *clp_point, *clp_point2;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::_exec01_link_left_right()");
   }
 
@@ -2858,7 +2596,7 @@ int pixel_line_root::_exec01_link_left_right(
     clp_point2 = clp_point;
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" link left right %d", ii);
   }
 
@@ -2869,7 +2607,7 @@ int pixel_line_root::_exec02_link_up_down(
   pixel_point_node *clp_point, *clp_point2;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::_exec02_link_up_down()");
   }
 
@@ -2907,7 +2645,7 @@ int pixel_line_root::_exec02_link_up_down(
     }
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" link up down %d", ii);
   }
 
@@ -2919,9 +2657,9 @@ int pixel_line_root::_exec03_link_slant(
   pixel_point_node *clp_point, *clp_point2, *clp_point_link;
   int32_t ii, jj;
 
-  int i_left_link_sw, i_right_link_sw, i_up_link_sw;
+  bool i_left_link_sw, i_right_link_sw, i_up_link_sw;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::_exec03_link_slant()");
   }
 
@@ -2936,9 +2674,9 @@ int pixel_line_root::_exec03_link_slant(
       continue;
     }
 
-    i_left_link_sw  = OFF;
-    i_right_link_sw = OFF;
-    i_up_link_sw    = OFF;
+    i_left_link_sw  = false;
+    i_right_link_sw = false;
+    i_up_link_sw    = false;
 
     /* 全リンクの調査 */
     for (jj = 0; jj < LINK_NEAR_COUNT; ++jj) {
@@ -2948,24 +2686,24 @@ int pixel_line_root::_exec03_link_slant(
       /* 上につながっている */
       if (((clp_point_link->get_i32_xp()) == (clp_point->get_i32_xp())) &&
           ((clp_point_link->get_i32_yp()) == (clp_point->get_i32_yp() + 1))) {
-        i_up_link_sw = ON;
+        i_up_link_sw = true;
       }
       /* 左につながっている */
       if (((clp_point_link->get_i32_xp()) == (clp_point->get_i32_xp() - 1)) &&
           ((clp_point_link->get_i32_yp()) == (clp_point->get_i32_yp()))) {
-        i_left_link_sw = ON;
+        i_left_link_sw = true;
       }
       /* 右につながっている */
       if (((clp_point_link->get_i32_xp()) == (clp_point->get_i32_xp() + 1)) &&
           ((clp_point_link->get_i32_yp()) == (clp_point->get_i32_yp()))) {
-        i_right_link_sw = ON;
+        i_right_link_sw = true;
       }
     }
 
     /* 左右両方につながりあるなら、斜めにはつなげず、次へ */
-    if ((ON == i_left_link_sw) && (ON == i_right_link_sw)) continue;
+    if (i_left_link_sw && i_right_link_sw) continue;
     /* 上につながっているなら、斜めにはつなげず、次へ */
-    if (ON == i_up_link_sw) continue;
+    if (i_up_link_sw) continue;
 
     for (clp_point2 = (pixel_point_node *)clp_point->get_clp_next();
          (NULL != clp_point2)
@@ -2978,7 +2716,7 @@ int pixel_line_root::_exec03_link_slant(
       }
 
       /* 左斜め上につながるものあり */
-      if ((OFF == i_left_link_sw) &&
+      if (!i_left_link_sw &&
           ((clp_point2->get_i32_xp()) == (clp_point->get_i32_xp() - 1)) &&
           ((clp_point2->get_i32_yp()) == (clp_point->get_i32_yp() + 1))) {
         /* 双方向リンクする */
@@ -2996,7 +2734,7 @@ int pixel_line_root::_exec03_link_slant(
         ++ii;
       }
       /* 右斜め上につながるものあり */
-      if ((OFF == i_right_link_sw) &&
+      if (!i_right_link_sw &&
           ((clp_point2->get_i32_xp()) == (clp_point->get_i32_xp() + 1)) &&
           ((clp_point2->get_i32_yp()) == (clp_point->get_i32_yp() + 1))) {
         /* 双方向リンクする */
@@ -3015,7 +2753,7 @@ int pixel_line_root::_exec03_link_slant(
     }
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" link slant %d", ii);
   }
 
@@ -3027,7 +2765,7 @@ int pixel_line_root::_exec04_grouping(pixel_point_root *clp_pixel_point_root) {
   pixel_line_node *clp_line_before, *clp_line_crnt;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::_exec04_grouping()");
   }
 
@@ -3068,22 +2806,18 @@ int pixel_line_root::_exec04_grouping(pixel_point_root *clp_pixel_point_root) {
     }
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" make %d lines", this->get_i32_count());
   }
 
   return OK;
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
-
 void pixel_line_root::exec05_set_middle(void) {
   pixel_line_node *clp_line;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec05_set_middle()");
   }
 
@@ -3094,20 +2828,16 @@ void pixel_line_root::exec05_set_middle(void) {
 
     clp_line->set_middle();
   }
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" set middle point about %d lines", ii);
   }
 }
-
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
 
 void pixel_line_root::exec06_int2double_body(void) {
   pixel_line_node *clp_line;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec06_int2double_body()");
   }
 
@@ -3119,28 +2849,24 @@ void pixel_line_root::exec06_int2double_body(void) {
     clp_line->int2double_body();
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" int to double %d lines", ii);
   }
 }
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
-
 void pixel_line_root::exec07_smooth_body(void) {
   pixel_line_node *clp_line;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec07_smooth_body()");
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" smooth retry %u", this->_i32_smooth_retry);
   }
 
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start(this->get_i32_count());
   }
 
@@ -3150,18 +2876,18 @@ void pixel_line_root::exec07_smooth_body(void) {
     assert(ii < this->get_i32_count());
 
     /* カウントダウン表示中 */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       pri_funct_cv_run(ii);
     }
 
     clp_line->smooth_body(this->_i32_smooth_retry);
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" smooth %d lines", ii);
   }
 }
@@ -3170,15 +2896,15 @@ void pixel_line_root::exec10_smooth_expand(void) {
   pixel_line_node *clp_line;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec10_smooth_expand()");
   }
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" smooth retry %u", this->_i32_smooth_retry);
   }
 
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start(this->get_i32_count());
   }
 
@@ -3188,32 +2914,28 @@ void pixel_line_root::exec10_smooth_expand(void) {
     assert(ii < this->get_i32_count());
 
     /* カウントダウン表示中 */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       pri_funct_cv_run(ii);
     }
 
     clp_line->smooth_expand(this->_i32_smooth_retry);
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" smooth %d lines", ii);
   }
 }
-
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
 
 int pixel_line_root::exec08_expand_lines(
     pixel_point_root *clp_pixel_point_root) {
   pixel_line_node *clp_line;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec08_expand_lines()");
   }
 
@@ -3229,16 +2951,12 @@ int pixel_line_root::exec08_expand_lines(
     }
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" expand %d lines", ii);
   }
 
   return OK;
 }
-
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
 
 double pixel_line_root::_same_way_expand_radian_diff(
     pixel_point_node *clp_point_middle, pixel_point_node *clp_point_term,
@@ -3298,20 +3016,20 @@ void pixel_line_root::exec09_same_way_expand(
   int32_t i32_count_one, i32_count_another;
 
   /* 同方向曲げをしないときはここで抜けてしまう */
-  if (ON != this->_i_same_way_exec_sw) {
+  if (!this->_i_same_way_exec_sw) {
     return;
   }
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec09_same_way_expand()");
   }
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" select max length %g count %d",
                        clp_select->get_d_length_max(),
                        clp_select->get_i32_count_max());
   }
 
-  /* 各端点(one,anohter)ごと
+  /* 各端点(one,another)ごと
      同方向線分となる端点の近点を探し、
      それらの合成ベクトルによる角度との差を一時保管する */
   for (clp_line = (pixel_line_node *)this->get_clp_first(), ii = 0;
@@ -3334,7 +3052,7 @@ void pixel_line_root::exec09_same_way_expand(
     }
   }
 
-  /* 各端点(one,anohter)ごと
+  /* 各端点(one,another)ごと
      伸ばした線分を、一時保管した角度に曲げる */
   i32_count_one     = 0;
   i32_count_another = 0;
@@ -3375,21 +3093,17 @@ void pixel_line_root::exec09_same_way_expand(
 
   clp_select->mem_free();
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" same way expand  one %d another %d", i32_count_one,
                        i32_count_another);
   }
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
-
 void pixel_line_root::exec11_set_bbox(void) {
   pixel_line_node *clp_line;
   int32_t ii;
 
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("pixel_line_root::exec11_set_bbox()");
   }
 
@@ -3419,16 +3133,12 @@ void pixel_line_root::exec11_set_bbox(void) {
     }
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(" set bbox %d lines : min x %g y %g : max x %g y %g", ii,
                        this->_d_bbox_x_min, this->_d_bbox_y_min,
                        this->_d_bbox_x_max, this->_d_bbox_y_max);
   }
 }
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
-
 pixel_line_node *pixel_line_root::_append(pixel_line_node *clp_previous) {
   pixel_line_node *clp_new;
 
@@ -3453,7 +3163,7 @@ void pixel_line_root::mem_free(void) {
   int32_t ii;
 
   if (NULL != this->get_clp_last()) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("pixel_line_root::mem_free()");
     }
 
@@ -3462,13 +3172,11 @@ void pixel_line_root::mem_free(void) {
       this->_remove(clp_);
       ++ii;
     }
-    if (ON == this->_i_pv_sw) {
+    if (this->_i_pv_sw) {
       pri_funct_msg_ttvr("free line node %d", ii);
     }
   }
 }
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
 
 int pixel_line_root::save_not_include(pixel_point_root *clp_pixel_point_root,
                                       const char *cp_fname) {
@@ -3719,8 +3427,6 @@ int pixel_line_root::save_another_point(const char *cp_fname) {
   return OK;
 }
 
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
-
 int pixel_line_root::save_expand_lines(const char *cp_fname) {
   FILE *fp;
   int32_t ii;
@@ -3870,8 +3576,6 @@ int pixel_line_root::save_another_expand_point(const char *cp_fname) {
   return OK;
 }
 
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h"
-
 int pixel_line_root::save_expand_vector(const char *cp_fname) {
   FILE *fp;
   int32_t ii;
@@ -3918,13 +3622,6 @@ int pixel_line_root::save_expand_vector(const char *cp_fname) {
   return OK;
 }
 
-#ifndef _pixel_select_curve_blur_h_
-#define _pixel_select_curve_blur_h_
-
-#include <stdio.h>
-
-#include "igs_line_blur.h"  // "list_root.h" "calculator_geometry.h" "pixel_point_root.h" "pixel_line_root.h"
-
 class pixel_select_curve_blur_node final : public list_node {
 public:
   pixel_select_curve_blur_node(void) {
@@ -3933,7 +3630,7 @@ public:
     this->clp_near_point     = NULL;
     this->i32_near_point_pos = 0;
     this->d_length           = -1.0;
-    this->i_reverse_sw       = OFF;
+    this->i_reverse_sw       = false;
   }
   void copy(pixel_select_curve_blur_node *clp) {
     this->clp_line           = clp->clp_line;
@@ -3948,7 +3645,7 @@ public:
   pixel_point_node *clp_near_point;
   int32_t i32_near_point_pos;
   double d_length;
-  int i_reverse_sw;
+  bool i_reverse_sw;
 
 private:
 };
@@ -3956,17 +3653,17 @@ private:
 class pixel_select_curve_blur_root final : public list_root {
 public:
   pixel_select_curve_blur_root(void) {
-    this->_i_mv_sw = OFF;
-    this->_i_cv_sw = OFF;
-    this->_i_pv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_cv_sw = false;
+    this->_i_pv_sw = false;
 
     this->_i32_count_max = 4;
     this->_d_length_max  = 160;
   }
   ~pixel_select_curve_blur_root(void) { this->mem_free(); }
-  void set_i_mv_sw(int sw) { this->_i_mv_sw = sw; }
-  void set_i_cv_sw(int sw) { this->_i_cv_sw = sw; }
-  void set_i_pv_sw(int sw) { this->_i_pv_sw = sw; }
+  void set_i_mv_sw(bool sw) { this->_i_mv_sw = sw; }
+  void set_i_cv_sw(bool sw) { this->_i_cv_sw = sw; }
+  void set_i_pv_sw(bool sw) { this->_i_pv_sw = sw; }
 
   int32_t get_i32_count_max(void) { return this->_i32_count_max; }
   void set_i32_count_max(int32_t ii) { this->_i32_count_max = ii; }
@@ -3986,7 +3683,7 @@ public:
   void mem_free(void);
 
 private:
-  int _i_mv_sw, _i_cv_sw, _i_pv_sw;
+  bool _i_mv_sw, _i_cv_sw, _i_pv_sw;
 
   int32_t _i32_count_max;
   double _d_length_max;
@@ -4006,18 +3703,6 @@ private:
   double _get_line_accum_count(pixel_select_curve_blur_node *clp_select,
                                int32_t i32_blur_count);
 };
-
-#endif              /* !_pixel_select_curve_blur_h_ */
-#include <stdlib.h> /* exit() */
-#include <math.h>   /* M_PI */
-
-/* WindowsではM_PIが見つからない */
-#if defined _MSC_VER
-#define M_PI 3.14159265358979323846
-#endif
-
-#include <assert.h>         /* assert() */
-#include "igs_line_blur.h"  // "pri.h" "pixel_line_root.h" "pixel_select_curve_blur.h"
 
 pixel_select_curve_blur_node *pixel_select_curve_blur_root::_append(
     pixel_select_curve_blur_node *clp_previous) {
@@ -4045,7 +3730,7 @@ void pixel_select_curve_blur_root::mem_free(void) {
   int32_t ii;
 
   if (NULL != this->get_clp_last()) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("pixel_select_curve_blur_root::mem_free()");
     }
 
@@ -4054,7 +3739,7 @@ void pixel_select_curve_blur_root::mem_free(void) {
       this->_remove((pixel_select_curve_blur_node *)this->get_clp_last());
       ++ii;
     }
-    if (ON == this->_i_pv_sw) {
+    if (this->_i_pv_sw) {
       pri_funct_msg_ttvr("free select curve blur node %d", ii);
     }
   }
@@ -4107,7 +3792,7 @@ void pixel_select_curve_blur_root::exec(double d_xp, double d_yp,
                                         double d_effect_area_radius) {
   pixel_line_node *clp_line;
   int32_t ii, i32_pos;
-  int i_reverse_sw;
+  bool i_reverse_sw;
   pixel_point_node *clp_near_point, *clp_start_point;
   double d_length, d_radius, d_radius_1st;
   pixel_select_curve_blur_node cl_select;
@@ -4170,7 +3855,7 @@ void pixel_select_curve_blur_root::exec(double d_xp, double d_yp,
     }
 
     /* 逆方向スイッチoffしておく */
-    i_reverse_sw = OFF;
+    i_reverse_sw = false;
 
     /* 対応する部分のスタート点 */
     clp_start_point =
@@ -4197,7 +3882,7 @@ void pixel_select_curve_blur_root::exec(double d_xp, double d_yp,
       if ((M_PI / 2.0 < d_radius) && (d_radius < M_PI * 3.0 / 2.0)) {
         clp_start_point = clp_line->get_next_point_by_count(clp_near_point,
                                                             i32_blur_count / 2);
-        i_reverse_sw = ON;
+        i_reverse_sw    = true;
       }
     }
 
@@ -4292,7 +3977,7 @@ int pixel_select_curve_blur_root::get_line(int32_t i32_blur_count,
     clp_point = clp_select->clp_start_point;
 
     /* 線分合成(いきなりの変化をへらす) */
-    if (OFF == clp_select->i_reverse_sw) {
+    if (!clp_select->i_reverse_sw) {
       for (jj = 0; jj < i32_blur_count; ++jj) {
         dp_xv[jj] += (clp_point->get_d_xp_tgt() - d_xp) * d_ratio;
         dp_yv[jj] += (clp_point->get_d_yp_tgt() - d_yp) * d_ratio;
@@ -4319,10 +4004,6 @@ int pixel_select_curve_blur_root::get_line(int32_t i32_blur_count,
 
   return OK;
 }
-
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "pixel_select_curve_blur.h"
 
 int pixel_select_curve_blur_root::save(double d_xp, double d_yp,
                                        int32_t i32_blur_count,
@@ -4363,8 +4044,8 @@ int pixel_select_curve_blur_root::save(double d_xp, double d_yp,
     assert(NULL != clp_loop->clp_near_point);
 
     /* グループ(ライン)番号保存 */
-    if (fprintf(fp, "# selct number %d : reverse sw is %s\n", ii,
-                (OFF == clp_loop->i_reverse_sw) ? "off" : "on") < 0) {
+    if (fprintf(fp, "# select number %d : reverse sw is %s\n", ii,
+                (!clp_loop->i_reverse_sw ? "off" : "on")) < 0) {
       pri_funct_err_bttvr("Error : fprintf(# line number %d) returns minus",
                           ii);
       fclose(fp);
@@ -4386,7 +4067,7 @@ int pixel_select_curve_blur_root::save(double d_xp, double d_yp,
     }
 
     clp_point = clp_loop->clp_start_point;
-    if (OFF == clp_loop->i_reverse_sw) {
+    if (!clp_loop->i_reverse_sw) {
       for (jj = 0; jj < i32_blur_count; ++jj) {
         /* グループ(ライン)番号保存 */
         if (fprintf(fp, "%g %g\n", clp_point->get_d_xp_tgt(),
@@ -4422,43 +4103,16 @@ int pixel_select_curve_blur_root::save(double d_xp, double d_yp,
   return OK;
 }
 
-#ifndef __thinnest_ui16_image_h__
-#define __thinnest_ui16_image_h__
-
-#include <stdio.h>
-
-/* Windowsではstdint.hが見つからない */
-#if defined _MSC_VER
-typedef int int32_t;
-typedef unsigned short uint16_t;
-#else
-#include <stdint.h> /* for int32_t, uint16_t */
-#endif
-
 #ifndef UINT16_MAX
 #define UINT16_MAX (65535)
-#endif
-
-#ifndef OK
-#define OK (0)
-#endif
-#ifndef NG
-#define NG (-1)
-#endif
-
-#ifndef ON
-#define ON (1)
-#endif
-#ifndef OFF
-#define OFF (0)
 #endif
 
 class thinnest_ui16_image {
 public:
   thinnest_ui16_image() {
-    this->_i_mv_sw = OFF;
-    this->_i_pv_sw = OFF;
-    this->_i_cv_sw = OFF;
+    this->_i_mv_sw = false;
+    this->_i_pv_sw = false;
+    this->_i_cv_sw = false;
 
     this->_i32_xs              = 0;
     this->_i32_ys              = 0;
@@ -4474,9 +4128,9 @@ public:
   ~thinnest_ui16_image() { this->mem_free(); }
 
   /* パラメータ設定 */
-  void set_i_mv_sw(int ii) { this->_i_mv_sw = ii; }
-  void set_i_pv_sw(int ii) { this->_i_pv_sw = ii; }
-  void set_i_cv_sw(int ii) { this->_i_cv_sw = ii; }
+  void set_i_mv_sw(bool ii) { this->_i_mv_sw = ii; }
+  void set_i_pv_sw(bool ii) { this->_i_pv_sw = ii; }
+  void set_i_cv_sw(bool ii) { this->_i_cv_sw = ii; }
 
   void set_i32_xs(int32_t ii) { this->_i32_xs = ii; }
   void set_i32_ys(int32_t ii) { this->_i32_ys = ii; }
@@ -4511,9 +4165,9 @@ public:
   void mem_free(void);
 
 private:
-  int _i_mv_sw, /* Method    Verbose */
-      _i_pv_sw, /* Parameter Verbose */
-      _i_cv_sw; /* Counter   Verbose */
+  bool _i_mv_sw; /* Method    Verbose */
+  bool _i_pv_sw; /* Parameter Verbose */
+  bool _i_cv_sw; /* Counter   Verbose */
 
   int32_t _i32_xs, _i32_ys,     /* Size */
       _i32_xd, _i32_yd;         /* sub Divide */
@@ -4553,23 +4207,17 @@ private:
   void _rot90_by_clockwork(void);
 };
 
-#endif /* !__thinnest_ui16_image_h__ */
-
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 /* 閾値より大きい白線上の独立点を潰す */
 int32_t thinnest_ui16_image::exec01_fill_noise_pixel(void) {
   uint16_t *ui16p_y1, *ui16p_y2, *ui16p_y3;
   int32_t yy, i32_fill_count;
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::exec01_fill_noise_pixel()");
   }
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start(this->_i32_ys);
   }
 
@@ -4582,7 +4230,7 @@ int32_t thinnest_ui16_image::exec01_fill_noise_pixel(void) {
   i32_fill_count = 0;
   for (yy = 0; yy < this->_i32_ys; ++yy) {
     /* カウントダウン表示中 */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       pri_funct_cv_run(yy);
     }
 
@@ -4600,7 +4248,7 @@ int32_t thinnest_ui16_image::exec01_fill_noise_pixel(void) {
   }
 
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
@@ -4742,8 +4390,6 @@ int32_t thinnest_ui16_image::_exec01_fill_noise_pixel_pixel(
   /* 終了 */
   return i32_fill_count;
 }
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 void thinnest_ui16_image::exec02_scale_add_edge_pixel(void) {
   int32_t xx, yy, i32_tmp1, i32_tmp2;
   uint16_t *ui16p_src, *ui16p_src1, *ui16p_src2, *ui16p_tgt, *ui16p_tgt1,
@@ -4756,11 +4402,11 @@ void thinnest_ui16_image::exec02_scale_add_edge_pixel(void) {
   }
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::exec02_scale_add_edge_pixel()");
   }
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start(this->_i32_ys);
   }
 
@@ -4770,7 +4416,7 @@ void thinnest_ui16_image::exec02_scale_add_edge_pixel(void) {
   /* 縁以外の部分のコピー */
   for (yy = 0; yy < this->_i32_ys; ++yy) {
     /* カウントダウン表示中 */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       pri_funct_cv_run(yy);
     }
 
@@ -4783,7 +4429,7 @@ void thinnest_ui16_image::exec02_scale_add_edge_pixel(void) {
     ui16p_tgt1 += (this->_i32_xs + 2);
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
@@ -4883,10 +4529,6 @@ void thinnest_ui16_image::exec02_scale_add_edge_pixel(void) {
   this->_swap_channel();
 }
 
-#include <math.h> /* floor(), ceil() */
-
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 void thinnest_ui16_image::exec03_scale_liner(void) {
   int32_t xx, yy, i32_tgt_xs, i32_tgt_ys;
   uint16_t *ui16p_src, *ui16p_tgt;
@@ -4902,14 +4544,14 @@ void thinnest_ui16_image::exec03_scale_liner(void) {
   }
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::exec03_scale_liner()");
   }
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thi : Scale %d x %d", this->_i32_xd, this->_i32_yd);
   }
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start((this->_i32_ys - 2) * this->_i32_yd);
   }
 
@@ -4923,7 +4565,7 @@ void thinnest_ui16_image::exec03_scale_liner(void) {
   for (yy = 0; yy < i32_tgt_ys; ++yy) {
     for (xx = 0; xx < i32_tgt_xs; ++xx, ++ui16p_tgt) {
       /* カウントダウン表示中 */
-      if (ON == this->_i_cv_sw) {
+      if (this->_i_cv_sw) {
         pri_funct_cv_run(yy);
       }
 
@@ -5028,7 +4670,7 @@ void thinnest_ui16_image::exec03_scale_liner(void) {
     }
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
@@ -5040,23 +4682,21 @@ void thinnest_ui16_image::exec03_scale_liner(void) {
   this->_swap_channel();
 }
 
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 /* データB/W化 */
 void thinnest_ui16_image::exec04_bw(void) {
   int32_t xx, yy;
   uint16_t *ui16p_src, *ui16p_tgt;
 
   /* 処理実行表示 */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::exec04_bw()");
   }
   /* パラメータ表示 */
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr("thi : threshold %u", this->_ui16_threshold);
   }
   /* カウントダウン表示始め */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_start(this->_i32_ys);
   }
 
@@ -5065,7 +4705,7 @@ void thinnest_ui16_image::exec04_bw(void) {
 
   for (yy = 0L; yy < this->_i32_ys; ++yy) {
     /* カウントダウン表示中 */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       pri_funct_cv_run(yy);
     }
 
@@ -5078,7 +4718,7 @@ void thinnest_ui16_image::exec04_bw(void) {
     }
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     pri_funct_cv_end();
   }
 
@@ -5086,14 +4726,12 @@ void thinnest_ui16_image::exec04_bw(void) {
   this->_swap_channel();
 }
 
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 int thinnest_ui16_image::exec05_thin(void) {
   int32_t ii, jj, i32_pixel_count_total, i32_pixel_count_one_round,
       i32_pixel_count_one_side_tmp, i32_pixel_count_one_side[4];
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::exec05_thin()");
   }
 
@@ -5125,13 +4763,13 @@ int thinnest_ui16_image::exec05_thin(void) {
       this->_rot90_by_clockwork();
 
       /* カウントダウン表示(上下左右ひとつずつピリオド表示) */
-      if (ON == this->_i_cv_sw) {
+      if (this->_i_cv_sw) {
         (void)fprintf(stdout, ".");
         (void)fflush(stdout);
       }
     }
     /* カウントダウン表示(上下左右やって"....|"となる) */
-    if (ON == this->_i_cv_sw) {
+    if (this->_i_cv_sw) {
       (void)fprintf(stdout, "|");
       (void)fflush(stdout);
       /* 5 x 10カラムで改行 */
@@ -5144,12 +4782,12 @@ int thinnest_ui16_image::exec05_thin(void) {
     if (i32_pixel_count_one_round <= 0) break;
   }
   /* カウントダウン表示終了 */
-  if (ON == this->_i_cv_sw) {
+  if (this->_i_cv_sw) {
     (void)fprintf(stdout, "\nthin line ... end.\n");
     (void)fflush(stdout);
   }
 
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr("thi : total %d loop, and %ld pixel deleted", ii,
                        i32_pixel_count_total);
     pri_funct_msg_ttvr(
@@ -5161,15 +4799,12 @@ int thinnest_ui16_image::exec05_thin(void) {
   /* 正常終了 */
   return OK;
 }
-#include <stdlib.h> /* free(), calloc() */
-
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
 
 /* メモリ開放 */
 void thinnest_ui16_image::mem_free(void) {
 #if 0
 	if (NULL !=	this->_ui16p_channel[0]) {
-		if (ON == this->_i_mv_sw) {
+		if (this->_i_mv_sw) {
 			pri_funct_msg_ttvr( "thinnest_ui16_image::mem_free()" );
 		}
 
@@ -5179,7 +4814,7 @@ void thinnest_ui16_image::mem_free(void) {
 	}
 #endif
   if (NULL != this->memory_free_this_) {
-    if (ON == this->_i_mv_sw) {
+    if (this->_i_mv_sw) {
       pri_funct_msg_ttvr("thinnest_ui16_image::mem_free() <%x>",
                          this->memory_free_this_);
     }
@@ -5197,10 +4832,10 @@ int thinnest_ui16_image::mem_alloc(void) {
   this->mem_free();
 
   /* 処理ごとのメッセージ */
-  if (ON == this->_i_mv_sw) {
+  if (this->_i_mv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::mem_alloc()");
   }
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr(
         "alloc ui16_image memory (%d+%d) x (%d+%d) x %d x %d bytes",
         this->_i32_xs * this->_i32_xd, 2, this->_i32_ys * this->_i32_yd, 2, 2,
@@ -5211,7 +4846,7 @@ int thinnest_ui16_image::mem_alloc(void) {
       (uint16_t *)calloc((this->_i32_xs * this->_i32_xd + 2) *
                              (this->_i32_ys * this->_i32_yd + 2) * 2,
                          sizeof(uint16_t));
-  if (ON == this->_i_pv_sw) {
+  if (this->_i_pv_sw) {
     pri_funct_msg_ttvr("thinnest_ui16_image::mem_alloc() memory <%x>",
                        this->memory_free_this_);
   }
@@ -5227,20 +4862,16 @@ int thinnest_ui16_image::mem_alloc(void) {
   return OK;
 }
 
-#include <assert.h> /* assert() */
-
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 int32_t thinnest_ui16_image::_one_side_thinner(void) {
   uint16_t *ui16p_src_y1, *ui16p_src_y2, *ui16p_src_y3, *ui16p_tgt;
   int32_t yy, i32_delete_count;
 
   /* 処理ごとのメッセージ */
-  /******if (ON == this->_i_mv_sw) {
+  /******if (this->_i_mv_sw) {
           pri_funct_msg_ttvr( "thinnest_ui16_image::_one_side_thinner()" );
   }******/
   /* カウントダウン表示始め */
-  // if (ON == this->_i_cv_sw) { pri_funct_cv_start( this->_i32_ys ); }
+  // if (this->_i_cv_sw) { pri_funct_cv_start( this->_i32_ys ); }
 
   /* 始めのスキャンライン位置(画像から外れているものはNULLをいれる) */
   ui16p_src_y1 = this->get_ui16p_src_channel() + this->_i32_xs;
@@ -5252,7 +4883,7 @@ int32_t thinnest_ui16_image::_one_side_thinner(void) {
   i32_delete_count = 0;
   for (yy = 0; yy < this->_i32_ys; ++yy) {
     /* カウントダウン表示中 */
-    // if (ON == this->_i_cv_sw) { pri_funct_cv_run(yy); }
+    // if (this->_i_cv_sw) { pri_funct_cv_run(yy); }
 
     /* スキャンライン(とその前後のスキャンライン)毎の処理 */
     i32_delete_count += this->_one_side_thinner_scanline(
@@ -5269,7 +4900,7 @@ int32_t thinnest_ui16_image::_one_side_thinner(void) {
   }
 
   /* カウントダウン表示終了 */
-  // if (ON == this->_i_cv_sw) { pri_funct_cv_end(); }
+  // if (this->_i_cv_sw) { pri_funct_cv_end(); }
 
   /* 処理終了したらsrc,tgt画像交換 */
   this->_swap_channel();
@@ -5368,7 +4999,7 @@ int32_t thinnest_ui16_image::_one_side_thinner_pixel(
     uint16_t *ui16p_tgt) {
   int32_t i32_delete_count;
   long l_off_count, l_white_count;
-  int i_sw, i_sw2;
+  bool i_sw, i_sw2;
 
   /* ui16p_src_x2bがNULLであってはならない */
   assert(NULL != ui16p_src_x2b);
@@ -5377,63 +5008,63 @@ int32_t thinnest_ui16_image::_one_side_thinner_pixel(
   i32_delete_count = 0;
   l_off_count      = 0L;
   l_white_count    = 0L;
-  i_sw = i_sw2 = OFF;
+  i_sw = i_sw2 = false;
 
   /* 時計回り(右回り)に見ていく */
   /* 始め */
   if (NULL != (ui16p_src_x1a)) {
-    i_sw = (0 < (*ui16p_src_x1a)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x1a);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   /* 次 ... */
   if (NULL != (ui16p_src_x1b)) {
-    i_sw = (0 < (*ui16p_src_x1b)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x1b);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   if (NULL != (ui16p_src_x1c)) {
-    i_sw = (0 < (*ui16p_src_x1c)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x1c);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   if (NULL != (ui16p_src_x2c)) {
-    i_sw = (0 < (*ui16p_src_x2c)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x2c);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   if (NULL != (ui16p_src_x3c)) {
-    i_sw = (0 < (*ui16p_src_x3c)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x3c);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   if (NULL != (ui16p_src_x3b)) {
-    i_sw = (0 < (*ui16p_src_x3b)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x3b);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   if (NULL != (ui16p_src_x3a)) {
-    i_sw = (0 < (*ui16p_src_x3a)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x3a);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   if (NULL != (ui16p_src_x2a)) {
-    i_sw = (0 < (*ui16p_src_x2a)) ? ON : OFF;
-    if (ON == i_sw) ++l_white_count;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x2a);
+    if (i_sw) ++l_white_count;
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
   /* 調査の開始点のみがゼロのときのため(l_off_count)開始点を再度調査する */
   if (NULL != (ui16p_src_x1a)) {
-    i_sw = (0 < (*ui16p_src_x1a)) ? ON : OFF;
-    if ((i_sw != i_sw2) && (OFF == i_sw)) ++l_off_count;
+    i_sw = 0 < (*ui16p_src_x1a);
+    if (!i_sw && i_sw2) ++l_off_count;
     i_sw2 = i_sw;
   }
 
@@ -5456,8 +5087,6 @@ int32_t thinnest_ui16_image::_one_side_thinner_pixel(
   return i32_delete_count;
 }
 
-#include "igs_line_blur.h"  // "pri.h" "thinnest_ui16_image.h"
-
 /* 時計回りに90度回転 */
 void thinnest_ui16_image::_rot90_by_clockwork(void) {
   int32_t i32_tmp;
@@ -5465,18 +5094,18 @@ void thinnest_ui16_image::_rot90_by_clockwork(void) {
   uint16_t *ui16p_src, *ui16p_tgt_y, *ui16p_tgt_x;
 
   /* 処理ごとのメッセージ */
-  /******if (ON == this->_i_mv_sw) {
+  /******if (this->_i_mv_sw) {
           pri_funct_msg_ttvr( "thinnest_ui16_image::_rot90_by_clockwork()" );
   }******/
   /* カウントダウン表示始め */
-  // if (ON == this->_i_cv_sw) { pri_funct_cv_start( this->_i32_ys ); }
+  // if (this->_i_cv_sw) { pri_funct_cv_start( this->_i32_ys ); }
 
   ui16p_src   = this->get_ui16p_src_channel();
   ui16p_tgt_y = this->get_ui16p_tgt_channel() + (this->_i32_ys - 1);
 
   for (yy = 0L; yy < this->_i32_ys; ++yy) {
     /* カウントダウン表示中 */
-    // if (ON == this->_i_cv_sw) { pri_funct_cv_run(yy); }
+    // if (this->_i_cv_sw) { pri_funct_cv_run(yy); }
 
     ui16p_tgt_x = ui16p_tgt_y;
     for (xx = 0L; xx < this->_i32_xs; ++xx) {
@@ -5487,7 +5116,7 @@ void thinnest_ui16_image::_rot90_by_clockwork(void) {
     --ui16p_tgt_y;
   }
   /* カウントダウン表示終了 */
-  // if (ON == this->_i_cv_sw) { pri_funct_cv_end(); }
+  // if (this->_i_cv_sw) { pri_funct_cv_end(); }
 
   /* 横と縦のサイズを交換 */
   i32_tmp       = this->_i32_xs;
@@ -5501,9 +5130,6 @@ void thinnest_ui16_image::_rot90_by_clockwork(void) {
   /* 処理終了したらsrc,tgt画像交換 */
   this->_swap_channel();
 }
-#include <stdexcept>
-
-#include "igs_line_blur.h"  // "brush_curve_blur.h" "igs_line_blur.h"
 
 template <class T>
 void igs_line_blur_brush_curve_point_put_image_template_(
@@ -5511,10 +5137,10 @@ void igs_line_blur_brush_curve_point_put_image_template_(
     ,
     const int width  // no_margin
     ,
-    const int channels, T *image_top  // no_margin
-    ) {
+    const int out_wrap, const int channels, T *image_top  // no_margin
+) {
   for (int zz = 0; zz < channels; ++zz) {
-    image_top[yp * channels * width + xp * channels + zz] =
+    image_top[yp * channels * out_wrap + xp * channels + zz] =
         static_cast<T>(dp_pixel[zz]);
   }
 }
@@ -5529,8 +5155,9 @@ void igs_line_blur_brush_curve_point_put_image_(
     ,
     const int width  // no_margin
     ,
-    const int channels, const int bits, void *out  // no_margin
-    ) {
+    const int out_wrap, const int channels, const int bits,
+    void *out  // no_margin
+) {
   if ((xp < 0) && (width <= xp) && (yp < 0) && (height <= yp)) {
     throw std::domain_error(
         "Error : igs::line_blur::_brush_curve_point_put_image(-)");
@@ -5538,28 +5165,27 @@ void igs_line_blur_brush_curve_point_put_image_(
 
   if (16 == bits) {
     igs_line_blur_brush_curve_point_put_image_template_(
-        cl_brush_curve_blur.get_dp_pixel(), xp, yp, height, width, channels,
-        static_cast<unsigned short *>(out));
+        cl_brush_curve_blur.get_dp_pixel(), xp, yp, height, width, out_wrap,
+        channels, static_cast<unsigned short *>(out));
   } else if (8 == bits) {
     igs_line_blur_brush_curve_point_put_image_template_(
-        cl_brush_curve_blur.get_dp_pixel(), xp, yp, height, width, channels,
-        static_cast<unsigned char *>(out));
+        cl_brush_curve_blur.get_dp_pixel(), xp, yp, height, width, out_wrap,
+        channels, static_cast<unsigned char *>(out));
   }
 }
-#include "igs_line_blur.h"  // "brush_curve_blur.h"
 
 template <class T>
 void igs_line_blur_brush_curve_line_get_image_template_(
-    const T *image_top, int height, int width, int channels, int i32_blur_count,
-    double *xp_array, double *yp_array, double *linepixels_array, double xp,
-    double yp) {
+    const T *image_top, int height, int width, int in_wrap, int channels,
+    int i32_blur_count, double *xp_array, double *yp_array,
+    double *linepixels_array, double xp, double yp) {
   for (int ii = 0; ii < i32_blur_count; ++ii) {
     const int xx = (int)(xp_array[ii] + xp + 0.5);
     const int yy = (int)(yp_array[ii] + yp + 0.5);
     if ((0 <= xx) && (xx < width) && (0 <= yy) && (yy < height)) {
       for (int zz = 0; zz < channels; ++zz) {
         linepixels_array[ii * CHANNEL_COUNT + zz] =
-            (double)(image_top[yy * channels * width + xx * channels + zz]) +
+            (double)(image_top[yy * channels * in_wrap + xx * channels + zz]) +
             0.999999;
       }
     } else {
@@ -5577,45 +5203,34 @@ double xp, double yp
  --> ピクセルの真中が原点
 */
 void igs_line_blur_brush_curve_line_get_image_(
-    brush_curve_blur &cl_brush_curve_blur, const void *in  // no_margin
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, double xp, double yp) {
+    brush_curve_blur &cl_brush_curve_blur, const void *in,  // no_margin
+    const int height,                                       // no_margin
+    const int width,                                        // no_margin
+    const int in_wrap, const int channels, const int bits, double xp,
+    double yp) {
   if (16 == bits) {
     igs_line_blur_brush_curve_line_get_image_template_(
-        static_cast<const unsigned short *>(in), height, width, channels,
-        cl_brush_curve_blur.get_i32_count(), cl_brush_curve_blur.get_dp_xp(),
-        cl_brush_curve_blur.get_dp_yp(),
+        static_cast<const unsigned short *>(in), height, width, in_wrap,
+        channels, cl_brush_curve_blur.get_i32_count(),
+        cl_brush_curve_blur.get_dp_xp(), cl_brush_curve_blur.get_dp_yp(),
         cl_brush_curve_blur.get_dp_linepixels(), xp, yp);
   } else if (8 == bits) {
     igs_line_blur_brush_curve_line_get_image_template_(
-        static_cast<const unsigned char *>(in), height, width, channels,
-        cl_brush_curve_blur.get_i32_count(), cl_brush_curve_blur.get_dp_xp(),
-        cl_brush_curve_blur.get_dp_yp(),
+        static_cast<const unsigned char *>(in), height, width, in_wrap,
+        channels, cl_brush_curve_blur.get_i32_count(),
+        cl_brush_curve_blur.get_dp_xp(), cl_brush_curve_blur.get_dp_yp(),
         cl_brush_curve_blur.get_dp_linepixels(), xp, yp);
   }
 }
-#include <iostream>
-#include <string.h> /* memcpy() */
-
-#include "igs_line_blur.h"  // "pri.h" "brush_curve_blur.h" "pixel_select_curve_blur.h" "pixel_line_root.h" "igs_line_blur.h"
-
 int igs_line_blur_brush_curve_blur_subpixel_(
     brush_curve_blur &cl_brush_curve_blur,
     pixel_select_curve_blur_root &cl_pixel_select_curve_blur_root,
-    pixel_line_root &cl_pixel_line_root
-
-    ,
-    const void *in  // no_margin
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, int32_t xx, int32_t yy) {
+    pixel_line_root &cl_pixel_line_root,
+    const void *in,    // no_margin
+    const int height,  // no_margin
+    const int width,   // no_margin
+    const int in_wrap, const int channels, const int bits, int32_t xx,
+    int32_t yy) {
   int32_t i32_subpixel, xsub, ysub;
 
   i32_subpixel = cl_brush_curve_blur.get_i32_subpixel_divide();
@@ -5641,7 +5256,7 @@ int igs_line_blur_brush_curve_blur_subpixel_(
 
       /* 線分の各ピクセル値を取得 */
       igs_line_blur_brush_curve_line_get_image_(
-          cl_brush_curve_blur, in, height, width, channels, bits,
+          cl_brush_curve_blur, in, height, width, in_wrap, channels, bits,
           (double)xx + (double)xsub / i32_subpixel - 0.5,
           (double)yy + (double)ysub / i32_subpixel - 0.5);
       /* サブピクセル値を計算 */
@@ -5652,24 +5267,20 @@ int igs_line_blur_brush_curve_blur_subpixel_(
 }
 
 int igs_line_blur_brush_curve_blur_all_(
-    int mv_sw, int pv_sw, int cv_sw, brush_curve_blur &cl_brush_curve_blur,
+    bool mv_sw, bool pv_sw, bool cv_sw, brush_curve_blur &cl_brush_curve_blur,
     pixel_select_curve_blur_root &cl_pixel_select_curve_blur_root,
-    pixel_line_root &cl_pixel_line_root
-
-    ,
-    const void *in  // no_margin
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, void *out  // no_margin
-    ) {
+    pixel_line_root &cl_pixel_line_root,
+    const void *in,    // no_margin
+    const int height,  // no_margin
+    const int width,   // no_margin
+    const int in_wrap, const int out_wrap, const int channels, const int bits,
+    void *out  // no_margin
+) {
   /* 処理ごとのメッセージ */
-  if (ON == mv_sw) {
+  if (mv_sw) {
     std::cout << "igs::line_blur::_brush_curve_blur_all()" << std::endl;
   }
-  if (ON == pv_sw) {
+  if (pv_sw) {
     std::cout << " curve blur points count is " << std::endl
               << cl_brush_curve_blur.get_i32_count() << std::endl
               << " power is " << std::endl
@@ -5690,36 +5301,44 @@ int igs_line_blur_brush_curve_blur_all_(
   cl_brush_curve_blur.init_ratio_array();
 
   /* 画像をinからoutへコピーしておく */
-  (void)memcpy(out, in, height * width * channels * ((16 == bits) ? 2 : 1));
+  for (int yy = 0; yy < height; yy++) {
+    memcpy((unsigned char *)out +
+               (yy * out_wrap * channels * ((16 == bits) ? 2 : 1)),
+           (unsigned char *)in +
+               (yy * in_wrap * channels * ((16 == bits) ? 2 : 1)),
+           (width * channels * ((16 == bits) ? 2 : 1)));
+  }
+  //(void)memcpy(out, in, height * width * channels * ((16 == bits) ? 2 : 1));
   /* カウントダウン表示始め */
-  if (ON == cv_sw) {
+  if (cv_sw) {
     pri_funct_cv_start(height);
   }
 
   for (int yy = 0; yy < height; ++yy) {
     /* カウントダウン表示中 */
-    if (ON == cv_sw) {
+    if (cv_sw) {
       pri_funct_cv_run(yy);
     }
 
     for (int xx = 0; xx < width; ++xx) {
       if (OK == igs_line_blur_brush_curve_blur_subpixel_(
                     cl_brush_curve_blur, cl_pixel_select_curve_blur_root,
-                    cl_pixel_line_root, in, height, width, channels, bits, xx,
-                    yy)) {
+                    cl_pixel_line_root, in, height, width, in_wrap, channels,
+                    bits, xx, yy)) {
         /* ピクセル値を計算 */
         cl_brush_curve_blur.set_pixel_value();
 
         /* 結果をピクセルへ置く
 (取ったものと別の画像におくこと) */
-        igs_line_blur_brush_curve_point_put_image_(
-            cl_brush_curve_blur, xx, yy, height, width, channels, bits, out);
+        igs_line_blur_brush_curve_point_put_image_(cl_brush_curve_blur, xx, yy,
+                                                   height, width, out_wrap,
+                                                   channels, bits, out);
       }
     }
   }
 
   /* カウントダウン表示終了 */
-  if (ON == cv_sw) {
+  if (cv_sw) {
     pri_funct_cv_end();
   }
 
@@ -5729,14 +5348,10 @@ int igs_line_blur_brush_curve_blur_all_(
   return OK;
 }
 
-#include <math.h> /* floor() */
-
-#include "igs_line_blur.h"  // "brush_smudge_circle.h"
-
 template <class T>
 void igs_line_blur_brush_smudge_get_image_template_(
-    T *in, int height, int width, int channels, double x1, double y1, double x2,
-    double y2, double d_subsize, double *dp_image) {
+    T *in, int height, int width, int in_wrap, int channels, double x1,
+    double y1, double x2, double y2, double d_subsize, double *dp_image) {
   /* 保存(復元)位置 */
   int x1p = (int)floor(x1 + d_subsize / 2.0);
   int x2p = (int)floor(x2 - d_subsize / 2.0);
@@ -5749,7 +5364,7 @@ void igs_line_blur_brush_smudge_get_image_template_(
         for (int zz = 0; zz < 4; ++zz) {
           if (zz < channels) {
             dp_image[zz] =
-                (double)(in[yy * channels * width + xx * channels + zz]) +
+                (double)(in[yy * channels * in_wrap + xx * channels + zz]) +
                 0.999999;
           } else {
             /* 本来来てはいけない条件なので意味のない値にしとく */
@@ -5765,37 +5380,35 @@ void igs_line_blur_brush_smudge_get_image_template_(
 }
 
 void igs_line_blur_brush_smudge_get_image_(
-    brush_smudge_circle &cl_brush_smudge_circle, const void *in  // no_margin
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, double d_xp, double d_yp) {
+    brush_smudge_circle &cl_brush_smudge_circle, const void *in,  // no_margin
+    const int height,                                             // no_margin
+    const int width,                                              // no_margin
+    const int in_wrap, const int channels, const int bits, double d_xp,
+    double d_yp) {
   /* 画像上に置いたブラシの範囲 */
   double x1, y1, x2, y2;
   cl_brush_smudge_circle.get_dp_area(d_xp, d_yp, &x1, &y1, &x2, &y2);
 
   if (16 == bits) {
     igs_line_blur_brush_smudge_get_image_template_(
-        static_cast<const unsigned short *>(in), height, width, channels, x1,
-        y1, x2, y2, 1.0 / cl_brush_smudge_circle.get_i32_subpixel_divide(),
+        static_cast<const unsigned short *>(in), height, width, in_wrap,
+        channels, x1, y1, x2, y2,
+        1.0 / cl_brush_smudge_circle.get_i32_subpixel_divide(),
         cl_brush_smudge_circle.get_dp_pixel_image());
   } else if (8 == bits) {
     igs_line_blur_brush_smudge_get_image_template_(
-        static_cast<const unsigned char *>(in), height, width, channels, x1, y1,
-        x2, y2, 1.0 / cl_brush_smudge_circle.get_i32_subpixel_divide(),
+        static_cast<const unsigned char *>(in), height, width, in_wrap,
+        channels, x1, y1, x2, y2,
+        1.0 / cl_brush_smudge_circle.get_i32_subpixel_divide(),
         cl_brush_smudge_circle.get_dp_pixel_image());
   }
 }
-#include <math.h> /* floor() */
-
-#include "igs_line_blur.h"  // "brush_smudge_circle.h"
 
 template <class T>
 void igs_line_blur_brush_smudge_put_image_template_(
     double x1, double y1, double x2, double y2, double d_subsize,
-    double *dp_image, int height, int width, int channels, T *out) {
+    double *dp_image, int height, int width, int out_wrap, int channels,
+    T *out) {
   /* 保存(復元)位置 */
   int x1p = (int)floor(x1 + d_subsize / 2.0);
   int x2p = (int)floor(x2 - d_subsize / 2.0);
@@ -5807,8 +5420,8 @@ void igs_line_blur_brush_smudge_put_image_template_(
       if ((0.0 < dp_image[4]) && (0 <= xx) && (xx < width) && (0 <= yy) &&
           (yy < height)) {
         for (int zz = 0; zz < channels; ++zz) {
-          out[yy * channels * width + xx * channels + zz] = static_cast<T>(
-              (double)out[yy * channels * width + xx * channels + zz] *
+          out[yy * channels * out_wrap + xx * channels + zz] = static_cast<T>(
+              (double)out[yy * channels * out_wrap + xx * channels + zz] *
                   (1.0 - dp_image[4]) +
               dp_image[zz]);
         }
@@ -5819,12 +5432,11 @@ void igs_line_blur_brush_smudge_put_image_template_(
 
 void igs_line_blur_brush_smudge_put_image_(
     brush_smudge_circle &cl_brush_smudge_circle, double d_xp, double d_yp,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, void *out  // no_margin
-    ) {
+    const int height,  // no_margin
+    const int width,   // no_margin
+    const int out_wrap, const int channels, const int bits,
+    void *out  // no_margin
+) {
   /* 画像上に置いたブラシの範囲 */
   double x1, y1, x2, y2;
   cl_brush_smudge_circle.get_dp_area(d_xp, d_yp, &x1, &y1, &x2, &y2);
@@ -5832,28 +5444,22 @@ void igs_line_blur_brush_smudge_put_image_(
   if (16 == bits) {
     igs_line_blur_brush_smudge_put_image_template_(
         x1, y1, x2, y2, 1.0 / cl_brush_smudge_circle.get_i32_subpixel_divide(),
-        cl_brush_smudge_circle.get_dp_pixel_image(), height, width, channels,
-        static_cast<unsigned short *>(out));
+        cl_brush_smudge_circle.get_dp_pixel_image(), height, width, out_wrap,
+        channels, static_cast<unsigned short *>(out));
   } else if (8 == bits) {
     igs_line_blur_brush_smudge_put_image_template_(
         x1, y1, x2, y2, 1.0 / cl_brush_smudge_circle.get_i32_subpixel_divide(),
-        cl_brush_smudge_circle.get_dp_pixel_image(), height, width, channels,
-        static_cast<unsigned char *>(out));
+        cl_brush_smudge_circle.get_dp_pixel_image(), height, width, out_wrap,
+        channels, static_cast<unsigned char *>(out));
   }
 }
-#include <stdexcept>
-
-#include "igs_line_blur.h"  // "brush_smudge_circle.h"
 
 void igs_line_blur_brush_smudge_line_(
-    brush_smudge_circle &cl_brush_smudge_circle, const void *in  // no_margin
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, void *out  // no_margin
-    ,
+    brush_smudge_circle &cl_brush_smudge_circle, const void *in,  // no_margin
+    const int height,                                             // no_margin
+    const int width,                                              // no_margin
+    const int in_wrap, const int out_wrap, const int channels, const int bits,
+    void *out,  // no_margin
     pixel_line_node *clp_line) {
   pixel_point_node *clp_one_expand, *clp_another_expand, *clp_crnt;
   int32_t ii;
@@ -5870,7 +5476,7 @@ void igs_line_blur_brush_smudge_line_(
   clp_crnt = clp_line->get_clp_link_middle();
   /* サブピクセルメモリーに画像を得る */
   igs_line_blur_brush_smudge_get_image_(
-      cl_brush_smudge_circle, in, height, width, channels, bits,
+      cl_brush_smudge_circle, in, height, width, in_wrap, channels, bits,
       clp_crnt->get_d_xp_tgt(), clp_crnt->get_d_yp_tgt());
   /* 画像上に置いたブラシの範囲 */
   cl_brush_smudge_circle.get_dp_area(clp_crnt->get_d_xp_tgt(),
@@ -5897,7 +5503,7 @@ void igs_line_blur_brush_smudge_line_(
     if ((0.0 <= d_x2) && (d_x1 < width) && (0.0 <= d_y2) && (d_y1 < height)) {
       /* 画像を得る */
       igs_line_blur_brush_smudge_get_image_(
-          cl_brush_smudge_circle, in, height, width, channels, bits,
+          cl_brush_smudge_circle, in, height, width, in_wrap, channels, bits,
           clp_crnt->get_d_xp_tgt(), clp_crnt->get_d_yp_tgt());
       /* サブピクセル画像にする */
       cl_brush_smudge_circle.to_subpixel_from_pixel(d_x1, d_y1, d_x2, d_y2);
@@ -5908,7 +5514,8 @@ void igs_line_blur_brush_smudge_line_(
       /* 画像を置く */
       igs_line_blur_brush_smudge_put_image_(
           cl_brush_smudge_circle, clp_crnt->get_d_xp_tgt(),
-          clp_crnt->get_d_yp_tgt(), height, width, channels, bits, out);
+          clp_crnt->get_d_yp_tgt(), height, width, out_wrap, channels, bits,
+          out);
     }
     /* 終点 */
     // if (clp_another_expand == clp_crnt) break;
@@ -5918,7 +5525,7 @@ void igs_line_blur_brush_smudge_line_(
   clp_crnt = clp_line->get_clp_link_middle();
   /* サブピクセルメモリーに画像を得る */
   igs_line_blur_brush_smudge_get_image_(
-      cl_brush_smudge_circle, in, height, width, channels, bits,
+      cl_brush_smudge_circle, in, height, width, in_wrap, channels, bits,
       clp_crnt->get_d_xp_tgt(), clp_crnt->get_d_yp_tgt());
   /* 画像上に置いたブラシの範囲 */
   cl_brush_smudge_circle.get_dp_area(clp_crnt->get_d_xp_tgt(),
@@ -5947,7 +5554,7 @@ void igs_line_blur_brush_smudge_line_(
     if ((0.0 <= d_x2) && (d_x1 < width) && (0.0 <= d_y2) && (d_y1 < height)) {
       /* 画像を得る */
       igs_line_blur_brush_smudge_get_image_(
-          cl_brush_smudge_circle, in, height, width, channels, bits,
+          cl_brush_smudge_circle, in, height, width, in_wrap, channels, bits,
           clp_crnt->get_d_xp_tgt(), clp_crnt->get_d_yp_tgt());
       /* サブピクセル画像にする */
       cl_brush_smudge_circle.to_subpixel_from_pixel(d_x1, d_y1, d_x2, d_y2);
@@ -5958,35 +5565,29 @@ void igs_line_blur_brush_smudge_line_(
       /* 画像を置く */
       igs_line_blur_brush_smudge_put_image_(
           cl_brush_smudge_circle, clp_crnt->get_d_xp_tgt(),
-          clp_crnt->get_d_yp_tgt(), height, width, channels, bits, out);
+          clp_crnt->get_d_yp_tgt(), height, width, out_wrap, channels, bits,
+          out);
     }
     /* 終点 */
     // if (clp_one_expand == clp_crnt) break;
   }
 }
 
-#include <iostream>
-#include <string.h> /* memcpy() */
-
-#include "igs_line_blur.h"  // "pri.h"
-
 void igs_line_blur_brush_smudge_all_(
-    int mv_sw, int pv_sw, int cv_sw,
+    bool mv_sw, bool pv_sw, bool cv_sw,
     brush_smudge_circle &cl_brush_smudge_circle,
-    pixel_line_root &cl_pixel_line_root, const void *in  // no_margin
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits, void *out  // no_margin
-    ) {
+    pixel_line_root &cl_pixel_line_root, const void *in,  // no_margin
+    const int height,                                     // no_margin
+    const int width,                                      // no_margin
+    const int in_wrap, const int out_wrap, const int channels, const int bits,
+    void *out  // no_margin
+) {
   /* 処理ごとのメッセージ */
-  if (ON == mv_sw) {
+  if (mv_sw) {
     std::cout << "igs::line_expand::_brush_smudge_all()" << std::endl;
   }
 
-  if (ON == pv_sw) {
+  if (pv_sw) {
     std::cout << " smudge ratio " << cl_brush_smudge_circle.get_d_ratio()
               << std::endl
               << " smudge brush size by pixel "
@@ -6002,10 +5603,16 @@ void igs_line_blur_brush_smudge_all_(
   }
 
   /* 画像をinからoutへコピーしておく */
-  (void)memcpy(out, in, height * width * channels * ((16 == bits) ? 2 : 1));
+  for (int yy = 0; yy < height; yy++) {
+    memcpy((unsigned char *)out +
+               (yy * out_wrap * channels * ((16 == bits) ? 2 : 1)),
+           (unsigned char *)in +
+               (yy * in_wrap * channels * ((16 == bits) ? 2 : 1)),
+           (width * channels * ((16 == bits) ? 2 : 1)));
+  }
 
   /* カウントダウン表示始め */
-  if (ON == cv_sw) {
+  if (cv_sw) {
     pri_funct_cv_start(cl_pixel_line_root.get_i32_count());
   }
 
@@ -6020,25 +5627,20 @@ void igs_line_blur_brush_smudge_all_(
     }
 
     /* カウントダウン表示中 */
-    if (ON == cv_sw) {
+    if (cv_sw) {
       pri_funct_cv_run(ii);
     }
-
     igs_line_blur_brush_smudge_line_(cl_brush_smudge_circle, in, height, width,
-                                     channels, bits, out, clp_line);
+                                     in_wrap, out_wrap, channels, bits, out,
+                                     clp_line);
   }
   /* カウントダウン表示終了 */
-  if (ON == cv_sw) {
+  if (cv_sw) {
     pri_funct_cv_end();
   }
 }
 
-#include <iostream>
-#include <stdexcept>
-
-#include "igs_line_blur.h"  // "pri.h"
-
-void igs_line_blur_image_get_(const int mv_sw, const int cv_sw,
+void igs_line_blur_image_get_(const bool mv_sw, const bool cv_sw,
                               const long reference_channel,
                               thinnest_ui16_image &cl_thinnest_ui16_image
 
@@ -6049,9 +5651,10 @@ void igs_line_blur_image_get_(const int mv_sw, const int cv_sw,
                               ,
                               const int width  // no_margin
                               ,
-                              const int channels, const int bits) {
+                              const int in_wrap, const int channels,
+                              const int bits) {
   /* 処理ごとのメッセージ */
-  if (ON == mv_sw) {
+  if (mv_sw) {
     std::cout << "igs_line_blur_image_get_()" << std::endl
               << "com : reference channel " << reference_channel << std::endl;
   }
@@ -6061,18 +5664,19 @@ void igs_line_blur_image_get_(const int mv_sw, const int cv_sw,
   unsigned short *out_incr = cl_thinnest_ui16_image.get_ui16p_src_channel();
 
   /* カウントダウン表示始め */
-  if (ON == cv_sw) {
+  if (cv_sw) {
     pri_funct_cv_start(i32_ys);
   }
 
   if (8 == bits) {
-    const unsigned char *in_incr = static_cast<const unsigned char *>(in);
-    in_incr += reference_channel;
     for (int yy = 0; yy < i32_ys; ++yy) {
       /* カウントダウン表示中 */
-      if (ON == cv_sw) {
+      if (cv_sw) {
         pri_funct_cv_run(yy);
       }
+      const unsigned char *in_incr = static_cast<const unsigned char *>(in);
+      in_incr += (yy * in_wrap * channels);
+      in_incr += reference_channel;
 
       for (int xx = 0; xx < i32_xs; ++xx) {
         /* 8bits -> 16bits変換して格納 */
@@ -6084,14 +5688,14 @@ void igs_line_blur_image_get_(const int mv_sw, const int cv_sw,
       }
     }
   } else if (16 == bits) {
-    const unsigned short *in_incr = static_cast<const unsigned short *>(in);
-    in_incr += reference_channel;
-
     for (int yy = 0; yy < i32_ys; ++yy) {
       /* カウントダウン表示中 */
-      if (ON == cv_sw) {
+      if (cv_sw) {
         pri_funct_cv_run(yy);
       }
+      const unsigned short *in_incr = static_cast<const unsigned short *>(in);
+      in_incr += (yy * in_wrap * channels);
+      in_incr += reference_channel;
 
       for (int xx = 0; xx < i32_xs; ++xx) {
         *out_incr = *in_incr;
@@ -6105,67 +5709,38 @@ void igs_line_blur_image_get_(const int mv_sw, const int cv_sw,
   }
 
   /* カウントダウン表示終了 */
-  if (ON == cv_sw) {
+  if (cv_sw) {
     pri_funct_cv_end();
   }
 }
-}
-
-#include <iostream>
-#include <stdexcept>
-#include "igs_line_blur.h"  // "thinnest_ui16_image.h" "pixel_point_root.h" "pixel_line_root.h" "brush_curve_blur.h" "brush_smudge_circle.h" "pixel_select_same_way.h" "pixel_select_curve_blur.h" "igs_line_blur.h"
+}  // namespace
 
 void igs::line_blur::convert(
     /* 入出力画像 */
-    const void *in  // no_margin
-    ,
-    void *out  // no_margin
-
-    ,
-    const int height  // no_margin
-    ,
-    const int width  // no_margin
-    ,
-    const int channels, const int bits
-
+    const void *in,    // no_margin
+    void *out,         // no_margin
+    const int height,  // no_margin
+    const int width,   // no_margin
+    const int in_wrap, const int out_wrap, const int channels, const int bits,
     /* Action */
-    ,
-    const int b_blur_count /* min=1   def=51   incr=1   max=100  */
-    ,
-    const double b_blur_power /* min=0.1 def=1    incr=0.1 max=10.0 */
-    ,
-    const int b_subpixel /* min=1   def=1    incr=1   max=8	 */
-    ,
-    const int b_blur_near_ref /* min=1   def=5    incr=1   max=100	 */
-    ,
-    const int b_blur_near_len /* min=1   def=160  incr=1   max=1000 */
-
-    ,
-    const int b_smudge_thick /* min=1   def=7    incr=1   max=100	 */
-    ,
-    const double b_smudge_remain
+    const int b_blur_count,    /* min=1   def=51   incr=1   max=100  */
+    const double b_blur_power, /* min=0.1 def=1    incr=0.1 max=10.0 */
+    const int b_subpixel,      /* min=1   def=1    incr=1   max=8	 */
+    const int b_blur_near_ref, /* min=1   def=5    incr=1   max=100	 */
+    const int b_blur_near_len, /* min=1   def=160  incr=1   max=1000 */
+    const int b_smudge_thick,  /* min=1   def=7    incr=1   max=100	 */
+    const double b_smudge_remain,
     /* min=0.0 def=0.85 incr=0.001 max=1.0*/
-
-    ,
-    const int v_smooth_retry /* min=0   def=100  incr=1   max=1000 */
-    ,
-    const int v_near_ref /* min=0   def=4    incr=1   max=100	 */
-    ,
-    const int v_near_len /* min=2   def=160  incr=1   max=1000 */
-
-    ,
-    const int mv_sw /* OFF */
-    ,
-    const int pv_sw /* OFF */
-    ,
-    const int cv_sw /* OFF */
-    ,
-    const long reference_channel /* 3	=Alpha:RGBA orBGRA */
-    ,
-    const int debug_save_sw /* OFF */
-    ,
-    const int brush_action /* 0 =Curve Blur ,1=Smudge Brush */
-    ) {
+    const int v_smooth_retry,     /* min=0   def=100  incr=1   max=1000 */
+    const int v_near_ref,         /* min=0   def=4    incr=1   max=100	 */
+    const int v_near_len,         /* min=2   def=160  incr=1   max=1000 */
+    const bool mv_sw,             /* false=OFF */
+    const bool pv_sw,             /* false=OFF */
+    const bool cv_sw,             /* false=OFF */
+    const long reference_channel, /* 3	=Alpha:RGBA orBGRA */
+    const bool debug_save_sw,     /* false=OFF */
+    const int brush_action        /* 0 =Curve Blur ,1=Smudge Brush */
+) {
   /* --- 動作クラスコンストラクション --- */
   thinnest_ui16_image cl_thinnest_ui16_image;
   pixel_point_root cl_pixel_point_root;
@@ -6195,7 +5770,7 @@ void igs::line_blur::convert(
   cl_brush_curve_blur.set_i_cv_sw(cv_sw);
 
   /* --- 処理ごとのメッセージ --- */
-  if (ON == mv_sw) {
+  if (mv_sw) {
     std::cout << "igs::line_blur::convert()" << std::endl;
   }
 
@@ -6210,7 +5785,7 @@ void igs::line_blur::convert(
           this->set_e_brush_smudge_action();
   } else {
           this->set_e_brush_curve_blur_action();
-          cl_pixel_line_root.set_i_same_way_exec_sw(OFF);
+          cl_pixel_line_root.set_i_same_way_exec_sw(false);
   }******/
 
   /* 1: $b_blur_count   :Wheel(min=1, default=51, increment=1, max=100)   */
@@ -6252,8 +5827,8 @@ void igs::line_blur::convert(
 
   /* 画像情報を細線化用メモリに移す */
   igs_line_blur_image_get_(mv_sw, cv_sw, reference_channel,
-                           cl_thinnest_ui16_image, in, height, width, channels,
-                           bits);
+                           cl_thinnest_ui16_image, in, height, width, in_wrap,
+                           channels, bits);
 
   /****** 細線化処理 start ******/
 
@@ -6280,11 +5855,10 @@ void igs::line_blur::convert(
   /****** ベクトルリスト処理 start ******/
 
   /* 細線化した画像をリストにする */
-  if (OK !=
-      cl_pixel_point_root.alloc_mem_and_list_node(
-          cl_thinnest_ui16_image.get_i32_xs(),
-          cl_thinnest_ui16_image.get_i32_ys(),
-          cl_thinnest_ui16_image.get_ui16p_src_channel())) {
+  if (OK != cl_pixel_point_root.alloc_mem_and_list_node(
+                cl_thinnest_ui16_image.get_i32_xs(),
+                cl_thinnest_ui16_image.get_i32_ys(),
+                cl_thinnest_ui16_image.get_ui16p_src_channel())) {
     throw std::domain_error(
         "Error : cl_pixel_point_root.alloc_mem_and_list_node() returns NG");
   }
@@ -6294,7 +5868,7 @@ void igs::line_blur::convert(
     throw std::domain_error(
         "Error : cl_pixel_line_root.exec01020304() returns NG");
   }
-  if (ON == debug_save_sw) {
+  if (debug_save_sw) {
     if (OK != cl_pixel_line_root.save_lines("tmp08_jaggy_lines.txt")) {
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_lines(-) returns NG");
@@ -6308,9 +5882,8 @@ void igs::line_blur::convert(
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_another_point(-) returns NG");
     }
-    if (OK !=
-        cl_pixel_line_root.save_not_include(&(cl_pixel_point_root),
-                                            "tmp11_not_include.txt")) {
+    if (OK != cl_pixel_line_root.save_not_include(&(cl_pixel_point_root),
+                                                  "tmp11_not_include.txt")) {
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_not_include(-) returns NG");
     }
@@ -6318,7 +5891,7 @@ void igs::line_blur::convert(
 
   /* 中点をセットする */
   cl_pixel_line_root.exec05_set_middle();
-  if (ON == debug_save_sw) {
+  if (debug_save_sw) {
     if (OK != cl_pixel_line_root.save_middle_point("tmp12_middle_point.txt")) {
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_middle_point(-) returns NG");
@@ -6338,7 +5911,7 @@ void igs::line_blur::convert(
   }
 
   /* 伸ばした線分の方向をそろえる */
-  if (ON == debug_save_sw) {
+  if (debug_save_sw) {
     if (OK !=
         cl_pixel_line_root.save_expand_vector("tmp13_expand_vector.txt")) {
       throw std::domain_error(
@@ -6346,7 +5919,7 @@ void igs::line_blur::convert(
     }
   }
   cl_pixel_line_root.exec09_same_way_expand(&(cl_pixel_select_same_way_root));
-  if (ON == debug_save_sw) {
+  if (debug_save_sw) {
     if (OK !=
         cl_pixel_line_root.save_expand_vector("tmp14_same_way_vector.txt")) {
       throw std::domain_error(
@@ -6357,20 +5930,18 @@ void igs::line_blur::convert(
   /* 伸ばした線分を再度スムースに */
   cl_pixel_line_root.exec10_smooth_expand();
 
-  if (ON == debug_save_sw) {
+  if (debug_save_sw) {
     if (OK != cl_pixel_line_root.save_expand_lines("tmp15_expand_lines.txt")) {
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_expand_lines(-) returns NG");
     }
-    if (OK !=
-        cl_pixel_line_root.save_one_expand_point(
-            "tmp16_one_expand_point.txt")) {
+    if (OK != cl_pixel_line_root.save_one_expand_point(
+                  "tmp16_one_expand_point.txt")) {
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_one_expand_point(-) returns NG");
     }
-    if (OK !=
-        cl_pixel_line_root.save_another_expand_point(
-            "tmp17_another_expand_point.txt")) {
+    if (OK != cl_pixel_line_root.save_another_expand_point(
+                  "tmp17_another_expand_point.txt")) {
       throw std::domain_error(
           "Error : cl_pixel_line_root.save_another_expand_point(-) returns NG");
     }
@@ -6387,12 +5958,12 @@ void igs::line_blur::convert(
     igs_line_blur_brush_curve_blur_all_(
         mv_sw, pv_sw, cv_sw, cl_brush_curve_blur,
         cl_pixel_select_curve_blur_root, cl_pixel_line_root, in, height, width,
-        channels, bits, out);
+        in_wrap, out_wrap, channels, bits, out);
   } else if (1 == brush_action) {
     /* 画像をコピーしてから、指先ツールのようにこする */
     igs_line_blur_brush_smudge_all_(mv_sw, pv_sw, cv_sw, cl_brush_smudge_circle,
                                     cl_pixel_line_root, in, height, width,
-                                    channels, bits, out);
+                                    in_wrap, out_wrap, channels, bits, out);
   }
 
   /* 指先ツール用メモリ開放 */

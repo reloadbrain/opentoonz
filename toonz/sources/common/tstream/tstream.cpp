@@ -15,23 +15,26 @@
 
 #include <sstream>
 #include <memory>
-
-using namespace std;
+#include <cmath>
+#include <limits>
+#include <locale>
 
 //===============================================================
 namespace {
 
-string escape(string v) {
+std::string escape(std::string v) {
   int i = 0;
   for (;;) {
-// Removing escaping of apostrophe from Windows and OSX as it's not needed and causes problems
-#ifdef LINUX
+// Removing escaping of apostrophe from Windows and OSX as it's not needed and
+// causes problems
+#if defined(LINUX) || defined(FREEBSD)
     i = v.find_first_of("\\\'\"", i);
 #else
     i = v.find_first_of("\\\"", i);
 #endif
-    if (i == (int)string::npos) break;
-    string h = "\\" + v[i];
+    if (i == (int)std::string::npos) break;
+    std::string h = "\\";
+    h += v[i];
     v.insert(i, "\\");
     i = i + 2;
   }
@@ -44,7 +47,7 @@ void writeCompressedFile(TFilePath dst, const std::string &str) {}
 
 //===================================================================
 
-void readCompressedFile(string &str, TFilePath src) {
+void readCompressedFile(std::string &str, TFilePath src) {
   TFileStatus status(src);
   if (!status.doesExist()) return;
 
@@ -119,8 +122,8 @@ bool lz4decompress(LZ4F_decompressionContext_t lz4dctx, char *out,
 
 class StreamTag {
 public:
-  string m_name;
-  std::map<std::string, string> m_attributes;
+  std::string m_name;
+  std::map<std::string, std::string> m_attributes;
   enum Type { BeginTag, EndTag, BeginEndTag };
   Type m_type;
   StreamTag() : m_type(BeginTag) {}
@@ -128,26 +131,27 @@ public:
   operator bool() const { return m_name != ""; }
 
   void dump() {
-    cout << "name = '" << m_name << "'" << endl;
-    cout << "type = ";
+    std::cout << "name = '" << m_name << "'" << std::endl;
+    std::cout << "type = ";
     switch (m_type) {
     case BeginTag:
-      cout << "begin Tag";
+      std::cout << "begin Tag";
       break;
     case EndTag:
-      cout << "end Tag";
+      std::cout << "end Tag";
       break;
     case BeginEndTag:
-      cout << "begin/end Tag";
+      std::cout << "begin/end Tag";
       break;
     default:
-      cout << "**bad Tag**";
+      std::cout << "**bad Tag**";
       break;
     }
-    cout << endl;
-    std::map<std::string, string>::iterator it;
+    std::cout << std::endl;
+    std::map<std::string, std::string>::iterator it;
     for (it = m_attributes.begin(); it != m_attributes.end(); ++it) {
-      cout << " '" << it->first << "' = '" << it->second << "'" << endl;
+      std::cout << " '" << it->first << "' = '" << it->second << "'"
+                << std::endl;
     }
   }
 };
@@ -165,8 +169,10 @@ public:
     if (!m_factory) m_factory = new TPersistFactory;
     return m_factory;
   }
-  void add(string name, TPersistDeclaration *decl) { m_table[name] = decl; }
-  TPersist *create(string name) {
+  void add(std::string name, TPersistDeclaration *decl) {
+    m_table[name] = decl;
+  }
+  TPersist *create(std::string name) {
     Table::iterator it = m_table.find(name);
     if (it != m_table.end())
       return (it->second)->create();
@@ -197,15 +203,16 @@ TPersist *TPersist::create(const std::string &name) {
 
 class TOStream::Imp {
 public:
-  ostream *m_os;
+  std::ostream *m_os;
   bool m_chanOwner;
   bool m_compressed;
-  ostringstream m_ostringstream;
+  bool m_fullPrecision = false;
+  std::ostringstream m_ostringstream;
 
-  vector<std::string> m_tagStack;
+  std::vector<std::string> m_tagStack;
   int m_tab;
   bool m_justStarted;
-  typedef map<TPersist *, int> PersistTable;
+  typedef std::map<TPersist *, int> PersistTable;
   PersistTable m_table;
   int m_maxId;
   TFilePath m_filepath;
@@ -241,7 +248,7 @@ TOStream::TOStream(const TFilePath &fp, bool compressed) : m_imp(new Imp) {
 
 TOStream::TOStream(std::shared_ptr<Imp> imp) : m_imp(std::move(imp)) {
   assert(!m_imp->m_tagStack.empty());
-  ostream &os = *m_imp->m_os;
+  std::ostream &os = *m_imp->m_os;
   if (!m_imp->m_justStarted) cr();
   os << "<" << m_imp->m_tagStack.back() << ">";
   m_imp->m_tab++;
@@ -266,10 +273,10 @@ TOStream::~TOStream() {
   }
   try {
     if (!m_imp->m_tagStack.empty()) {
-      string tagName = m_imp->m_tagStack.back();
+      std::string tagName = m_imp->m_tagStack.back();
       m_imp->m_tagStack.pop_back();
       assert(tagName != "");
-      ostream &os = *m_imp->m_os;
+      std::ostream &os = *m_imp->m_os;
       m_imp->m_tab--;
       if (!m_imp->m_justStarted) cr();
       os << "</" << tagName << ">";
@@ -288,8 +295,8 @@ TOStream::~TOStream() {
         out_len = LZ4F_compressFrame(out, out_len, in, in_len, NULL);
         if (!LZ4F_isError(out_len)) {
           Tofstream os(m_imp->m_filepath);
-          // TNZC <lunghezza dati decompress> <lunghezza dati compresso> <dati
-          // compressi>
+          // TNZC <decompressed data length> <compressed data length>
+          // <compressed data>
           os.write("TABc", 4);
           TINT32 v;
           v = 0x0A0B0C0D;
@@ -330,9 +337,24 @@ TOStream &TOStream::operator<<(int v) {
 
 //---------------------------------------------------------------
 
+bool TOStream::setFullPrecision(bool enabled) {
+  const bool previous    = m_imp->m_fullPrecision;
+  m_imp->m_fullPrecision = enabled;
+  return previous;
+}
+
 TOStream &TOStream::operator<<(double v) {
-  if (areAlmostEqual(v, 0))  // con valori molto piccoli (es. 1.4e-310) non
-                             // riesce a rileggerli!
+  if (m_imp->m_fullPrecision) {
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text.precision(std::numeric_limits<double>::max_digits10);
+    text << v;
+    *(m_imp->m_os) << text.str() << " ";
+    m_imp->m_justStarted = false;
+    return *this;
+  }
+  if (areAlmostEqual(v, 0))  // with very small values (e.g. 1.4e-310) it cannot
+                             // read them back!
     v = 0;
 
   *(m_imp->m_os) << v << " ";
@@ -342,21 +364,21 @@ TOStream &TOStream::operator<<(double v) {
 
 //---------------------------------------------------------------
 
-TOStream &TOStream::operator<<(string v) {
-  ostream &os = *(m_imp->m_os);
-  int len     = v.length();
+TOStream &TOStream::operator<<(std::string v) {
+  std::ostream &os = *(m_imp->m_os);
+  int len          = v.length();
   if (len == 0) {
-    os << "\"\""
-       << " ";
+    os << "\"\"" << " ";
     m_imp->m_justStarted = false;
     return *this;
   }
   int i;
   for (i = 0; i < len; i++)
-    if ((!iswalnum(v[i]) && v[i] != '_' && v[i] != '%')
-		|| v[i] < 32   // Less than ASCII for SPACE
-		|| v[i] > 126  // Greater than ASCII for ~
-		) break;
+    if ((!iswalnum(v[i]) && v[i] != '_' && v[i] != '%') ||
+        v[i] < 32      // Less than ASCII for SPACE
+        || v[i] > 126  // Greater than ASCII for ~
+    )
+      break;
   if (i == len)
     os << v << " ";
   else {
@@ -369,22 +391,22 @@ TOStream &TOStream::operator<<(string v) {
 //---------------------------------------------------------------
 
 TOStream &TOStream::operator<<(QString _v) {
-  string v = _v.toStdString();
+  std::string v = _v.toStdString();
 
-  ostream &os = *(m_imp->m_os);
-  int len     = v.length();
+  std::ostream &os = *(m_imp->m_os);
+  int len          = v.length();
   if (len == 0) {
-    os << "\"\""
-       << " ";
+    os << "\"\"" << " ";
     m_imp->m_justStarted = false;
     return *this;
   }
   int i;
   for (i = 0; i < len; i++)
-	  if ((!iswalnum(v[i]) && v[i] != '_' && v[i] != '%')
-		  || v[i] < 32   // Less than ASCII for SPACE
-		  || v[i] > 126  // Greater than ASCII for ~
-		  ) break;
+    if ((!iswalnum(v[i]) && v[i] != '_' && v[i] != '%') ||
+        v[i] < 32      // Less than ASCII for SPACE
+        || v[i] > 126  // Greater than ASCII for ~
+    )
+      break;
   if (i == len)
     os << v << " ";
   else {
@@ -399,7 +421,7 @@ TOStream &TOStream::operator<<(QString _v) {
 TOStream &TOStream::operator<<(std::wstring v) {
   return operator<<(::to_string(v));
   /*
-ostream &os = *(m_imp->m_os);
+std::ostream &os = *(m_imp->m_os);
 int len = v.length();
 if(len==0)
 {
@@ -446,7 +468,7 @@ TOStream &TOStream::operator<<(const TFilePath &v) {
 //---------------------------------------------------------------
 
 TOStream &TOStream::operator<<(const TPixel32 &v) {
-  ostream &os = *(m_imp->m_os);
+  std::ostream &os = *(m_imp->m_os);
   os << (int)v.r << " " << (int)v.g << " " << (int)v.b << " " << (int)v.m
      << " ";
   m_imp->m_justStarted = false;
@@ -456,7 +478,7 @@ TOStream &TOStream::operator<<(const TPixel32 &v) {
 //---------------------------------------------------------------
 
 TOStream &TOStream::operator<<(const TPixel64 &v) {
-  ostream &os = *(m_imp->m_os);
+  std::ostream &os = *(m_imp->m_os);
   os << (int)v.r << " " << (int)v.g << " " << (int)v.b << " " << (int)v.m
      << " ";
   m_imp->m_justStarted = false;
@@ -466,8 +488,8 @@ TOStream &TOStream::operator<<(const TPixel64 &v) {
 //---------------------------------------------------------------
 
 void TOStream::cr() {
-  *(m_imp->m_os) << endl;
-  for (int i           = 0; i < m_imp->m_tab; i++) *(m_imp->m_os) << "  ";
+  *(m_imp->m_os) << std::endl;
+  for (int i = 0; i < m_imp->m_tab; i++) *(m_imp->m_os) << "  ";
   m_imp->m_justStarted = false;
 }
 
@@ -476,7 +498,7 @@ void TOStream::cr() {
 TOStream::operator bool() const { return (m_imp->m_os && *m_imp->m_os); }
 
 //---------------------------------------------------------------
-TOStream TOStream::child(string tagName) {
+TOStream TOStream::child(std::string tagName) {
   assert(tagName != "");
   m_imp->m_tagStack.push_back(tagName);
   return TOStream(m_imp);
@@ -484,7 +506,7 @@ TOStream TOStream::child(string tagName) {
 
 //---------------------------------------------------------------
 
-void TOStream::openChild(string tagName) {
+void TOStream::openChild(std::string tagName) {
   assert(tagName != "");
   m_imp->m_tagStack.push_back(tagName);
   if (m_imp->m_justStarted == false) cr();
@@ -496,13 +518,14 @@ void TOStream::openChild(string tagName) {
 
 //---------------------------------------------------------------
 
-void TOStream::openChild(string tagName,
-                         const map<std::string, string> &attributes) {
+void TOStream::openChild(std::string tagName,
+                         const std::map<std::string, std::string> &attributes) {
   assert(tagName != "");
   m_imp->m_tagStack.push_back(tagName);
   if (m_imp->m_justStarted == false) cr();
   *(m_imp->m_os) << "<" << m_imp->m_tagStack.back();
-  for (std::map<std::string, string>::const_iterator it = attributes.begin();
+  for (std::map<std::string, std::string>::const_iterator it =
+           attributes.begin();
        it != attributes.end(); ++it) {
     *(m_imp->m_os) << " " << it->first << "=\"" << escape(it->second) << "\"";
   }
@@ -516,10 +539,10 @@ void TOStream::openChild(string tagName,
 
 void TOStream::closeChild() {
   assert(!m_imp->m_tagStack.empty());
-  string tagName = m_imp->m_tagStack.back();
+  std::string tagName = m_imp->m_tagStack.back();
   m_imp->m_tagStack.pop_back();
   assert(tagName != "");
-  // ostream &os = *m_imp->m_os; //os non e' usato
+  // std::ostream &os = *m_imp->m_os; // os is not used
   m_imp->m_tab--;
   if (!m_imp->m_justStarted) cr();
   *(m_imp->m_os) << "</" << tagName << ">";
@@ -529,13 +552,14 @@ void TOStream::closeChild() {
 
 //---------------------------------------------------------------
 
-void TOStream::openCloseChild(string tagName,
-                              const map<std::string, string> &attributes) {
+void TOStream::openCloseChild(
+    std::string tagName, const std::map<std::string, std::string> &attributes) {
   assert(tagName != "");
   // m_imp->m_tagStack.push_back(tagName);
   if (m_imp->m_justStarted == false) cr();
   *(m_imp->m_os) << "<" << tagName;
-  for (std::map<std::string, string>::const_iterator it = attributes.begin();
+  for (std::map<std::string, std::string>::const_iterator it =
+           attributes.begin();
        it != attributes.end(); ++it) {
     *(m_imp->m_os) << " " << it->first << "=\"" << escape(it->second) << "\"";
   }
@@ -581,7 +605,11 @@ bool TOStream::checkStatus() const {
   if (!m_imp->m_os) return false;
 
   m_imp->m_os->flush();
-  return m_imp->m_os->rdstate() == ios_base::goodbit;
+  return m_imp->m_os->rdstate() == std::ios_base::goodbit;
+}
+
+std::string TOStream::getCurrentTagName() {
+  return (m_imp->m_tagStack.empty()) ? "" : m_imp->m_tagStack.back();
 }
 
 //===============================================================
@@ -591,15 +619,15 @@ bool TOStream::checkStatus() const {
 */
 class TIStream::Imp {
 public:
-  istream *m_is;
+  std::istream *m_is;
   bool m_chanOwner;
   int m_line;
-  string m_strbuffer;
+  std::string m_strbuffer;
   bool m_compressed;
 
-  vector<std::string> m_tagStack;
+  std::vector<std::string> m_tagStack;
 
-  typedef map<int, TPersist *> PersistTable;
+  typedef std::map<int, TPersist *> PersistTable;
   PersistTable m_table;
 
   StreamTag m_currentTag;
@@ -621,8 +649,8 @@ public:
   inline void skipBlanks();
   bool matchTag();
   inline bool match(char c);
-  bool matchIdent(string &ident);
-  bool matchValue(string &value);
+  bool matchIdent(std::string &ident);
+  bool matchValue(std::string &value);
 
   void skipCurrentTag();
 };
@@ -651,8 +679,8 @@ int TIStream::Imp::getNextChar() {
 //---------------------------------------------------------------
 
 void TIStream::Imp::skipBlanks() {
-  istream &is = *m_is;
-  istream::int_type c;
+  std::istream &is = *m_is;
+  std::istream::int_type c;
   while (c = is.peek(), (isspace(c) || c == '\r')) getNextChar();
 }
 
@@ -668,8 +696,8 @@ bool TIStream::Imp::match(char c) {
 
 //---------------------------------------------------------------
 
-bool TIStream::Imp::matchIdent(string &ident) {
-  istream &is = *m_is;
+bool TIStream::Imp::matchIdent(std::string &ident) {
+  std::istream &is = *m_is;
   if (!isalnum(is.peek())) return false;
   ident = "";
   char c;
@@ -684,9 +712,9 @@ bool TIStream::Imp::matchIdent(string &ident) {
 
 //---------------------------------------------------------------
 
-bool TIStream::Imp::matchValue(string &str) {
-  istream &is = *m_is;
-  char quote  = is.peek();
+bool TIStream::Imp::matchValue(std::string &str) {
+  std::istream &is = *m_is;
+  char quote       = is.peek();
   char c;
   if (!is || (quote != '\'' && quote != '\"')) return false;
   is.get(c);
@@ -719,7 +747,7 @@ bool TIStream::Imp::matchTag() {
   if (match('!')) {
     skipBlanks();
     if (!match('-') || !match('-')) throw TException("expected '<!--' tag");
-    istream &is = *m_is;
+    std::istream &is = *m_is;
     char c;
     int status = 1;
     while (status != 0 && is.get(c)) switch (status) {
@@ -757,11 +785,11 @@ bool TIStream::Imp::matchTag() {
       if (match('>')) break;
       throw TException("expected '>'");
     }
-    string name;
+    std::string name;
     if (!matchIdent(name)) throw TException("expected identifier");
     skipBlanks();
     if (match('=')) {
-      string value;
+      std::string value;
       skipBlanks();
       if (!matchValue(value)) throw TException("expected value");
       tag.m_attributes[name] = value;
@@ -775,8 +803,8 @@ bool TIStream::Imp::matchTag() {
 
 void TIStream::Imp::skipCurrentTag() {
   if (m_currentTag.m_type == StreamTag::BeginEndTag) return;
-  istream &is = *m_is;
-  int level   = 1;
+  std::istream &is = *m_is;
+  int level        = 1;
   int c;
   for (;;) {
     if (is.eof()) break;  // unexpected eof
@@ -795,8 +823,7 @@ void TIStream::Imp::skipCurrentTag() {
 
     if (c == '/') {
       // end tag
-      do
-        c = getNextChar();
+      do c = getNextChar();
       while (c >= 0 && c != '>');
       if (c < 0) break;  // unexpected eof
       if (--level <= 0) {
@@ -824,16 +851,16 @@ TIStream::TIStream(const TFilePath &fp) : m_imp(new Imp) {
   m_imp->m_filepath = fp;
   m_imp->m_is       = new Tifstream(fp);
 
-  if (m_imp->m_is->peek() == 'T')  // non comincia con '<' dev'essere compresso
+  if (m_imp->m_is->peek() == 'T')  // does not start with '<' must be compressed
   {
-    bool swapForEndianess = false;
+    bool swapForEndianness = false;
 
-    unique_ptr<std::istream> is(m_imp->m_is);
+    std::unique_ptr<std::istream> is(m_imp->m_is);
     m_imp->m_is = 0;
 
     char magicBuffer[4];
     is->read(magicBuffer, 4);
-    string magic(magicBuffer, 4);
+    std::string magic(magicBuffer, 4);
     size_t in_len, out_len;
 
     if (magic == "TNZC") {
@@ -846,23 +873,24 @@ TIStream::TIStream(const TFilePath &fp) : m_imp(new Imp) {
       printf("magic = %08X\n", v);
 
       if (v == 0x0A0B0C0D)
-        swapForEndianess = false;
+        swapForEndianness = false;
       else if (v == 0x0D0C0B0A)
-        swapForEndianess = true;
+        swapForEndianness = true;
       else {
-        swapForEndianess = true;
+        swapForEndianness = true;
         printf("UH OH!\n");
       }
 
       is->read((char *)&v, sizeof v);
-      out_len = swapForEndianess ? swapTINT32(v) : v;
+      out_len = swapForEndianness ? swapTINT32(v) : v;
       is->read((char *)&v, sizeof v);
-      in_len = swapForEndianess ? swapTINT32(v) : v;
+      in_len = swapForEndianness ? swapTINT32(v) : v;
     } else
       throw TException("Bad magic number");
 
-    if (in_len <= 0 || in_len > 100000000)  // 100M di tnzfile (compresso)
-                                            // sembrano proprio esagerati
+    if (in_len <= 0 ||
+        in_len >
+            100000000)  // 100M of tnzfile (compressed) seems really excessive
       throw TException("Corrupted file");
 
     LZ4F_decompressionContext_t lz4dctx;
@@ -874,7 +902,7 @@ TIStream::TIStream(const TFilePath &fp) : m_imp(new Imp) {
     char *in = (char *)malloc(in_len);
     is->read((char *)in, in_len);
 
-    m_imp->m_strbuffer.resize(out_len + 1000);  // per prudenza
+    m_imp->m_strbuffer.resize(out_len + 1000);  // for safety
     char *out = (char *)m_imp->m_strbuffer.c_str();
 
     size_t check_len = out_len;
@@ -890,7 +918,7 @@ TIStream::TIStream(const TFilePath &fp) : m_imp(new Imp) {
 
     if (check_len != out_len) throw TException("corrupted file");
 
-    m_imp->m_is = new istringstream(std::string(out, out_len));
+    m_imp->m_is = new std::istringstream(std::string(out, out_len));
   }
 
   m_imp->m_chanOwner = true;
@@ -899,7 +927,7 @@ TIStream::TIStream(const TFilePath &fp) : m_imp(new Imp) {
 //---------------------------------------------------------------
 
 /*
-TIStream::TIStream(istream &is)
+TIStream::TIStream(std::istream &is)
          : m_imp(new Imp)
 {
   m_imp->m_is = &is;
@@ -922,13 +950,22 @@ TIStream &TIStream::operator>>(int &v) {
 //---------------------------------------------------------------
 
 TIStream &TIStream::operator>>(double &v) {
-  *(m_imp->m_is) >> v;
+  std::istream &stream = *m_imp->m_is;
+  std::istream::sentry ready(stream);
+  if (!ready) return *this;
+  stream >> v;
+  // Some standard libraries mark a successfully parsed subnormal as failed.
+  // Accept that finite result in the canonical locale without hiding errors
+  // from earlier reads, malformed input, overflow, or underflow to zero.
+  if (stream.fail() && !stream.bad() && std::fpclassify(v) == FP_SUBNORMAL &&
+      stream.getloc() == std::locale::classic())
+    stream.clear(stream.rdstate() & ~std::ios_base::failbit);
   return *this;
 }
 //---------------------------------------------------------------
 
 TIStream &TIStream::operator>>(std::wstring &v) {
-  string s;
+  std::string s;
   operator>>(s);
   v = ::to_wstring(s);
   return *this;
@@ -936,9 +973,9 @@ TIStream &TIStream::operator>>(std::wstring &v) {
 
 //---------------------------------------------------------------
 
-TIStream &TIStream::operator>>(string &v) {
-  istream &is = *(m_imp->m_is);
-  v           = "";
+TIStream &TIStream::operator>>(std::string &v) {
+  std::istream &is = *(m_imp->m_is);
+  v                = "";
   m_imp->skipBlanks();
   char c;
   is.get(c);
@@ -977,8 +1014,8 @@ TIStream &TIStream::operator>>(string &v) {
 //---------------------------------------------------------------
 
 TIStream &TIStream::operator>>(QString &v) {
-  istream &is = *(m_imp->m_is);
-  v           = "";
+  std::istream &is = *(m_imp->m_is);
+  v                = "";
   m_imp->skipBlanks();
   char c;
   is.get(c);
@@ -1016,9 +1053,9 @@ TIStream &TIStream::operator>>(QString &v) {
 
 //---------------------------------------------------------------
 
-string TIStream::getString() {
-  istream &is = *(m_imp->m_is);
-  string v    = "";
+std::string TIStream::getString() {
+  std::istream &is = *(m_imp->m_is);
+  std::string v    = "";
   m_imp->skipBlanks();
   char c = is.peek();
   while (c != '<') {
@@ -1033,7 +1070,7 @@ string TIStream::getString() {
 //---------------------------------------------------------------
 
 TIStream &TIStream::operator>>(TPixel32 &v) {
-  istream &is = *(m_imp->m_is);
+  std::istream &is = *(m_imp->m_is);
   int r, g, b, m;
   is >> r;
   is >> g;
@@ -1048,7 +1085,7 @@ TIStream &TIStream::operator>>(TPixel32 &v) {
 //---------------------------------------------------------------
 
 TIStream &TIStream::operator>>(TPixel64 &v) {
-  istream &is = *(m_imp->m_is);
+  std::istream &is = *(m_imp->m_is);
   int r, g, b, m;
   is >> r;
   is >> g;
@@ -1064,22 +1101,28 @@ TIStream &TIStream::operator>>(TPixel64 &v) {
 //---------------------------------------------------------------
 
 TIStream &TIStream::operator>>(TFilePath &v) {
-  istream &is = *(m_imp->m_is);
-  string s;
+  std::istream &is = *(m_imp->m_is);
+  std::string s;
   char c;
   m_imp->skipBlanks();
   is.get(c);
   if (c == '"') {
     is.get(c);
-    while (is && c != '"') {
+    bool escapeChar = false;
+    // If processing double-quote ("), if it's escaped, keep reading.
+    while (is && (c != '"' || escapeChar)) {
       // if(c=='\\')
       //   is.get(c);
+      if (c == '\\' && !escapeChar)
+        escapeChar = true;
+      else
+        escapeChar = false;
       s.append(1, c);
       is.get(c);
     }
   } else {
-    // il filepath non e' fra virgolette:
-    // puo' contenere solo caratteri alfanumerici, % e _
+    // the filepath is not in quotes: it can only contain alphanumeric
+    // characters, % and _
     s.append(1, c);
     while (is) {
       c = is.peek();
@@ -1107,12 +1150,12 @@ TIStream &TIStream::operator>>(TPersist *&v) {
   }
   StreamTag tag       = m_imp->m_currentTag;
   m_imp->m_currentTag = StreamTag();
-  string tagName      = tag.m_name;
-  std::map<std::string, string>::iterator it;
-  int id                               = -1;
-  it                                   = tag.m_attributes.find("id");
+  std::string tagName = tag.m_name;
+  std::map<std::string, std::string>::iterator it;
+  int id = -1;
+  it     = tag.m_attributes.find("id");
   if (it != tag.m_attributes.end()) id = atoi(it->second.c_str());
-  // cout << "tagname = " << tagName << " id = " << id << endl;
+  // std::cout << "tagname = " << tagName << " id = " << id << std::endl;
 
   Imp::PersistTable::iterator pit = m_imp->m_table.find(id);
   if (pit == m_imp->m_table.end()) {
@@ -1141,7 +1184,7 @@ TIStream &TIStream::operator>>(TPersist *&v) {
 //---------------------------------------------------------------
 
 bool TIStream::matchEndTag() {
-  if (m_imp->m_tagStack.empty()) throw TException("tag stack emtpy");
+  if (m_imp->m_tagStack.empty()) throw TException("tag stack empty");
   if (!m_imp->matchTag()) return false;
   if (m_imp->m_currentTag.m_type != StreamTag::EndTag) return false;
   if (m_imp->m_currentTag.m_name != m_imp->m_tagStack.back())
@@ -1162,7 +1205,7 @@ bool TIStream::eos() {
 
 //---------------------------------------------------------------
 
-bool TIStream::matchTag(string &tagName) {
+bool TIStream::matchTag(std::string &tagName) {
   if (!m_imp->matchTag()) return false;
   if (m_imp->m_currentTag.m_type == StreamTag::EndTag) return false;
   tagName                    = m_imp->m_currentTag.m_name;
@@ -1174,9 +1217,9 @@ bool TIStream::matchTag(string &tagName) {
 
 //---------------------------------------------------------------
 
-string TIStream::getTagAttribute(string name) const {
+std::string TIStream::getTagAttribute(std::string name) const {
   StreamTag &tag = m_imp->m_currentTag;
-  std::map<std::string, string>::const_iterator it =
+  std::map<std::string, std::string>::const_iterator it =
       tag.m_attributes.find(name);
   if (it == tag.m_attributes.end())
     return "";
@@ -1186,10 +1229,10 @@ string TIStream::getTagAttribute(string name) const {
 
 //---------------------------------------------------------------
 
-bool TIStream::getTagParam(string paramName, string &value) {
+bool TIStream::getTagParam(std::string paramName, std::string &value) {
   if (m_imp->m_tagStack.empty()) return false;
   StreamTag &tag = m_imp->m_currentTag;
-  std::map<std::string, string>::const_iterator it =
+  std::map<std::string, std::string>::const_iterator it =
       tag.m_attributes.find(paramName);
   if (it == tag.m_attributes.end()) return false;
   value = it->second;
@@ -1198,10 +1241,10 @@ bool TIStream::getTagParam(string paramName, string &value) {
 
 //---------------------------------------------------------------
 
-bool TIStream::getTagParam(string paramName, int &value) {
-  string svalue;
+bool TIStream::getTagParam(std::string paramName, int &value) {
+  std::string svalue;
   if (!getTagParam(paramName, svalue)) return false;
-  istringstream is(svalue);
+  std::istringstream is(svalue);
   value = 0;
   is >> value;
   return true;
@@ -1215,7 +1258,7 @@ bool TIStream::isBeginEndTag() {
 
 //---------------------------------------------------------------
 
-bool TIStream::openChild(string &tagName) {
+bool TIStream::openChild(std::string &tagName) {
   if (!m_imp->matchTag()) return false;
   if (m_imp->m_currentTag.m_type != StreamTag::BeginTag) return false;
   tagName                    = m_imp->m_currentTag.m_name;
@@ -1228,7 +1271,7 @@ bool TIStream::openChild(string &tagName) {
 
 void TIStream::closeChild() {
   if (!matchEndTag()) {
-    string tagName;
+    std::string tagName;
     if (!m_imp->m_tagStack.empty()) tagName = m_imp->m_tagStack.back();
     if (tagName != "")
       throw TException("Expected \"" + tagName + "\" end tag");
@@ -1268,3 +1311,20 @@ void TIStream::setVersion(const VersionNumber &version) {
 //---------------------------------------------------------------
 
 void TIStream::skipCurrentTag() { m_imp->skipCurrentTag(); }
+
+//---------------------------------------------------------------
+
+std::string TIStream::getCurrentTagName() { return m_imp->m_tagStack.back(); }
+
+//===============================================================
+// MOVE CONSTRUCTORS AND ASSIGNMENTS FOR TIStream
+//===============================================================
+
+TIStream::TIStream(TIStream &&other) noexcept : m_imp(std::move(other.m_imp)) {}
+
+TIStream &TIStream::operator=(TIStream &&other) noexcept {
+  if (this != &other) {
+    m_imp = std::move(other.m_imp);
+  }
+  return *this;
+}

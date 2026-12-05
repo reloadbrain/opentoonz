@@ -11,7 +11,9 @@
 #include "tproperty.h"
 
 #include "toonzqt/imageutils.h"
+#include "toonzqt/dvdialog.h"
 
+#include "toonz/preferences.h"
 #include "toonz/tframehandle.h"
 #include "toonz/tcolumnhandle.h"
 #include "toonz/txshlevelhandle.h"
@@ -23,6 +25,9 @@
 #include "tenv.h"
 // For Qt translation support
 #include <QCoreApplication>
+#include <QCursor>
+#include <QToolTip>
+#include <memory>
 
 using namespace ToolUtils;
 
@@ -38,6 +43,17 @@ TEnv::IntVar TapeJoinStrokes("InknpaintTapeJoinStrokes", 0);
 TEnv::StringVar TapeType("InknpaintTapeType1", "Normal");
 TEnv::DoubleVar AutocloseFactor("InknpaintAutocloseFactor", 4.0);
 namespace {
+
+enum class TapeFillRiskPolicy { Ask = 0, Continue = 1, Cancel = 2 };
+
+bool hasFilledRegion(TRegion *region) {
+  if (region->getStyle() != 0) return true;
+  for (UINT i = 0; i < region->getSubregionCount(); ++i)
+    if (hasFilledRegion(region->getSubregion(i))) return true;
+  return false;
+}
+
+bool isEndpoint(double w) { return w == 0.0 || w == 1.0; }
 
 class UndoAutoclose final : public ToolUtils::TToolUndo {
   int m_oldStrokeId1;
@@ -176,8 +192,6 @@ public:
 class VectorTapeTool final : public TTool {
   Q_DECLARE_TR_FUNCTIONS(VectorTapeTool)
 
-  bool m_draw;
-
   bool m_secondPoint;
   int m_strokeIndex1, m_strokeIndex2;
   double m_w1, m_w2, m_pixelSize;
@@ -202,7 +216,6 @@ public:
       , m_w1(-1.0)
       , m_w2(-1.0)
       , m_pixelSize(1)
-      , m_draw(false)
       , m_smooth("Smooth", false)  // W_ToolOptions_Smooth
       , m_joinStrokes("JoinStrokes", false)
       , m_mode("Mode")
@@ -239,14 +252,14 @@ public:
   //-----------------------------------------------------------------------------
 
   bool onPropertyChanged(std::string propertyName) override {
-    TapeMode                 = ::to_string(m_mode.getValue());
-    TapeSmooth               = (int)(m_smooth.getValue());
-    std::wstring s           = m_type.getValue();
+    TapeMode       = ::to_string(m_mode.getValue());
+    TapeSmooth     = (int)(m_smooth.getValue());
+    std::wstring s = m_type.getValue();
     if (!s.empty()) TapeType = ::to_string(s);
-    TapeJoinStrokes          = (int)(m_joinStrokes.getValue());
-    AutocloseFactor          = (double)(m_autocloseFactor.getValue());
-    m_selectionRect          = TRectD();
-    m_startRect              = TPointD();
+    TapeJoinStrokes = (int)(m_joinStrokes.getValue());
+    AutocloseFactor = (double)(m_autocloseFactor.getValue());
+    m_selectionRect = TRectD();
+    m_startRect     = TPointD();
 
     if (propertyName == "Distance" &&
         (ToonzCheck::instance()->getChecks() & ToonzCheck::eAutoclose))
@@ -276,7 +289,6 @@ public:
 
   void draw() override {
     TVectorImageP vi(getImage(false));
-    if (!m_draw) return;
     if (!vi) return;
 
     // TAffine viewMatrix = getViewer()->getViewMatrix();
@@ -324,10 +336,6 @@ public:
   void mouseMove(const TPointD &pos, const TMouseEvent &) override {
     TVectorImageP vi(getImage(false));
     if (!vi) return;
-
-    // BUTTA e rimetti (Dava problemi con la penna)
-    if (!m_draw) return;  // Questa riga potrebbe non essere messa
-    // m_draw=true;   //Perche'??? Non basta dargli true in onEnter??
 
     if (m_type.getValue() == RECT) return;
 
@@ -418,7 +426,9 @@ public:
     m_strokeIndex2 = -1;
 
     for (i = 0; i < strokeNumber; i++) {
-      if (!vi->sameGroup(m_strokeIndex1, i)) continue;
+      if (!vi->sameGroup(m_strokeIndex1, i) &&
+          (vi->isStrokeGrouped(m_strokeIndex1) || vi->isStrokeGrouped(i)))
+        continue;
       stroke = vi->getStroke(i);
       if (m_mode.getValue() != POINT2POINT) {
         if (stroke->getNearestW(pos, outW, distance2) &&
@@ -600,26 +610,34 @@ public:
       closingPoint.first--;
   }
 
-//-------------------------------------------------------------------------------------
+  //-------------------------------------------------------------------------------------
 
 #define p2p 1
 #define p2l 2
 #define l2p 3
 #define l2l 4
 
-  void tapeRect(const TVectorImageP &vi, const TRectD &rect) {
-    std::vector<TFilledRegionInf> *fillInformation =
-        new std::vector<TFilledRegionInf>;
-    ImageUtils::getFillingInformationOverlappingArea(vi, *fillInformation,
-                                                     rect);
-
-    bool initUndoBlock = false;
-
+  bool tapeRect(TVectorImageP vi, TRectD rect) {
     std::vector<std::pair<int, double>> startPoints, endPoints;
     getClosingPoints(rect, m_autocloseFactor.getValue(), vi, startPoints,
                      endPoints);
 
     assert(startPoints.size() == endPoints.size());
+    if (startPoints.empty()) return false;
+
+    bool joinsExistingStrokes = false;
+    for (size_t i = 0; i < startPoints.size(); ++i)
+      if (isEndpoint(startPoints[i].second) || isEndpoint(endPoints[i].second))
+        joinsExistingStrokes = true;
+    // Ask once, before any connection, writable image request, or undo block.
+    if (!confirmTape(vi, joinsExistingStrokes)) return false;
+    vi = TVectorImageP(getImage(true));
+    if (!vi) return false;
+    QMutexLocker lock(vi->getMutex());
+    std::vector<TFilledRegionInf> *fillInformation =
+        new std::vector<TFilledRegionInf>;
+    ImageUtils::getFillingInformationOverlappingArea(vi, *fillInformation,
+                                                     rect);
 
     std::vector<TPointD> startP(startPoints.size()), endP(startPoints.size());
 
@@ -656,6 +674,7 @@ public:
       }
     }
     if (!startPoints.empty()) TUndoManager::manager()->endBlock();
+    return true;
   }
 
   int doTape(const TVectorImageP &vi,
@@ -692,24 +711,78 @@ public:
   }
   //-------------------------------------------------------------------------------
 
+  bool confirmTape(const TVectorImageP &vi, bool joinsExistingStrokes) {
+    if (!m_joinStrokes.getValue() || !joinsExistingStrokes) return true;
+    bool hasFills = false;
+    {
+      QMutexLocker lock(vi->getMutex());
+      vi->findRegions();  // Includes fills whose region data was not yet
+                          // computed.
+      for (UINT i = 0; i < vi->getRegionCount() && !hasFills; ++i)
+        hasFills = hasFilledRegion(vi->getRegion(i));
+    }
+    if (!hasFills) return true;
+
+    Preferences *preferences = Preferences::instance();
+    const int policy         = preferences->getIntValue(tapeToolFillRiskPolicy);
+    if (policy == int(TapeFillRiskPolicy::Continue)) return true;
+    if (policy == int(TapeFillRiskPolicy::Cancel)) {
+      QToolTip::showText(
+          QCursor::pos(),
+          tr("Tape operation canceled by your remembered choice."), nullptr,
+          QRect(), 3000);
+      return false;
+    }
+
+    // A precaution for filled work; do not hold the image lock while asking.
+    std::unique_ptr<DVGui::MessageAndCheckboxDialog> dialog(
+        DVGui::createMsgandCheckbox(
+            DVGui::WARNING,
+            tr("Editing vector strokes may change or remove existing color "
+               "fills.\n"
+               "Do you want to continue?"),
+            tr("Remember my choice"),
+            QStringList() << tr("Cancel") << tr("Continue"), 0, Qt::Unchecked));
+    dialog->setWindowTitle(tr("Tape Tool"));
+    const int result = dialog->exec();
+    // Escape/close cancel this operation only, even if the checkbox was
+    // checked.
+    if ((result == 1 || result == 2) && dialog->getChecked())
+      preferences->setValue(tapeToolFillRiskPolicy,
+                            int(result == 2 ? TapeFillRiskPolicy::Continue
+                                            : TapeFillRiskPolicy::Cancel));
+    return result == 2 &&
+           TVectorImageP(getImage(false)).getPointer() == vi.getPointer();
+  }
+
+  void resetGesture() {
+    m_strokeIndex1 = m_strokeIndex2 = -1;
+    m_w1 = m_w2     = -1.0;
+    m_secondPoint   = false;
+    m_selectionRect = TRectD();
+    m_startRect     = TPointD();
+    invalidate();
+  }
+
   void leftButtonUp(const TPointD &, const TMouseEvent &) override {
-    TVectorImageP vi(getImage(true));
+    TVectorImageP vi(getImage(false));
 
     if (vi && m_type.getValue() == RECT) {
-      tapeRect(vi, m_selectionRect);
-      m_selectionRect = TRectD();
-      m_startRect     = TPointD();
-      notifyImageChanged();
-      invalidate();
+      if (tapeRect(vi, m_selectionRect)) notifyImageChanged();
+      resetGesture();
       return;
     }
 
-    if (!vi || m_strokeIndex1 == -1 || !m_secondPoint || m_strokeIndex2 == -1) {
-      m_strokeIndex1 = -1;
-      m_strokeIndex2 = -1;
-      m_w1           = -1.0;
-      m_w2           = -1.0;
-      m_secondPoint  = false;
+    if (!vi || m_strokeIndex1 < 0 || !m_secondPoint || m_strokeIndex2 < 0 ||
+        m_strokeIndex1 >= int(vi->getStrokeCount()) ||
+        m_strokeIndex2 >= int(vi->getStrokeCount()) ||
+        !confirmTape(vi, isEndpoint(m_w1) || isEndpoint(m_w2))) {
+      resetGesture();
+      return;
+    }
+    vi = TVectorImageP(getImage(true));
+    if (!vi) {
+      resetGesture();
       return;
     }
     QMutexLocker lock(vi->getMutex());
@@ -717,30 +790,21 @@ public:
     std::vector<TFilledRegionInf> *fillInformation =
         new std::vector<TFilledRegionInf>;
     ImageUtils::getFillingInformationOverlappingArea(
-        vi, *fillInformation, vi->getStroke(m_strokeIndex1)->getBBox() +
-                                  vi->getStroke(m_strokeIndex2)->getBBox());
+        vi, *fillInformation,
+        vi->getStroke(m_strokeIndex1)->getBBox() +
+            vi->getStroke(m_strokeIndex2)->getBBox());
 
     doTape(vi, fillInformation, m_joinStrokes.getValue());
 
-    invalidate();
-
-    m_strokeIndex2 = -1;
-    m_w1           = -1.0;
-    m_w2           = -1.0;
+    resetGesture();
   }
 
   //-----------------------------------------------------------------------------
 
   void onEnter() override {
     //      getApplication()->editImage();
-    m_draw          = true;
     m_selectionRect = TRectD();
     m_startRect     = TPointD();
-  }
-
-  void onLeave() override {
-    m_draw = false;
-    // m_strokeIndex1=-1;
   }
 
   void onActivate() override {
@@ -759,7 +823,7 @@ public:
   }
 
   int getCursorId() const override {
-    int ret                            = ToolCursor::TapeCursor;
+    int ret = ToolCursor::TapeCursor;
     if (m_type.getValue() == RECT) ret = ret | ToolCursor::Ex_Rectangle;
     if (ToonzCheck::instance()->getChecks() & ToonzCheck::eBlackBg)
       ret = ret | ToolCursor::Ex_Negate;

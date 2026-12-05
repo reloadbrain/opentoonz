@@ -22,6 +22,9 @@
 
 #include <QApplication>
 
+#include <map>
+#include <set>
+
 //=============================================================================
 // DrawingData
 //-----------------------------------------------------------------------------
@@ -153,6 +156,18 @@ void vectorize(TVectorImageP &target, const TToonzImageP &source,
     stroke->transform(sc.inv() * tr, true);
   }
   target->mergeImage(vi, TAffine(), styleTable);
+}
+
+//! Whether \b styleTable leaves the styles used in \b vi unchanged.
+bool keepsStyles(const std::map<int, int> &styleTable,
+                 const TVectorImageP &vi) {
+  std::set<int> styles;
+  vi->getUsedStyles(styles);
+  for (int style : styles) {
+    auto it = styleTable.find(style);
+    if (it != styleTable.end() && it->second != style) return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -304,11 +319,12 @@ bool DrawingData::getLevelFrames(TXshSimpleLevel *sl,
   }
 
   // Merge Palette :
-  TPalette *slPlt = sl->getPalette();
-  bool styleAdded = mergePalette_Overlap(slPlt, imgPlt, keepOriginalPalette);
-
+  bool styleAdded = false;
   std::map<int, int> styleTable;
-  for (int s = 0; s < slPlt->getStyleCount(); s++) styleTable[s] = s;
+  if (TPalette *slPlt = sl->getPalette()) {
+    styleAdded = mergePalette_Overlap(slPlt, imgPlt, keepOriginalPalette);
+    for (int s = 0; s < slPlt->getStyleCount(); s++) styleTable[s] = s;
+  }
 
   // Merge Image
   for (auto const &image : usedImageSet) {
@@ -402,9 +418,19 @@ TImageP DrawingData::getImage(QString imageId, TXshSimpleLevel *sl,
     slImg->setPalette(sl->getPalette());
     // vector -> vector
     if (sl->getType() == PLI_XSHLEVEL) {
-      TVectorImageP slVi = slImg;
-      slVi->mergeImage(vi, TAffine(), styleTable);
-      img = slVi;
+      if (keepsStyles(styleTable, vi)) {
+        // A copy keeps the regions, their fills and the autoclose tolerance
+        // as they are. Merging into the empty frame would compute the regions
+        // again, which is slow on dense drawings and loses the fills of
+        // small regions.
+        TVectorImageP slVi = vi->clone();
+        slVi->setPalette(sl->getPalette());
+        img = slVi;
+      } else {
+        TVectorImageP slVi = slImg;
+        slVi->mergeImage(vi, TAffine(), styleTable);
+        img = slVi;
+      }
     }
     // vector -> raster
     else if (sl->getType() == TZP_XSHLEVEL) {
@@ -441,7 +467,7 @@ void DrawingData::getFrames(std::set<TFrameId> &frames) const {
 //-----------------------------------------------------------------------------
 
 DrawingData::~DrawingData() {
-  // cannot do that here! if you have cloned this class, the images in the cahce
+  // cannot do that here! if you have cloned this class, the images in the cache
   // are still used...
   // int i;
   // for(i=0; i<m_imageSet.size(); i++)
@@ -452,7 +478,7 @@ DrawingData::~DrawingData() {
 
 void DrawingData::releaseData() {
   // do it when you're sure you no t need images anymore... (for example in an
-  // undo distructor)
+  // undo destructor)
   // int i;
   // for(i=0; i<m_imageSet.size(); i++)
   //  TImageCache::instance()->remove(m_imageSet[i]);

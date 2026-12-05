@@ -5,6 +5,7 @@
 // TnzBase includes
 #include "tparamcontainer.h"
 #include "tfxattributes.h"
+#include "tspectrumparam.h"
 
 // TnzCore includes
 #include "tstream.h"
@@ -12,6 +13,33 @@
 //--------------------------------------------------
 
 namespace {
+
+bool containsPreciseSpectrum(const TFx *fx) {
+  if (const auto *macro = dynamic_cast<const TMacroFx *>(fx)) {
+    for (const TFxP &member : macro->getFxs())
+      if (containsPreciseSpectrum(member.getPointer())) return true;
+    return false;
+  }
+  if (!fx->requiresFullPrecisionSerialization()) return false;
+  for (int i = 0; i < fx->getParams()->getParamCount(); ++i)
+    if (dynamic_cast<TSpectrumParam *>(fx->getParams()->getParam(i)))
+      return true;
+  return false;
+}
+
+std::string macroMemberAlias(const TFxP &fx, double frame,
+                             const TRenderSettings &info) {
+  TRasterFxP raster = fx;
+  if (raster && containsPreciseSpectrum(raster.getPointer()))
+    return raster->getAlias(frame, info);
+  std::string alias;
+  for (int i = 0; i < fx->getParams()->getParamCount(); ++i) {
+    if (i > 0) alias += ",";
+    TParam *param = fx->getParams()->getParam(i);
+    alias += param->getName() + "=" + param->getValueAlias(frame, 2);
+  }
+  return alias;
+}
 
 class MatchesFx {
 public:
@@ -79,13 +107,20 @@ std::vector<TFxP> sortFxs(const std::vector<TFxP> &fxs) {
 
 // raccoglie tutti i parametri dai vari TFx e li assegna anche alla macro
 void collectParams(TMacroFx *macroFx) {
-  int k;
-  for (k = 0; k < (int)macroFx->m_fxs.size(); k++) {
-    TFxP fx = macroFx->m_fxs[k];
+  const std::vector<TFxP>& fxs = macroFx->getFxs();
+  for (int k = 0; k < (int)fxs.size(); k++) {
+    TFxP fx = fxs[k];
     int j;
     for (j = 0; j < fx->getParams()->getParamCount(); j++)
       macroFx->getParams()->add(fx->getParams()->getParamVar(j)->clone());
   }
+}
+
+bool isMemberFx(const TMacroFx* macroFx, const TFx* fx) {
+  const std::vector<TFxP>& fxs = macroFx->getFxs();
+  return std::find_if(fxs.begin(), fxs.end(), [fx](const TFxP& candidate) {
+           return candidate.getPointer() == fx;
+         }) != fxs.end();
 }
 
 }  // anonymous namespace
@@ -200,7 +235,7 @@ bool TMacroFx::isaLeaf(TFx *fx) const {
 
 //--------------------------------------------------
 
-TMacroFx::TMacroFx() : m_isEditing(false) {}
+TMacroFx::TMacroFx() : m_isEditing(false) { enableComputeInFloat(true); }
 
 //--------------------------------------------------
 
@@ -220,9 +255,9 @@ TFx *TMacroFx::clone(bool recursive) const {
     assert(fx);
     clones[i] = fx->clone(false);
     assert(table.count(fx) == 0);
-    table[fx]                                = i;
+    table[fx] = i;
     if (fx == m_root.getPointer()) rootIndex = i;
-    TFx *linkedFx                            = fx->getLinkedFx();
+    TFx *linkedFx = fx->getLinkedFx();
     if (linkedFx && table.find(linkedFx) != table.end())
       clones[i]->linkParams(clones[table[linkedFx]].getPointer());
   }
@@ -254,6 +289,7 @@ TFx *TMacroFx::clone(bool recursive) const {
   TMacroFx *clone = TMacroFx::create(clones);
   clone->setName(getName());
   clone->setFxId(getFxId());
+  clone->m_exposedParams = m_exposedParams;
 
   // Copy the index of the passive cache manager.
   clone->getAttributes()->passiveCacheDataIdx() =
@@ -321,6 +357,70 @@ TFx *TMacroFx::getFxById(const std::wstring &id) const {
 //--------------------------------------------------
 
 const std::vector<TFxP> &TMacroFx::getFxs() const { return m_fxs; }
+
+//--------------------------------------------------
+
+const std::vector<TMacroFx::ExposedParam>& TMacroFx::getExposedParams() const {
+  return m_exposedParams;
+}
+
+//--------------------------------------------------
+
+bool TMacroFx::isParamExposed(const TFx* fx,
+                              const std::string& paramName) const {
+  if (!fx) return false;
+
+  return std::find_if(m_exposedParams.begin(), m_exposedParams.end(),
+                      [fx, &paramName](const ExposedParam& param) {
+                        return param.m_fxId == fx->getFxId() &&
+                               param.m_paramName == paramName;
+                      }) != m_exposedParams.end();
+}
+
+//--------------------------------------------------
+
+void TMacroFx::setParamExposed(const TFx* fx, const std::string& paramName,
+                               bool exposed) {
+  if (!fx || !isMemberFx(this, fx) || !fx->getParams()->getParam(paramName))
+    return;
+
+  auto found = std::find_if(m_exposedParams.begin(), m_exposedParams.end(),
+                            [fx, &paramName](const ExposedParam& param) {
+                              return param.m_fxId == fx->getFxId() &&
+                                     param.m_paramName == paramName;
+                            });
+  if (exposed) {
+    if (found == m_exposedParams.end())
+      m_exposedParams.push_back({fx->getFxId(), paramName});
+  } else if (found != m_exposedParams.end()) {
+    m_exposedParams.erase(found);
+  }
+}
+
+//--------------------------------------------------
+
+std::string TMacroFx::getExposedParamKey() const {
+  std::string key;
+  for (int i = 0; i < (int)m_fxs.size(); ++i) {
+    const TFxP& fx         = m_fxs[i];
+    const std::string name = ::to_string(fx->getName());
+    const std::string type = fx->getFxType();
+    key += std::to_string(i) + ":" + std::to_string(name.size()) + ":" + name;
+    key += ":" + std::to_string(type.size()) + ":" + type + "{";
+    for (const ExposedParam& param : m_exposedParams) {
+      if (param.m_fxId != fx->getFxId()) continue;
+      key += std::to_string(param.m_paramName.size()) + ":" + param.m_paramName;
+      key += ";";
+    }
+    key += "}";
+    if (const TMacroFx* childMacro =
+            dynamic_cast<const TMacroFx*>(fx.getPointer())) {
+      const std::string childKey = childMacro->getExposedParamKey();
+      key += "[" + std::to_string(childKey.size()) + ":" + childKey + "]";
+    }
+  }
+  return key;
+}
 
 //--------------------------------------------------
 
@@ -428,11 +528,7 @@ std::string TMacroFx::getAlias(double frame,
   // alias dei valori dei parametri dell'effetto al frame dato
   for (int j = 0; j < (int)m_fxs.size(); j++) {
     alias += (j == 0) ? "(" : ",(";
-    for (i = 0; i < m_fxs[j]->getParams()->getParamCount(); i++) {
-      if (i > 0) alias += ",";
-      TParam *param = m_fxs[j]->getParams()->getParam(i);
-      alias += param->getName() + "=" + param->getValueAlias(frame, 2);
-    }
+    alias += macroMemberAlias(m_fxs[j], frame, info);
     alias += ")";
   }
 
@@ -476,9 +572,14 @@ void TMacroFx::loadData(TIStream &is) {
   std::string tagName;
   while (is.openChild(tagName)) {
     if (tagName == "root") {
+      // set the flag here in order to prevent the leaf macro fx in the tree
+      // to try to link this fx before finish loading
+      m_isLoading = true;
       TPersist *p = 0;
       is >> p;
       m_root = dynamic_cast<TFx *>(p);
+      // release the flag
+      m_isLoading = false;
     } else if (tagName == "nodes") {
       while (!is.eos()) {
         TPersist *p = 0;
@@ -491,6 +592,14 @@ void TMacroFx::loadData(TIStream &is) {
         if (TFx *fx = dynamic_cast<TFx *>(p)) {
           m_fxs.push_back(fx);
         }
+      }
+      // collecting params just after loading nodes since they may need on
+      // loading "super" tag in case it is linked with another macro fx
+      collectParams(this);
+      // link parameters if there is a waiting fx for linking with this
+      if (m_waitingLinkFx) {
+        m_waitingLinkFx->linkParams(this);
+        m_waitingLinkFx = nullptr;
       }
     } else if (tagName == "ports") {
       int i = 0;
@@ -527,13 +636,20 @@ void TMacroFx::loadData(TIStream &is) {
         } else
           throw TException("unexpected tag " + tagName);
       }
+    } else if (tagName == "exposedparams") {
+      while (is.matchTag(tagName)) {
+        if (tagName != "param") throw TException("unexpected tag " + tagName);
+        const std::string fxId      = is.getTagAttribute("fx_id");
+        const std::string paramName = is.getTagAttribute("name");
+        if (TFx* fx = getFxById(::to_wstring(fxId)))
+          setParamExposed(fx, paramName, true);
+      }
     } else if (tagName == "super") {
       TRasterFx::loadData(is);
     } else
       throw TException("unexpected tag " + tagName);
     is.closeChild();
   }
-  collectParams(this);
 }
 
 //--------------------------------------------------
@@ -559,9 +675,34 @@ void TMacroFx::saveData(TOStream &os) {
     os.openCloseChild("port", attr);
   }
   os.closeChild();
+  if (!m_exposedParams.empty()) {
+    os.openChild("exposedparams");
+    for (const ExposedParam& param : m_exposedParams) {
+      std::map<std::string, std::string> attr;
+      attr["fx_id"] = ::to_string(param.m_fxId);
+      attr["name"]  = param.m_paramName;
+      os.openCloseChild("param", attr);
+    }
+    os.closeChild();
+  }
   os.openChild("super");
   TRasterFx::saveData(os);
   os.closeChild();
+}
+
+//--------------------------------------------------
+
+void TMacroFx::linkParams(TFx *src) {
+  // in case the src fx is not yet loaded
+  // (i.e. we are in loading the src fx tree),
+  // wait linking the parameters until loading src is completed
+  TMacroFx *srcMacroFx = dynamic_cast<TMacroFx *>(src);
+  if (srcMacroFx && srcMacroFx->isLoading()) {
+    srcMacroFx->setWaitingLinkFx(this);
+    return;
+  }
+
+  TFx::linkParams(src);
 }
 
 //--------------------------------------------------

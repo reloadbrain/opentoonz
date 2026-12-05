@@ -12,6 +12,7 @@
 #include "imagebuilders.h"
 
 #include "toonz/stageplayer.h"
+#include "toonz/tstageobjecttree.h"
 
 using namespace Stage;
 
@@ -21,6 +22,7 @@ using namespace Stage;
 
 double Player::m_onionSkinFrontSize   = 0;
 double Player::m_onionSkinBackSize    = 0;
+double Player::m_firstFrontOnionSkin  = 0;
 double Player::m_firstBackOnionSkin   = 0;
 double Player::m_lastBackVisibleSkin  = 0;
 bool Player::m_isShiftAndTraceEnabled = false;
@@ -32,6 +34,7 @@ Stage::Player::Player()
     , m_dpiAff()
     , m_z(0)
     , m_onionSkinDistance(c_noOnionSkin)
+    , m_onionSkinOpacity(-1.0)
     , m_ancestorColumnIndex(-1)
     , m_isCurrentColumn(false)
     , m_isCurrentXsheetLevel(false)
@@ -52,16 +55,19 @@ TImageP Stage::Player::image() const {
 
   std::string id = m_sl->getImageId(m_fid);
   int slType     = m_sl->getType();
+  ImageLoader::BuildExtData extData(m_sl, m_fid);
 
   if (slType == PLI_XSHLEVEL && TXshSimpleLevel::m_rasterizePli) {
     if (!(m_isCurrentColumn && m_isCurrentXsheetLevel)) id = id + "_rasterized";
-  }
+    if(m_xsh)
+      extData.m_cameraDPI = m_xsh->getStageObjectTree()->getCurrentCamera()->getDpi();
+  }  // use cameraDpi to rasterize vector
+        
 
   if (TXshSimpleLevel::m_fillFullColorRaster &&
       (slType == OVL_XSHLEVEL || slType == TZI_XSHLEVEL))
     id = id + "_filled";
 
-  ImageLoader::BuildExtData extData(m_sl, m_fid);
   return ImageManager::instance()->getImage(id, ImageManager::none, &extData);
 }
 

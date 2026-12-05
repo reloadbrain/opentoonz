@@ -8,15 +8,20 @@
 #include "toonz/txsheet.h"
 #include "toonz/imagepainter.h"
 #include "toonz/tapplication.h"
+#include "tools/cursors.h"
 
 // TnzCore includes
 #include "tcommon.h"
+#include "tools/vectoralignment.h"
 #include "tgeometry.h"
 #include "tfilepath.h"
 
 // Qt includes
 #include <QString>
 #include <QPoint>
+
+#include "toonzqt/glwidget_for_highdpi.h"
+#include "toonzqt/imageutils.h"
 
 #undef DVAPI
 #undef DVVAR
@@ -57,6 +62,8 @@ class TFxHandle;
 
 class ToolOptionsBox;
 
+class TToolViewer;
+
 class QMenu;
 class QKeyEvent;
 
@@ -96,6 +103,7 @@ public:
   QPointF m_mousePos;  // mouse position obtained with QMouseEvent::pos() or
                        // QTabletEvent::pos()
   bool m_isTablet;
+  bool m_isHighFrequent;
 
 public:
   TMouseEvent()
@@ -103,7 +111,8 @@ public:
       , m_modifiersMask(NO_KEY)
       , m_buttons(Qt::NoButton)
       , m_button(Qt::NoButton)
-      , m_isTablet(false) {}
+      , m_isTablet(false)
+      , m_isHighFrequent(false) {}
 
   bool isShiftPressed() const { return (m_modifiersMask & SHIFT_KEY); }
   bool isAltPressed() const { return (m_modifiersMask & ALT_KEY); }
@@ -114,6 +123,7 @@ public:
   Qt::MouseButton button() const { return m_button; }
   QPointF mousePos() const { return m_mousePos; }
   bool isTablet() const { return m_isTablet; }
+  bool isHighFrequent() const { return m_isHighFrequent; }
 
   void setModifiers(bool shiftPressed, bool altPressed, bool ctrlPressed) {
     m_modifiersMask = ModifierMask((shiftPressed << SHIFT_BITSHIFT) |
@@ -277,19 +287,37 @@ public:
     MeshImage   = 0x8,   //!< Will work on mesh images
     Splines     = 0x10,  //!< Will work on motion paths
 
-    LevelColumns = 0x20,  //!< Will work on level columns
-    MeshColumns  = 0x40,  //!< Will work on mesh columns
+    LevelColumns= 0x20,  //!< Will work on level columns
+    MeshColumns = 0x40,  //!< Will work on mesh columns
 
     EmptyTarget = 0x80,  //!< Will work on empty cells/columns
 
+    MetaImage   = 0x100, //!< Will work on meta images
+
     CommonImages = VectorImage | ToonzImage | RasterImage,
-    AllImages    = CommonImages | MeshImage,
+    AllImages    = CommonImages | MeshImage | MetaImage,
     Vectors      = VectorImage | Splines,
 
     CommonLevels = CommonImages | LevelColumns,
     MeshLevels   = MeshImage | MeshColumns,
 
     AllTargets = 0xffffffff,
+  };
+
+  enum ToolHints  //!  Misc flags related with tool
+  { HintNone                 = 0,
+    HintAssistants           = 1 << 0, //!< Draw assistants when tool active
+    HintAssistantsGuidelines = 1 << 1, //!< Draw assistant guidelines
+    HintAssistantsEnabled    = 1 << 2, //!< Mark active assistants
+    HintReplicators          = 1 << 3, //!< Draw replicators
+    HintReplicatorsPoints    = 1 << 4, //!< Draw replicated points
+    HintReplicatorsEnabled   = 1 << 5, //!< Mark active replicators
+    
+    HintAssistantsAll     = HintAssistants
+                          | HintAssistantsGuidelines
+                          | HintAssistantsEnabled,
+    HintReplicatorsAll    = HintReplicators
+                          | HintReplicatorsEnabled,
   };
 
 public:
@@ -315,8 +343,8 @@ public:
       bool toBeModified,
       int subsampling = 0);  //!< Returns the image to be edited by the tool.
 
-  static TImage *touchImage();  //!< Returns a pointer to the actual image - the
-                                //!  one of the frame that has been selected.
+  TImage *touchImage();  //!< Returns a pointer to the actual image - the
+                         //!  one of the frame that has been selected.
 
   /*! \details      This function is necessary since tools are created before
 the main
@@ -338,6 +366,7 @@ public:
 
   virtual ToolType getToolType() const = 0;
   ToolTargetType getTargetType() const { return (ToolTargetType)m_targetType; }
+  virtual unsigned int getToolHints() const;
 
   std::string getName() const { return m_name; }
 
@@ -349,11 +378,11 @@ public:
   createOptionsBox();  //!< Factory function returning a newly created
                        //!  GUI options box to be displayed for the tool
 
-  void setViewer(Viewer *viewer) {
+  void setViewer(TToolViewer *viewer) {
     m_viewer = viewer;
     onSetViewer();
   }
-  Viewer *getViewer() const { return m_viewer; }
+  TToolViewer *getViewer() const { return m_viewer; }
 
   double getPixelSize() const;
 
@@ -365,7 +394,7 @@ public:
   /*!
           Picks a region of the scene, using an OpenGL projection matrix to
           restrict drawing to a small regionaround \p p of the viewport.
-          Retuns -1 if no object's view has been changed.
+          Returns -1 if no object's view has been changed.
   */
   int pick(const TPointD &p);
   bool isPicking() const { return m_picking; }
@@ -387,7 +416,7 @@ return true if the method execution can have changed the current tool
   virtual void rightButtonDown(const TPointD &, const TMouseEvent &) {}
   virtual bool keyDown(QKeyEvent *) { return false; }
 
-  virtual void onInputText(std::wstring, std::wstring, int, int){};
+  virtual void onInputText(const std::wstring&, const std::wstring&, int, int){};
 
   virtual void onSetViewer() {}
 
@@ -418,6 +447,9 @@ return true if the method execution can have changed the current tool
 
   virtual TPropertyGroup *getProperties(int) { return 0; }
 
+  virtual bool onPropertyChanged(std::string propertyName, bool addToUndo) {
+    return onPropertyChanged(propertyName);
+  }
   /*!
           Does the tasks associated to changes in \p propertyName and returns \p
      true;
@@ -445,13 +477,15 @@ return true if the method execution can have changed the current tool
   int getFrame();        //!< Returns the actual frame in use.
   int getColumnIndex();  //!< Returns the actual column index.
 
-  TStageObjectId
-  getObjectId();  //!< Returns a pointer to the actual stage object.
+  TStageObjectId getObjectId()
+      const;  //!< Returns a pointer to the actual stage object.
 
-  void notifyImageChanged();  //!< Notifies changes on the actual image; used to
+  virtual void notifyImageChanged();  //!< Notifies changes on the actual image; used to
                               //! update
+                              //! override by vector selection tool
   //!  images on the level view.
-  void notifyImageChanged(const TFrameId &fid);  //!< Notifies changes on the
+  void notifyImageChanged(const TFrameId &fid,
+                          TXshSimpleLevel *sl= nullptr);  //!< Notifies changes on the
   //! frame \p fid; used to update
   //!  images on the level view.
 
@@ -465,8 +499,9 @@ return true if the method execution can have changed the current tool
   const TAffine &getMatrix() const { return m_matrix; }
   void setMatrix(const TAffine &matrix) { m_matrix = matrix; }
 
-  TAffine getCurrentColumnMatrix()
+  TAffine getCurrentColumnMatrix(int frame = -1)
       const;  //!< Returns the current column matrix transformation.
+              //!  if frame = -1 then it uses the current frame
               //!  \sa  TXsheet::getPlacement.
 
   TAffine getCurrentColumnParentMatrix()
@@ -479,9 +514,10 @@ return true if the method execution can have changed the current tool
           Returns the matrix transformation of the stage object with column
   index equal to \p index
           and frame as the current frame.
+          if frame = -1 then it uses the current frame
   \sa TXsheet::getPlacement.
   */
-  TAffine getColumnMatrix(int index) const;
+  TAffine getColumnMatrix(int index, int frame = -1) const;
 
   /*!
    Updates the current matrix transformation with the actual column matrix
@@ -502,6 +538,8 @@ transformation.
 
   QString updateEnabled();  //!< Sets the tool's \a enability and returns a
                             //!  reason in case the tool was disabled.
+  virtual QString updateEnabled(int rowIndex, int columnIndex);
+
   bool isColumnLocked(int columnIndex) const;
 
   void resetInputMethod();  //!< Resets Input Context (IME)
@@ -510,30 +548,56 @@ transformation.
   // Tools.
   virtual bool isPencilModeActive() { return false; }
 
+  // return true if the tool is busy with a mouse drag operation
+  virtual bool isDragging() const { return false; };
+
   void setSelectedFrames(const std::set<TFrameId> &selectedFrames);
   static const std::set<TFrameId> &getSelectedFrames() {
     return m_selectedFrames;
   }
 
+  void setCanUndo(bool on) { m_canUndo = on; }
+  bool isUndoable() const { return m_canUndo; }
+
+  void setAlignMethod(VectorAlignment::Method method) {
+    m_alignMethod = method;
+  }
+  VectorAlignment::Method getAlignMethod() const { return m_alignMethod; }
+
+  void tweenSelectedGuideStrokes();
+  void tweenGuideStrokeToSelected();
+  void flipGuideStrokeDirection(int mode);
+
 public:
-  static std::vector<int> m_cellsData;  //!< \deprecated  brutto brutto. fix
-                                        //! quick & dirty del baco #6213 (undo
+  struct CellOps {
+    int r0;
+    int r1;
+    enum Type { ExistingToNew = 0, BlankToExisting, BlankToNew } type;
+  };
+  static std::vector<CellOps>
+      m_cellsData;  //!< \deprecated  brutto brutto. fix
+                    //! quick & dirty del baco #6213 (undo
   //! con animation sheet) spiegazioni in
   //! tool.cpp
   static bool m_isLevelCreated;  //!< \deprecated  Shouldn't expose global
                                  //! static variables.
   static bool m_isFrameCreated;  //!< \deprecated  Shouldn't expose global
                                  //! static variables.
+  static std::vector<TFrameId> m_oldFids;
+  static std::vector<TFrameId> m_newFids;
+  static bool m_isLevelRenumbererd;
 
 protected:
   std::string m_name;  //!< The tool's name.
 
-  Viewer *m_viewer;  //!< Tool's current viewer.
+  TToolViewer *m_viewer;  //!< Tool's current viewer.
   TAffine m_matrix;  //!< World-to-window reference change affine.
 
   int m_targetType;  //!< The tool's image type target.
 
   bool m_enabled;  //!< Whether the tool allows user interaction.
+  bool m_canUndo = true; //!< Whether the tool allows the user to undo while the tool is selected
+  VectorAlignment::Method m_alignMethod = VectorAlignment::SELECT_AREA;
   bool m_active;
   bool m_picking;
 
@@ -541,8 +605,16 @@ protected:
 
   static std::set<TFrameId> m_selectedFrames;
 
-protected:
-  void bind(int targetType);
+private:
+  void bind(const std::string &name, int targetType);
+
+public:
+  inline void bind(int targetType)
+    { bind(getName(), targetType); }
+  void bind( int targetType,
+             const std::string &alias1,
+             const std::string &alias2 = std::string(),
+             const std::string &alias3 = std::string() );
 
   virtual void onSelectedFramesChanged() {}
 
@@ -552,33 +624,38 @@ protected:
 };
 
 //*****************************************************************************************
-//    TTool::Viewer  declaration
+//    TToolViewer  declaration
 //*****************************************************************************************
 
 /*!
-  \brief    The TTool::Viewer class is the abstract base class that provides an
+  \brief    The TToolViewer class is the abstract base class that provides an
   interface for
             TTool viewer widgets (it is required that such widgets support
   OpenGL).
 */
 
-class TTool::Viewer {
+class TToolViewer : public GLWidgetForHighDpi {
 protected:
   ImagePainter::VisualSettings
       m_visualSettings;  //!< Settings used by the Viewer to draw scene contents
 
+  int guidedStrokePickMode = 0;
+  int m_guidedFrontStroke  = -1;
+  int m_guidedBackStroke   = -1;
+  QWidget *m_viewerWidget  = nullptr;
+
 public:
-  Viewer() {}
-  virtual ~Viewer() {}
+  TToolViewer(QWidget *widget, ImageUtils::FullScreenWidget* parent = nullptr) : 
+      m_viewerWidget(widget), GLWidgetForHighDpi(parent) {}
+  virtual ~TToolViewer() {}
 
   const ImagePainter::VisualSettings &visualSettings() const {
     return m_visualSettings;
   }
   ImagePainter::VisualSettings &visualSettings() { return m_visualSettings; }
 
-  virtual double getPixelSize()
-      const = 0;  //!< Returns the length of a pixel in current OpenGL
-                  //!< coordinates
+  virtual double getPixelSize() const = 0;  //!< Returns the length of a pixel
+                                            //!< in current OpenGL coordinates
 
   virtual void invalidateAll() = 0;    //!< Redraws the entire viewer, passing
                                        //! through Qt's event system
@@ -595,10 +672,15 @@ public:
   }  //!< Gets the viewer's current view affine (ie the transform from
      //!<  starting to current <I> world view <\I>)
 
+  virtual TAffine4 get3dViewMatrix() const {
+    return TAffine4(getViewMatrix());
+  }  //!< Gets the viewer's current view affine 3d (ie the transform from
+     //!<  starting to current <I> world view <\I>)
+
   //! return the column index of the drawing intersecting point \b p
   //! (window coordinate, pixels, bottom-left origin)
   virtual int posToColumnIndex(const TPointD &p, double distance,
-                               bool includeInvisible = true) const = 0;
+                               bool includeInvisible = true) const    = 0;
   virtual void posToColumnIndexes(const TPointD &p, std::vector<int> &indexes,
                                   double distance,
                                   bool includeInvisible = true) const = 0;
@@ -630,9 +712,9 @@ public:
 
   virtual void rotate(const TPointD &center, double angle) = 0;
   virtual void rotate3D(double dPhi, double dTheta)        = 0;
-  virtual bool is3DView() const      = 0;
-  virtual bool getIsFlippedX() const = 0;
-  virtual bool getIsFlippedY() const = 0;
+  virtual bool is3DView() const                            = 0;
+  virtual bool getIsFlippedX() const                       = 0;
+  virtual bool getIsFlippedY() const                       = 0;
 
   virtual double projectToZ(const TPointD &delta) = 0;
 
@@ -649,9 +731,39 @@ public:
 
   /*-- Toolで画面の内外を判断するため --*/
   virtual TRectD getGeometry() const = 0;
+  virtual TRectD getCameraRect() const { return TRectD(); }
 
   virtual void bindFBO() {}
   virtual void releaseFBO() {}
+
+  int getGuidedStrokePickerMode() { return guidedStrokePickMode; }
+  void setGuidedStrokePickerMode(int mode) { guidedStrokePickMode = mode; }
+
+  int getGuidedStrokePickerCursor() {
+    if (guidedStrokePickMode < 0)
+      return ToolCursor::PickPrevCursor;
+    else if (guidedStrokePickMode > 0)
+      return ToolCursor::PickNextCursor;
+    else
+      return ToolCursor::PointingHandCursor;
+  }
+
+  int getGuidedFrontStroke() { return m_guidedFrontStroke; }
+  void setGuidedFrontStroke(int strokeIdx) {
+    m_guidedFrontStroke = strokeIdx;
+    invalidateAll();
+  }
+
+  int getGuidedBackStroke() { return m_guidedBackStroke; }
+  void setGuidedBackStroke(int strokeIdx) {
+    m_guidedBackStroke = strokeIdx;
+    invalidateAll();
+  }
+
+  void getGuidedFrameIdx(int *backIdx, int *frontIdx);
+  void doPickGuideStroke(const TPointD &pos);
+
+  QWidget *viewerWidget() { return m_viewerWidget; }
 };
 
 #endif

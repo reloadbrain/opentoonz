@@ -4,7 +4,6 @@
 #include "tools/toolutils.h"
 #include "tools/cursors.h"
 #include "tools/tool.h"
-#include "tools/toolutils.h"
 #include "tools/toolhandle.h"
 
 #include "bluredbrush.h"
@@ -29,6 +28,7 @@
 #include "toonz/tobjecthandle.h"
 #include "toonz/tcolumnhandle.h"
 #include "toonz/preferences.h"
+#include "toonz/fill.h"
 
 // TnzBase includes
 #include "tenv.h"
@@ -51,7 +51,12 @@
 
 // Qt includes
 #include <QCoreApplication>  // For Qt translation support
+#include <QMetaObject>
 #include <QPainter>
+
+#include <algorithm>
+#include <cmath>
+#include <set>
 
 using namespace ToolUtils;
 
@@ -63,6 +68,7 @@ using namespace ToolUtils;
 #define RECTERASE L"Rectangular"
 #define FREEHANDERASE L"Freehand"
 #define POLYLINEERASE L"Polyline"
+#define SEGMENTERASE L"Segment"
 
 TEnv::DoubleVar EraseSize("InknpaintEraseSize", 10);
 TEnv::StringVar EraseType("InknpaintEraseType", "Normal");
@@ -76,12 +82,11 @@ TEnv::IntVar ErasePencil("InknpaintErasePencil", 0);
 namespace {
 
 //==============================================================================
-//   Undo dei Tools
+//   Tools Undo Classes
 //==============================================================================
 
 /*!
-        Viene realizzata la funzione di "UNDO" per il cancellino nell'opzione
-   RECTERASE
+        "UNDO" function for the eraser in RECTERASE option
 */
 
 class RectRasterUndo final : public TRasterUndo {
@@ -92,19 +97,21 @@ class RectRasterUndo final : public TRasterUndo {
   std::wstring m_eraseType;
   bool m_selective;
   bool m_invert;
+  bool m_pencilMode;
 
 public:
   RectRasterUndo(TTileSetCM32 *tileSet, const TRectD &modifyArea,
                  TStroke stroke, int styleId, std::wstring eraseType,
                  std::wstring colorType, TXshSimpleLevel *level, bool selective,
-                 bool invert, const TFrameId &frameId)
+                 bool invert, bool pencil, const TFrameId &frameId)
       : TRasterUndo(tileSet, level, frameId, false, false, 0)
       , m_modifyArea(modifyArea)
       , m_styleId(styleId)
       , m_eraseType(eraseType)
       , m_colorType(colorType)
       , m_selective(selective)
-      , m_invert(invert) {
+      , m_invert(invert)
+      , m_pencilMode(pencil) {
     m_stroke = new TStroke(stroke);
   }
 
@@ -121,8 +128,8 @@ public:
     } else if (m_eraseType == FREEHANDERASE || m_eraseType == POLYLINEERASE) {
       if (m_level) {
         TPoint pos;
-        TRaster32P ras =
-            convertStrokeToImage(m_stroke, ti->getRaster()->getBounds(), pos);
+        TRaster32P ras = convertStrokeToImage(
+            m_stroke, ti->getRaster()->getBounds(), pos, m_pencilMode);
         if (!ras) return;
         ToonzImageUtils::eraseImage(ti, ras, pos, m_invert, eraseInk,
                                     erasePaint, m_selective, m_styleId);
@@ -148,8 +155,7 @@ public:
 
 //=====================================================================
 /*!
-        Viene realizzata la funzione di "UNDO" per il cancellino nell'opzione
-   NORMALERAS
+        "UNDO" function for the eraser in NORMALERASE option
 */
 class RasterEraserUndo final : public TRasterUndo {
   std::vector<TThickPoint> m_points;
@@ -177,7 +183,7 @@ public:
     TToonzImageP image = m_level->getFrame(m_frameId, true);
     TRasterCM32P ras   = image->getRaster();
     RasterStrokeGenerator m_rasterTrack(ras, ERASE, m_colorType, 0, m_points[0],
-                                        m_selective, m_colorSelected,
+                                        m_selective, m_colorSelected, false,
                                         !m_isPencil);
     m_rasterTrack.setPointsSequence(m_points);
     m_rasterTrack.generateStroke(m_isPencil);
@@ -267,14 +273,221 @@ public:
   int getHistoryType() override { return HistoryType::EraserTool; }
 };
 
+struct SegmentEraseOptions {
+  TXshSimpleLevel *level;
+  TFrameId frameId;
+  int styleId;
+  bool selective;
+  bool saveboxOnly;
+};
+
+struct SegmentEraseRecord {
+  std::vector<TPoint> points;
+  TRect limitRect;
+  TRect oldSavebox;
+  TRect newSavebox;
+};
+
+struct SegmentFrameTarget {
+  TFrameId frameId;
+  TToonzImageP image;
+};
+
+class RasterSegmentEraseUndo final : public TRasterUndo {
+  SegmentEraseRecord m_record;
+  bool m_saveboxOnly;
+
+public:
+  RasterSegmentEraseUndo(TTileSetCM32 *tileSet,
+                         const SegmentEraseRecord &record,
+                         const SegmentEraseOptions &options)
+      : TRasterUndo(tileSet, options.level, options.frameId, false, false, 0,
+                    false)
+      , m_record(record)
+      , m_saveboxOnly(options.saveboxOnly) {}
+
+  void undo() const override {
+    TTool::Application *app = TTool::getApplication();
+    TToonzImageP image      = getImage();
+    if (!app || !image || !m_tiles || m_tiles->getTileCount() == 0) return;
+
+    ToonzImageUtils::paste(image, m_tiles);
+    image->setSavebox(m_record.oldSavebox);
+    removeLevelAndFrameIfNeeded();
+    if (m_level) m_level->setDirtyFlag(true);
+    app->getCurrentXsheet()->notifyXsheetChanged();
+    notifyImageChanged();
+  }
+
+  void redo() const override {
+    TToonzImageP image = getImage();
+    if (!image) return;
+
+    TRasterCM32P raster = image->getRaster();
+    if (m_saveboxOnly) {
+      TRect limit = m_record.limitRect * raster->getBounds();
+      if (limit.isEmpty()) return;
+      raster = raster->extract(limit);
+    }
+
+    for (const TPoint &point : m_record.points) {
+      if (!raster->getBounds().contains(point)) continue;
+      inkSegment(raster, point, 0, 2.51, true, nullptr, true);
+    }
+
+    image->setSavebox(m_record.newSavebox);
+    if (m_level) m_level->setDirtyFlag(true);
+    TTool::Application *app = TTool::getApplication();
+    if (!app) return;
+    app->getCurrentXsheet()->notifyXsheetChanged();
+    notifyImageChanged();
+  }
+
+  int getSize() const override {
+    return sizeof(*this) + TRasterUndo::getSize() +
+           m_record.points.capacity() * sizeof(TPoint);
+  }
+
+  QString getToolName() override {
+    return QString("Eraser Tool (Segment)");
+  }
+  int getHistoryType() override { return HistoryType::EraserTool; }
+};
+
+TPoint worldToRasterPoint(const TToonzImageP &image, const TPointD &position) {
+  TDimension size = image->getSize();
+  TPointD pixelOffset(size.lx % 2 ? 0.0 : 0.5,
+                      size.ly % 2 ? 0.0 : 0.5);
+  TPointD point = position - pixelOffset;
+  return TPoint((int)std::floor(point.x + 0.5),
+                (int)std::floor(point.y + 0.5)) +
+         image->getRaster()->getCenter();
+}
+
+TRasterCM32P segmentRaster(const TToonzImageP &image, const TRect &limitRect,
+                           bool saveboxOnly) {
+  if (!saveboxOnly) return image->getRaster();
+  TRect extractionRect = limitRect;
+  return image->getRaster()->extract(extractionRect);
+}
+
+bool canEraseSegment(const TPixelCM32 &pixel,
+                     const SegmentEraseOptions &options) {
+  if (pixel.isPurePaint()) return false;
+  return !options.selective || pixel.getInk() == options.styleId;
+}
+
+std::vector<TPoint> eraseSegmentSamples(const TToonzImageP &image,
+                                        const TStroke &stroke,
+                                        const SegmentEraseOptions &options,
+                                        const TRect &limitRect,
+                                        TTileSaverCM32 &tileSaver) {
+  TRasterCM32P raster = segmentRaster(image, limitRect, options.saveboxOnly);
+  TPoint offset = options.saveboxOnly ? limitRect.getP00() : TPoint();
+  std::vector<TPoint> changedPoints;
+  std::set<std::pair<int, int>> visited;
+  double length = stroke.getLength();
+  int steps     = std::max(1, (int)std::ceil(length));
+
+  for (int i = 0; i <= steps; ++i) {
+    double distance = length * i / steps;
+    TPoint point = worldToRasterPoint(image, stroke.getPointAtLength(distance));
+    if (!limitRect.contains(point)) continue;
+
+    TPoint localPoint = point - offset;
+    if (!visited.insert({localPoint.x, localPoint.y}).second) continue;
+    if (!canEraseSegment(raster->pixels(localPoint.y)[localPoint.x], options))
+      continue;
+    if (inkSegment(raster, localPoint, 0, 2.51, true, &tileSaver, true))
+      changedPoints.push_back(localPoint);
+  }
+  return changedPoints;
+}
+
+void offsetSegmentTiles(TTileSetCM32 *tileSet, const TPoint &offset) {
+  if (offset == TPoint()) return;
+  for (int i = 0; i < tileSet->getTileCount(); ++i) {
+    TTileSet::Tile *tile = tileSet->editTile(i);
+    tile->m_rasterBounds = tile->m_rasterBounds + offset;
+  }
+}
+
+bool eraseSegmentsAlongStroke(const TToonzImageP &image, const TStroke &stroke,
+                              const SegmentEraseOptions &options) {
+  if (!image || !options.level) return false;
+  TRasterCM32P fullRaster = image->getRaster();
+  if (!fullRaster) return false;
+
+  SegmentEraseRecord record;
+  record.oldSavebox = image->getSavebox();
+  record.limitRect  = options.saveboxOnly
+                          ? record.oldSavebox * fullRaster->getBounds()
+                          : fullRaster->getBounds();
+  if (record.limitRect.isEmpty()) return false;
+
+  TPoint offset      = options.saveboxOnly ? record.limitRect.getP00()
+                                           : TPoint();
+  TRasterCM32P raster = segmentRaster(image, record.limitRect,
+                                      options.saveboxOnly);
+  auto *tileSet = new TTileSetCM32(raster->getSize());
+  {
+    TTileSaverCM32 tileSaver(raster, tileSet);
+    record.points =
+        eraseSegmentSamples(image, stroke, options, record.limitRect, tileSaver);
+  }
+
+  if (record.points.empty()) {
+    delete tileSet;
+    return false;
+  }
+
+  offsetSegmentTiles(tileSet, offset);
+  options.level->setDirtyFlag(true);
+  ToolUtils::updateSaveBox(options.level, options.frameId);
+  record.newSavebox = image->getSavebox();
+  TUndoManager::manager()->add(
+      new RasterSegmentEraseUndo(tileSet, record, options));
+  return true;
+}
+
+TVectorImageP makeStrokeImage(const TStroke *stroke) {
+  if (!stroke) return TVectorImageP();
+  TVectorImageP image = new TVectorImage();
+  image->addStroke(new TStroke(*stroke));
+  return image;
+}
+
+bool eraseSegmentFrame(const TToonzImageP &image, double progress,
+                       const SegmentEraseOptions &options,
+                       const TVectorImageP &firstImage,
+                       const TVectorImageP &lastImage) {
+  if (!image || !firstImage || !lastImage ||
+      firstImage->getStrokeCount() != 1 || lastImage->getStrokeCount() != 1)
+    return false;
+
+  TVectorImageP tweenImage;
+  TStroke *stroke = nullptr;
+  if (progress == 0.0)
+    stroke = firstImage->getStroke(0);
+  else if (progress == 1.0)
+    stroke = lastImage->getStroke(0);
+  else {
+    tweenImage = TInbetween(firstImage, lastImage).tween(progress);
+    if (tweenImage && tweenImage->getStrokeCount() == 1)
+      stroke = tweenImage->getStroke(0);
+  }
+  return stroke && eraseSegmentsAlongStroke(image, *stroke, options);
+}
+
 void eraseStroke(const TToonzImageP &ti, TStroke *stroke,
                  std::wstring eraseType, std::wstring colorType, bool invert,
-                 bool selective, int styleId, const TXshSimpleLevelP &level,
-                 const TFrameId &frameId) {
+                 bool selective, bool pencil, int styleId,
+                 const TXshSimpleLevelP &level, const TFrameId &frameId) {
   assert(stroke);
   TPoint pos;
   TRasterCM32P ras = ti->getRaster();
-  TRaster32P image = convertStrokeToImage(stroke, ras->getBounds(), pos);
+  TRaster32P image =
+      convertStrokeToImage(stroke, ras->getBounds(), pos, pencil);
   if (!image) return;
 
   TRect rasterErasedArea = image->getBounds() + pos;
@@ -282,12 +495,12 @@ void eraseStroke(const TToonzImageP &ti, TStroke *stroke,
   if (!invert)
     area = rasterErasedArea.enlarge(2);
   else
-    area                = ras->getBounds();
+    area = ras->getBounds();
   TTileSetCM32 *tileSet = new TTileSetCM32(ras->getSize());
   tileSet->add(ras, area);
   TUndoManager::manager()->add(new RectRasterUndo(
       tileSet, convert(area), *stroke, selective ? styleId : -1, eraseType,
-      colorType, level.getPointer(), selective, invert, frameId));
+      colorType, level.getPointer(), selective, invert, pencil, frameId));
   bool eraseInk   = colorType == LINES || colorType == ALL;
   bool erasePaint = colorType == AREAS || colorType == ALL;
   ToonzImageUtils::eraseImage(ti, image, pos, invert, eraseInk, erasePaint,
@@ -416,7 +629,7 @@ void drawEmptyCircle(int thick, const TPointD &mousePos, bool isPencil,
   if (isLxEven) pos.x += 0.5;
   if (isLyEven) pos.y += 0.5;
   if (!isPencil)
-    tglDrawCircle(pos, (thick)*0.5);
+    tglDrawCircle(pos, (thick) * 0.5);
   else {
     int x = 0, y = tround((thick * 0.5) - 0.5);
     int d           = 3 - 2 * (int)(thick * 0.5);
@@ -449,6 +662,7 @@ class EraserTool final : public TTool {
 public:
   EraserTool(std::string name);
   ~EraserTool() {
+    QObject::disconnect(m_saveboxPreferenceConnection);
     if (m_firstStroke) delete m_firstStroke;
   }
 
@@ -491,14 +705,23 @@ public:
   int getCursorId() const override;
   void resetMulti();
 
-  /*-- ドラッグ中にツールが切り替わった場合、処理を終了させる--*/
+  /*-- If the tool is switched while dragging, finish the operation --*/
   void onDeactivate() override;
-  /*-- Brush、PaintBrush、EraserToolがPencilModeのときにTrueを返す --*/
+  /*-- Returns True when Brush, PaintBrush, or EraserTool is in PencilMode --*/
   bool isPencilModeActive() override;
+  TPointD getCenteredCursorPos(const TPointD &originalCursorPos);
+  TPointD fixMousePos(TPointD pos, bool precise = false);
 
 private:
-  /*-- 終了処理 --*/
+  /*-- Finalization process --*/
   void storeUndoAndRefresh();
+  void multiAreaSegmentEraserByRows(const TXshSimpleLevelP &sl, int firstRow,
+                                    int lastRow, TStroke *firstStroke,
+                                    TStroke *lastStroke);
+  void eraseSegmentFrameRange(
+      const TXshSimpleLevelP &sl,
+      const std::vector<SegmentFrameTarget> &targets, bool backward,
+      const TVectorImageP &firstImage, const TVectorImageP &lastImage);
 
   enum Type { NONE = 0, BRUSH, INKCHANGE, ERASER };
 
@@ -513,6 +736,7 @@ private:
   TBoolProperty m_multi;
   TBoolProperty m_pencil;
   TEnumProperty m_colorType;
+  TBoolProperty m_eraseOnlySavebox;
 
   Type m_type;
 
@@ -520,6 +744,7 @@ private:
   std::pair<int, int> m_currCell;
 
   TFrameId m_firstFrameId, m_veryFirstFrameId;
+  int m_firstSceneRow;
 
   StrokeGenerator m_track;
 
@@ -538,7 +763,7 @@ private:
 
   std::vector<TPointD> m_polyline;
 
-  // gestione cancellino blurato
+  // Blurred eraser management
   TRasterCM32P m_backupRas;
   TRaster32P m_workRas;
   QRadialGradient m_brushPad;
@@ -550,27 +775,26 @@ private:
   bool m_isXsheetCell, m_active, m_enabled, m_selecting, m_firstFrameSelected,
       m_firstTime;
 
-  /*---  消しゴム開始時のFrameIdを保存し、マウスリリース時（Undoの登録時）に
-          別のフレームに移動していた場合に備える
-  ---*/
+  /*--- Store the FrameId when erasing starts, and use it for Undo registration
+        in case the frame has moved during mouse release ---*/
   TFrameId m_workingFrameId;
-  /*--- マウスボタンDown→プロパティ変更→マウスボタンUpのように、
-          ボタンDownからUpまでストレートに来なかった場合は処理を行わないようにする。
-  ---*/
+  /*--- If mouse button Down → property change → mouse button Up occurs,
+        do not process since the Down to Up sequence wasn't straight ---*/
   bool m_isLeftButtonPressed;
+  QMetaObject::Connection m_saveboxPreferenceConnection;
 };
 
 EraserTool inkPaintEraserTool("T_Eraser");
 
 //==================================================================================================
 //
-//  InkPaintTool implemention
+//  InkPaintTool implementation
 //
 //------------------------------------------------------------------------
 
 EraserTool::EraserTool(std::string name)
     : TTool(name)
-    , m_toolSize("Size:", 1, 100, 10, false)  // W_ToolOptions_EraserToolSize
+    , m_toolSize("Size:", 1, 1000, 10, false)  // W_ToolOptions_EraserToolSize
     , m_hardness("Hardness:", 0, 100, 100)
     , m_eraseType("Type:")                // W_ToolOptions_Erasetype
     , m_colorType("Mode:")                // W_ToolOptions_InkOrPaint
@@ -578,9 +802,13 @@ EraserTool::EraserTool(std::string name)
     , m_invertOption("Invert", false)     // W_ToolOptions_Invert
     , m_multi("Frame Range", false)       // W_ToolOptions_FrameRange
     , m_pencil("Pencil Mode", false)
+    , m_eraseOnlySavebox("Savebox", false)
     , m_currCell(-1, -1)
-    , m_tileSaver(0)
-    , m_bluredBrush(0)
+    , m_firstSceneRow(-1)
+    , m_tileSaver(nullptr)
+    , m_bluredBrush(nullptr)
+    , m_normalEraser(nullptr)
+    , m_firstStroke(nullptr)
     , m_pointSize(-1)
     , m_thick(0.5)
     , m_firstFrameSelected(false)
@@ -593,6 +821,8 @@ EraserTool::EraserTool(std::string name)
     , m_isLeftButtonPressed(false) {
   bind(TTool::ToonzImage);
 
+  m_toolSize.setNonLinearSlider();
+
   m_prop.bind(m_toolSize);
   m_prop.bind(m_hardness);
   m_prop.bind(m_eraseType);
@@ -600,6 +830,7 @@ EraserTool::EraserTool(std::string name)
   m_eraseType.addValue(RECTERASE);
   m_eraseType.addValue(FREEHANDERASE);
   m_eraseType.addValue(POLYLINEERASE);
+  m_eraseType.addValue(SEGMENTERASE);
 
   m_colorType.addValue(LINES);
   m_colorType.addValue(AREAS);
@@ -610,6 +841,7 @@ EraserTool::EraserTool(std::string name)
   m_prop.bind(m_invertOption);
   m_prop.bind(m_multi);
   m_prop.bind(m_pencil);
+  m_prop.bind(m_eraseOnlySavebox);
 
   m_currentStyle.setId("Selective");
   m_invertOption.setId("Invert");
@@ -617,6 +849,7 @@ EraserTool::EraserTool(std::string name)
   m_pencil.setId("PencilMode");
   m_colorType.setId("Mode");
   m_eraseType.setId("Type");
+  m_eraseOnlySavebox.setId("EraseOnlySavebox");
 }
 
 //------------------------------------------------------------------------
@@ -630,6 +863,7 @@ void EraserTool::updateTranslation() {
   m_eraseType.setItemUIName(RECTERASE, tr("Rectangular"));
   m_eraseType.setItemUIName(FREEHANDERASE, tr("Freehand"));
   m_eraseType.setItemUIName(POLYLINEERASE, tr("Polyline"));
+  m_eraseType.setItemUIName(SEGMENTERASE, tr("Segment"));
 
   m_colorType.setQStringName(tr("Mode:"));
   m_colorType.setItemUIName(LINES, tr("Lines"));
@@ -640,12 +874,54 @@ void EraserTool::updateTranslation() {
   m_invertOption.setQStringName(tr("Invert"));
   m_multi.setQStringName(tr("Frame Range"));
   m_pencil.setQStringName(tr("Pencil Mode"));
+  m_eraseOnlySavebox.setQStringName(tr("Savebox"));
+}
+
+//-------------------------------------------------------------------------------------------------------
+
+TPointD EraserTool::getCenteredCursorPos(const TPointD &originalCursorPos) {
+  TXshLevelHandle *levelHandle = m_application->getCurrentLevel();
+  TXshSimpleLevel *level = levelHandle ? levelHandle->getSimpleLevel() : 0;
+  TDimension resolution =
+      level ? level->getProperties()->getImageRes() : TDimension(0, 0);
+
+  bool xEven = (resolution.lx % 2 == 0);
+  bool yEven = (resolution.ly % 2 == 0);
+
+  TPointD centeredCursorPos = originalCursorPos;
+
+  if (xEven) centeredCursorPos.x -= 0.5;
+  if (yEven) centeredCursorPos.y -= 0.5;
+
+  return centeredCursorPos;
+}
+
+//-----------------------------------------------------------------------------
+
+TPointD EraserTool::fixMousePos(TPointD pos, bool precise) {
+  TPointD fixedPos = getCenteredCursorPos(pos);
+  if (precise) {
+    TPointD pp(tround(fixedPos.x), tround(fixedPos.y));
+    fixedPos = pp;
+  }
+  return fixedPos;
 }
 
 //------------------------------------------------------------------------
 
 void EraserTool::draw() {
-  /*-- MouseLeave時に赤点が描かれるのを防ぐ --*/
+  if (m_eraseType.getValue() == SEGMENTERASE &&
+      Preferences::instance()->getFillOnlySavebox()) {
+    TToonzImageP image = (TToonzImageP)getImage(false);
+    if (image && !image->getBBox().isEmpty()) {
+      TRectD bbox = ToonzImageUtils::convertRasterToWorld(
+          convert(image->getBBox()), image);
+      drawRect(bbox * image->getSubsampling(), TPixel32(210, 210, 210), 0xF0F0,
+               true);
+    }
+  }
+
+  /*-- Prevent red dot from being drawn during MouseLeave --*/
   if (m_pointSize == -1 && m_cleanerSize == 0) return;
 
   double pixelSize2 = getPixelSize() * getPixelSize();
@@ -671,8 +947,8 @@ void EraserTool::draw() {
     int lx       = ras->getLx();
     int ly       = ras->getLy();
 
-    /*-- InkCheck, PaintCheck, Ink#1CheckがONのときは、BrushTipの描画色を変える
-     * --*/
+    /*-- Change brush tip drawing color when InkCheck, PaintCheck, or Ink#1Check
+     * is ON --*/
     if ((ToonzCheck::instance()->getChecks() & ToonzCheck::eInk) ||
         (ToonzCheck::instance()->getChecks() & ToonzCheck::ePaint) ||
         (ToonzCheck::instance()->getChecks() & ToonzCheck::eInk1))
@@ -684,7 +960,8 @@ void EraserTool::draw() {
                     lx % 2 == 0, ly % 2 == 0);
   }
   if ((m_eraseType.getValue() == FREEHANDERASE ||
-       m_eraseType.getValue() == POLYLINEERASE) &&
+       m_eraseType.getValue() == POLYLINEERASE ||
+       m_eraseType.getValue() == SEGMENTERASE) &&
       m_multi.getValue()) {
     TPixel color = TPixel32::Red;
     tglColor(color);
@@ -698,7 +975,9 @@ void EraserTool::draw() {
     for (UINT i = 0; i < m_polyline.size(); i++) tglVertex(m_polyline[i]);
     tglVertex(m_mousePos);
     glEnd();
-  } else if (m_eraseType.getValue() == FREEHANDERASE && !m_track.isEmpty()) {
+  } else if ((m_eraseType.getValue() == FREEHANDERASE ||
+              m_eraseType.getValue() == SEGMENTERASE) &&
+             !m_track.isEmpty()) {
     TPixel color = ToonzCheck::instance()->getChecks() & ToonzCheck::eBlackBg
                        ? TPixel32::White
                        : TPixel32::Black;
@@ -726,10 +1005,12 @@ int EraserTool::getCursorId() const {
       ret = ret | ToolCursor::Ex_Rectangle;
   }
 
-  if (m_colorType.getValue() == LINES)
-    ret = ret | ToolCursor::Ex_Line;
-  else if (m_colorType.getValue() == AREAS)
-    ret = ret | ToolCursor::Ex_Area;
+  if (m_eraseType.getValue() != SEGMENTERASE) {
+    if (m_colorType.getValue() == LINES)
+      ret = ret | ToolCursor::Ex_Line;
+    else if (m_colorType.getValue() == AREAS)
+      ret = ret | ToolCursor::Ex_Area;
+  }
 
   if (ToonzCheck::instance()->getChecks() & ToonzCheck::eBlackBg)
     ret = ret | ToolCursor::Ex_Negate;
@@ -745,12 +1026,13 @@ void EraserTool::resetMulti() {
   m_selectingRect.empty();
   TTool::Application *app = TTool::getApplication();
   m_level                 = app->getCurrentLevel()->getLevel()
-                ? app->getCurrentLevel()->getSimpleLevel()
-                : 0;
-  m_firstFrameId = m_veryFirstFrameId = getFrameId();
+                                ? app->getCurrentLevel()->getSimpleLevel()
+                                : 0;
+  m_firstFrameId  = m_veryFirstFrameId = getFrameId();
+  m_firstSceneRow = getFrame();
   if (m_firstStroke) {
     delete m_firstStroke;
-    m_firstStroke = 0;
+    m_firstStroke = nullptr;
   }
 }
 
@@ -768,7 +1050,7 @@ void EraserTool::multiUpdate(const TXshSimpleLevelP &level, TFrameId firstFid,
   std::vector<TFrameId> allFids;
   level->getFids(allFids);
 
-  /*-- フレーム範囲に対応するFIdを取得 --*/
+  /*-- Get FIds corresponding to the frame range --*/
   std::vector<TFrameId>::iterator i0 = allFids.begin();
   while (i0 != allFids.end() && *i0 < firstFid) i0++;
   if (i0 == allFids.end()) return;
@@ -781,16 +1063,16 @@ void EraserTool::multiUpdate(const TXshSimpleLevelP &level, TFrameId firstFid,
 
   std::wstring levelName = level->getName();
 
-  /*-- FrameRangeの各フレームについて --*/
+  /*-- For each frame in the FrameRange --*/
   TUndoManager::manager()->beginBlock();
   for (int i = 0; i < m; ++i) {
     TFrameId fid = fids[i];
     assert(firstFid <= fid && fid <= lastFid);
     TToonzImageP ti = level->getFrame(fid, true);
     if (!ti) continue;
-    /*--補間の係数を取得 --*/
+    /*-- Get interpolation coefficient --*/
     double t = m > 1 ? (double)i / (double)(m - 1) : 0.5;
-    /*--invertがONのとき、外側領域を4つのRectに分けてupdate--*/
+    /*-- When invert is ON, divide the outer area into 4 Rects and update --*/
     if (m_invertOption.getValue()) {
       TRect rect =
           convert(interpolateRect(firstRect, lastRect, backward ? 1 - t : t));
@@ -843,10 +1125,10 @@ void EraserTool::update(const TToonzImageP &ti, TRectD selArea,
   TUndo *undo;
 
   std::wstring inkPaint = m_colorType.getValue();
-  undo =
-      new RectRasterUndo(tileSet, selArea, TStroke(), selective ? styleId : -1,
-                         m_eraseType.getValue(), inkPaint, level.getPointer(),
-                         selective, m_invertOption.getValue(), frameId);
+  undo                  = new RectRasterUndo(
+      tileSet, selArea, TStroke(), selective ? styleId : -1,
+      m_eraseType.getValue(), inkPaint, level.getPointer(), selective,
+      m_invertOption.getValue(), m_pencil.getValue(), frameId);
 
   ToonzImageUtils::eraseRect(ti, selArea, selective ? styleId : -1,
                              inkPaint == LINES || inkPaint == ALL,
@@ -877,32 +1159,34 @@ void EraserTool::leftButtonDown(const TPointD &pos, const TMouseEvent &e) {
     }
     if (m_eraseType.getValue() == NORMALERASE) {
       TRasterCM32P raster = ti->getRaster();
+      TPointD fixedPos    = fixMousePos(pos);
       TThickPoint intPos;
-      /*--Areasタイプの時は常にPencilと同じ消し方にする--*/
+      /*-- When Areas type is selected, always use the same erasing method as
+       * Pencil --*/
       if (m_pencil.getValue() || m_colorType.getValue() == AREAS)
-        intPos = TThickPoint(pos + convert(raster->getCenter()),
+        intPos = TThickPoint(fixedPos + convert(raster->getCenter()),
                              m_toolSize.getValue());
       else
-        intPos = TThickPoint(pos + convert(raster->getCenter()),
+        intPos = TThickPoint(fixedPos + convert(raster->getCenter()),
                              m_toolSize.getValue() - 1);
       int currentStyle = 0;
       if (m_currentStyle.getValue())
         currentStyle = TTool::getApplication()->getCurrentLevelStyleIndex();
-      m_tileSet      = new TTileSetCM32(raster->getSize());
-      m_tileSaver    = new TTileSaverCM32(raster, m_tileSet);
+      m_tileSet   = new TTileSetCM32(raster->getSize());
+      m_tileSaver = new TTileSaverCM32(raster, m_tileSet);
       TPointD halfThick(m_toolSize.getValue() * 0.5,
                         m_toolSize.getValue() * 0.5);
-      invalidateRect = TRectD(pos - halfThick, pos + halfThick);
+      invalidateRect = TRectD(fixedPos - halfThick, fixedPos + halfThick);
       if (m_hardness.getValue() == 100 || m_pencil.getValue() ||
           m_colorType.getValue() == AREAS) {
         if (m_colorType.getValue() == LINES) {
           m_colorTypeEraser = INK;
         }
         if (m_colorType.getValue() == AREAS) m_colorTypeEraser = PAINT;
-        if (m_colorType.getValue() == ALL) m_colorTypeEraser   = INKNPAINT;
+        if (m_colorType.getValue() == ALL) m_colorTypeEraser = INKNPAINT;
         m_normalEraser = new RasterStrokeGenerator(
             raster, ERASE, m_colorTypeEraser, 0, intPos,
-            m_currentStyle.getValue(), currentStyle,
+            m_currentStyle.getValue(), currentStyle, false,
             !(m_pencil.getValue() || m_colorType.getValue() == AREAS));
         m_tileSaver->save(m_normalEraser->getLastRect());
         m_normalEraser->generateLastPieceOfStroke(
@@ -913,7 +1197,7 @@ void EraserTool::leftButtonDown(const TPointD &pos, const TMouseEvent &e) {
         m_workRas   = TRaster32P(raster->getSize());
         m_workRas->clear();
         TPointD center = raster->getCenterD();
-        TThickPoint point(pos + center, m_toolSize.getValue());
+        TThickPoint point(fixedPos + center, m_toolSize.getValue());
         m_points.push_back(point);
         m_bluredBrush = new BluredBrush(m_workRas, m_toolSize.getValue(),
                                         m_brushPad, false);
@@ -925,11 +1209,12 @@ void EraserTool::leftButtonDown(const TPointD &pos, const TMouseEvent &e) {
                                     m_currentStyle.getValue(), currentStyle,
                                     m_colorType.getValue());
       }
-      /*--- 現在のFidを記憶する ---*/
+      /*--- Store the current Fid ---*/
       m_workingFrameId = getFrameId();
     }
     if (m_eraseType.getValue() == FREEHANDERASE ||
-        m_eraseType.getValue() == POLYLINEERASE) {
+        m_eraseType.getValue() == POLYLINEERASE ||
+        m_eraseType.getValue() == SEGMENTERASE) {
       int col   = getColumnIndex();
       m_enabled = col >= 0;
 
@@ -938,7 +1223,7 @@ void EraserTool::leftButtonDown(const TPointD &pos, const TMouseEvent &e) {
       if (m_multi.getValue() && m_firstStroke && !m_firstFrameSelected) {
         invalidateRect = m_firstStroke->getBBox();
         delete m_firstStroke;
-        m_firstStroke = 0;
+        m_firstStroke = nullptr;
         invalidate(invalidateRect.enlarge(2));
       }
 
@@ -965,12 +1250,13 @@ void EraserTool::leftButtonDown(const TPointD &pos, const TMouseEvent &e) {
 //----------------------------------------------------------------------
 
 void EraserTool::leftButtonDrag(const TPointD &pos, const TMouseEvent &e) {
-  /*-- 先にLeftButtonDownに入っていなければreturn --*/
+  /*-- Return if LeftButtonDown wasn't entered first --*/
   if (!m_isLeftButtonPressed) return;
 
   double pixelSize2 = getPixelSize() * getPixelSize();
 
-  m_brushPos = m_mousePos = pos;
+  m_mousePos = pos;
+  m_brushPos = fixMousePos(pos);
   if (!m_selecting) return;
 
   TImageP image(getImage(true));
@@ -993,10 +1279,11 @@ void EraserTool::leftButtonDrag(const TPointD &pos, const TMouseEvent &e) {
       invalidate(invalidateRect.enlarge(2));
     }
     if (m_eraseType.getValue() == NORMALERASE) {
+      TPointD fixedPos = fixMousePos(pos);
       if (m_normalEraser &&
           (m_hardness.getValue() == 100 || m_pencil.getValue() ||
            m_colorType.getValue() == AREAS)) {
-        TPointD pp(pos.x, pos.y);
+        TPointD pp(fixedPos.x, fixedPos.y);
         TThickPoint intPos;
         if (m_pencil.getValue() || m_colorType.getValue() == AREAS)
           intPos = TThickPoint(pp + convert(ti->getRaster()->getCenter()),
@@ -1028,10 +1315,10 @@ void EraserTool::leftButtonDrag(const TPointD &pos, const TMouseEvent &e) {
         assert(m_workRas.getPointer() && m_backupRas.getPointer());
 
         TThickPoint old = m_points.back();
-        if (norm2(pos - old) < 4) return;
+        if (norm2(fixedPos - old) < 4) return;
 
         int thickness = m_toolSize.getValue();
-        TThickPoint point(pos + rasCenter, thickness);
+        TThickPoint point(fixedPos + rasCenter, thickness);
         TThickPoint mid((old + point) * 0.5, (point.thick + old.thick) * 0.5);
         m_points.push_back(mid);
         m_points.push_back(point);
@@ -1043,7 +1330,7 @@ void EraserTool::leftButtonDrag(const TPointD &pos, const TMouseEvent &e) {
         TRect bbox;
         int m = (int)m_points.size();
         if (m == 3) {
-          // ho appena cominciato. devo disegnare un segmento
+          // Just started. Need to draw a segment
           TThickPoint pa = m_points.front();
           std::vector<TThickPoint> points;
           points.push_back(pa);
@@ -1067,7 +1354,8 @@ void EraserTool::leftButtonDrag(const TPointD &pos, const TMouseEvent &e) {
       }
       invalidate(invalidateRect.enlarge(2) - rasCenter);
     }
-    if (m_eraseType.getValue() == FREEHANDERASE) {
+    if (m_eraseType.getValue() == FREEHANDERASE ||
+        m_eraseType.getValue() == SEGMENTERASE) {
       if (!m_enabled || !m_active) return;
       m_track.add(TThickPoint(pos, m_thick), pixelSize2);
       invalidate(m_track.getModifiedRegion());
@@ -1084,17 +1372,27 @@ void EraserTool::onImageChanged() {
   if (app->getCurrentLevel()->getLevel())
     xshl = app->getCurrentLevel()->getSimpleLevel();
 
-  if (!xshl || m_level.getPointer() != xshl ||
-      (m_selectingRect.isEmpty() && !m_firstStroke))
+  bool editingScene = app->getCurrentFrame()->isEditingScene();
+  bool editingModeChanged =
+      m_firstStroke && m_isXsheetCell != editingScene;
+  bool columnChanged =
+      m_isXsheetCell && m_currCell.first != getColumnIndex();
+  bool isInitialFrame =
+      m_eraseType.getValue() == SEGMENTERASE && m_isXsheetCell
+          ? m_firstSceneRow == getFrame()
+          : m_firstFrameId == getFrameId();
+
+  if (!xshl || m_level.getPointer() != xshl || editingModeChanged ||
+      columnChanged || (m_selectingRect.isEmpty() && !m_firstStroke))
     resetMulti();
-  else if (m_firstFrameId == getFrameId())
-    m_firstFrameSelected = false;  // nel caso sono passato allo stato 1 e torno
-                                   // all'immagine iniziale, torno allo stato
-                                   // iniziale
-  else {                           // cambio stato.
+  else if (isInitialFrame)
+    m_firstFrameSelected = false;  // If we move to state 1 and return to the
+                                   // initial image, return to initial state
+  else {                           // Change state.
     m_firstFrameSelected = true;
     if (m_eraseType.getValue() != FREEHANDERASE &&
-        m_eraseType.getValue() != POLYLINEERASE) {
+        m_eraseType.getValue() != POLYLINEERASE &&
+        m_eraseType.getValue() != SEGMENTERASE) {
       assert(!m_selectingRect.isEmpty());
       m_firstRect = m_selectingRect;
     }
@@ -1104,13 +1402,14 @@ void EraserTool::onImageChanged() {
 //----------------------------------------------------------------------
 
 void EraserTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
-  /*--先にLeftButtonDownに入っていなければ処理をしない--*/
+  /*-- Do not process if LeftButtonDown wasn't entered first --*/
   if (!m_isLeftButtonPressed) return;
   m_isLeftButtonPressed = false;
 
   if (!m_selecting) return;
   TImageP image(getImage(true));
   if (TToonzImageP ti = image) {
+    bool updateSavebox = true;
     if (m_eraseType.getValue() == RECTERASE) {
       if (m_selectingRect.x0 > m_selectingRect.x1)
         std::swap(m_selectingRect.x1, m_selectingRect.x0);
@@ -1180,12 +1479,14 @@ void EraserTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
       }
     }
     if (m_eraseType.getValue() == NORMALERASE) {
+      TPointD fixedPos          = fixMousePos(pos);
       TTool::Application *app   = TTool::getApplication();
       int currentStyle          = app->getCurrentLevelStyleIndex();
       TXshLevel *level          = app->getCurrentLevel()->getLevel();
       TXshSimpleLevelP simLevel = level->getSimpleLevel();
 
-      /*--Erase中にフレームが動いても、クリック時のFidに対してUndoを記録する--*/
+      /*-- Record Undo for the Fid at click time, even if the frame moved during
+       * erasing --*/
       TFrameId frameId =
           m_workingFrameId.isEmptyFrame() ? getCurrentFid() : m_workingFrameId;
 
@@ -1200,11 +1501,11 @@ void EraserTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
         app->getCurrentTool()->getTool()->notifyImageChanged(frameId);
         app->getCurrentXsheet()->notifyXsheetChanged();
         delete m_normalEraser;
-        m_normalEraser = 0;
+        m_normalEraser = nullptr;
       } else {
         if (m_points.size() != 1) {
           TPointD rasCenter = ti->getRaster()->getCenterD();
-          TThickPoint point(pos + rasCenter, m_toolSize.getValue());
+          TThickPoint point(fixedPos + rasCenter, m_toolSize.getValue());
           m_points.push_back(point);
           int m = m_points.size();
           std::vector<TThickPoint> points;
@@ -1225,30 +1526,37 @@ void EraserTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
         m_backupRas = TRasterCM32P();
         m_workRas   = TRaster32P();
         delete m_bluredBrush;
-        m_bluredBrush = 0;
+        m_bluredBrush = nullptr;
         TUndoManager::manager()->add(new RasterBluredEraserUndo(
             m_tileSet, m_points, currentStyle, m_currentStyle.getValue(),
             simLevel.getPointer(), frameId, m_toolSize.getValue(),
             m_hardness.getValue() * 0.01, m_colorType.getValue()));
       }
       delete m_tileSaver;
-      m_tileSaver = 0;
-      /*-- 作業したフレームをシグナルで知らせる --*/
+      m_tileSaver = nullptr;
+      /*-- Signal the processed frame --*/
       notifyImageChanged(frameId);
-      /*-- 作業フレームをリセット --*/
+      /*-- Reset working frame --*/
       m_workingFrameId = TFrameId();
     }
-    if (m_eraseType.getValue() == FREEHANDERASE) {
+    if (m_eraseType.getValue() == FREEHANDERASE ||
+        m_eraseType.getValue() == SEGMENTERASE) {
+      bool isSegment = m_eraseType.getValue() == SEGMENTERASE;
+      if (isSegment) updateSavebox = false;
       bool isValid = m_enabled && m_active;
       m_enabled = m_active = false;
       if (!isValid) return;
       if (m_track.isEmpty()) return;
       double pixelSize2 = getPixelSize() * getPixelSize();
-      m_track.add(TThickPoint(m_firstPos, m_thick), pixelSize2);
+      if (isSegment)
+        m_track.add(TThickPoint(pos, m_thick), 0);
+      else
+        m_track.add(TThickPoint(m_firstPos, m_thick), pixelSize2);
       m_track.filterPoints();
       double error    = (30.0 / 11) * sqrt(pixelSize2);
       TStroke *stroke = m_track.makeStroke(error);
 
+      if (!stroke) return;
       stroke->setStyle(1);
       m_track.clear();
 
@@ -1258,19 +1566,28 @@ void EraserTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
       {
         if (m_firstFrameSelected) {
           TFrameId tmp = getFrameId();
-          if (m_firstStroke && stroke)
-            multiAreaEraser(m_level, m_firstFrameId, tmp, m_firstStroke,
-                            stroke);
-          notifyImageChanged();
+          if (m_firstStroke && stroke) {
+            if (isSegment && m_isXsheetCell)
+              multiAreaSegmentEraserByRows(m_level, m_firstSceneRow,
+                                           getFrame(), m_firstStroke, stroke);
+            else
+              multiAreaEraser(m_level, m_firstFrameId, tmp, m_firstStroke,
+                              stroke);
+          }
+          if (!isSegment) notifyImageChanged();
           if (e.isShiftPressed()) {
-            TRectD invalidateRect = m_firstStroke->getBBox();
-            delete m_firstStroke;
-            m_firstStroke = 0;
-            invalidate(invalidateRect.enlarge(2));
+            TRectD invalidateRect;
+            if (m_firstStroke) {
+              invalidateRect = m_firstStroke->getBBox();
+              delete m_firstStroke;
+              m_firstStroke = nullptr;
+              invalidate(invalidateRect.enlarge(2));
+            }
             m_firstStroke  = stroke;
             invalidateRect = m_firstStroke->getBBox();
             invalidate(invalidateRect.enlarge(2));
-            m_firstFrameId = getFrameId();
+            m_firstFrameId  = getFrameId();
+            m_firstSceneRow = getFrame();
           } else {
             if (m_isXsheetCell) {
               app->getCurrentColumn()->setColumnIndex(m_currCell.first);
@@ -1280,31 +1597,52 @@ void EraserTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
             resetMulti();
             delete stroke;
           }
-        } else  // primo frame
+        } else  // first frame
         {
           m_firstStroke  = stroke;
           m_isXsheetCell = app->getCurrentFrame()->isEditingScene();
           m_currCell     = std::pair<int, int>(getColumnIndex(), getFrame());
+          m_firstSceneRow = getFrame();
           invalidate(m_firstStroke->getBBox().enlarge(2));
         }
       } else  // stroke non multi
       {
-        if (!getImage(true)) return;
+        // Check image before processing to avoid memory leak
+        if (!getImage(true)) {
+          delete stroke;
+          return;
+        }
         TXshLevel *level          = app->getCurrentLevel()->getLevel();
         TXshSimpleLevelP simLevel = level->getSimpleLevel();
         TFrameId frameId          = getFrameId();
-        eraseStroke(image, stroke, m_eraseType.getValue(),
-                    m_colorType.getValue(), m_invertOption.getValue(),
-                    m_currentStyle.getValue(), styleId, simLevel, frameId);
-        notifyImageChanged();
-        if (m_invertOption.getValue())
-          invalidate();
-        else
-          invalidate(stroke->getBBox().enlarge(2));
+        if (isSegment) {
+          SegmentEraseOptions options{simLevel.getPointer(), frameId, styleId,
+                                      m_currentStyle.getValue(),
+                                      Preferences::instance()
+                                          ->getFillOnlySavebox()};
+          bool changed = eraseSegmentsAlongStroke(ti, *stroke, options);
+          delete stroke;
+          if (changed) {
+            app->getCurrentXsheet()->notifyXsheetChanged();
+            notifyImageChanged(frameId);
+            invalidate();
+          }
+        } else {
+          eraseStroke(image, stroke, m_eraseType.getValue(),
+                      m_colorType.getValue(), m_invertOption.getValue(),
+                      m_currentStyle.getValue(), m_pencil.getValue(), styleId,
+                      simLevel, frameId);
+          notifyImageChanged();
+          if (m_invertOption.getValue())
+            invalidate();
+          else
+            invalidate(stroke->getBBox().enlarge(2));
+          delete stroke;
+        }
       }
     }
 
-    ToolUtils::updateSaveBox();
+    if (updateSavebox) ToolUtils::updateSaveBox();
   }
 
   m_selecting = false;
@@ -1342,10 +1680,13 @@ void EraserTool::leftButtonDoubleClick(const TPointD &pos,
       if (m_firstStroke && stroke)
         multiAreaEraser(m_level, m_firstFrameId, tmp, m_firstStroke, stroke);
       if (e.isShiftPressed()) {
-        TRectD invalidateRect = m_firstStroke->getBBox();
-        delete m_firstStroke;
-        m_firstStroke = 0;
-        invalidate(invalidateRect.enlarge(2));
+        TRectD invalidateRect;
+        if (m_firstStroke) {
+          invalidateRect = m_firstStroke->getBBox();
+          delete m_firstStroke;
+          m_firstStroke = nullptr;
+          invalidate(invalidateRect.enlarge(2));
+        }
         m_firstStroke  = stroke;
         invalidateRect = m_firstStroke->getBBox();
         invalidate(invalidateRect.enlarge(2));
@@ -1359,7 +1700,7 @@ void EraserTool::leftButtonDoubleClick(const TPointD &pos,
         resetMulti();
         delete stroke;
       }
-    } else  // primo frame
+    } else  // first frame
     {
       m_firstStroke  = stroke;
       m_isXsheetCell = app->getCurrentFrame()->isEditingScene();
@@ -1367,14 +1708,18 @@ void EraserTool::leftButtonDoubleClick(const TPointD &pos,
       invalidate(m_firstStroke->getBBox().enlarge(2));
     }
   } else {
-    if (!getImage(true)) return;
+    // Check image before processing to avoid memory leak
+    if (!getImage(true)) {
+      delete stroke;
+      return;
+    }
     TXshLevel *level          = app->getCurrentLevel()->getLevel();
     TXshSimpleLevelP simLevel = level->getSimpleLevel();
     TFrameId frameId          = getFrameId();
     TToonzImageP ti           = (TToonzImageP)getImage(true);
     eraseStroke(ti, stroke, m_eraseType.getValue(), m_colorType.getValue(),
-                m_invertOption.getValue(), m_currentStyle.getValue(), styleId,
-                simLevel, frameId);
+                m_invertOption.getValue(), m_currentStyle.getValue(),
+                m_pencil.getValue(), styleId, simLevel, frameId);
     notifyImageChanged();
     if (m_invertOption.getValue())
       invalidate();
@@ -1386,12 +1731,13 @@ void EraserTool::leftButtonDoubleClick(const TPointD &pos,
 //----------------------------------------------------------------------
 
 bool EraserTool::onPropertyChanged(std::string propertyName) {
-  /*--- 変更されたPropertyに合わせて処理を分ける ---*/
+  /*--- Process according to the changed Property ---*/
   if (propertyName == m_eraseType.getName()) {
-    /*--- polylineにした時、前回のpolyline選択をクリアする ---*/
+    /*--- When switched to polyline, clear previous polyline selection ---*/
     if (m_eraseType.getValue() == POLYLINEERASE && !m_polyline.empty())
       m_polyline.clear();
     EraseType = ::to_string(m_eraseType.getValue());
+    invalidate();
   }
 
   else if (propertyName == m_toolSize.getName()) {
@@ -1419,14 +1765,22 @@ bool EraserTool::onPropertyChanged(std::string propertyName) {
 
   else if (propertyName == m_colorType.getName()) {
     EraseColorType = ::to_string(m_colorType.getValue());
-    /*-- ColorModelのCursor更新のためにSIGNALを出す --*/
+    /*-- Emit SIGNAL for Cursor update in ColorModel --*/
     TTool::getApplication()->getCurrentTool()->notifyToolChanged();
   }
 
   else if (propertyName == m_hardness.getName()) {
     EraseHardness = m_hardness.getValue();
     m_brushPad    = ToolUtils::getBrushPad(m_toolSize.getValue(),
-                                        m_hardness.getValue() * 0.01);
+                                           m_hardness.getValue() * 0.01);
+  }
+
+  else if (propertyName == m_eraseOnlySavebox.getName()) {
+    Preferences *preferences = Preferences::instance();
+    bool enabled             = m_eraseOnlySavebox.getValue();
+    if (preferences->getFillOnlySavebox() != enabled)
+      preferences->setValue(PreferencesItemId::FillOnlysavebox, enabled);
+    invalidate();
   }
 
   if (propertyName == m_hardness.getName() ||
@@ -1438,7 +1792,7 @@ bool EraserTool::onPropertyChanged(std::string propertyName) {
     invalidate(rect);
   }
 
-  /*--- Erase動作中にプロパティが変わったら、終了処理を行う ---*/
+  /*--- If property changes during erasing, perform finalization ---*/
   if (m_isLeftButtonPressed) {
     storeUndoAndRefresh();
   }
@@ -1480,7 +1834,7 @@ void EraserTool::mouseMove(const TPointD &pos, const TMouseEvent &e) {
   }
 
   default:
-    m_brushPos = pos;
+    m_brushPos = fixMousePos(pos);
     break;
   }
 
@@ -1519,8 +1873,8 @@ void EraserTool::onEnter() {
   m_cleanerSize           = m_toolSize.getValue();
   TTool::Application *app = TTool::getApplication();
   m_level                 = app->getCurrentLevel()->getLevel()
-                ? app->getCurrentLevel()->getSimpleLevel()
-                : 0;
+                                ? app->getCurrentLevel()->getSimpleLevel()
+                                : 0;
 }
 
 //----------------------------------------------------------------------
@@ -1533,9 +1887,25 @@ void EraserTool::onLeave() {
 //----------------------------------------------------------------------
 
 void EraserTool::onActivate() {
+  if (!m_saveboxPreferenceConnection) {
+    m_saveboxPreferenceConnection = QObject::connect(
+        Preferences::instance(), &Preferences::fillOnlySaveboxChanged,
+        Preferences::instance(), [this](bool enabled) {
+          if (m_eraseOnlySavebox.getValue() == enabled) return;
+          m_eraseOnlySavebox.setValue(enabled);
+          TTool::Application *app = TTool::getApplication();
+          if (!app || !app->getCurrentTool() ||
+              app->getCurrentTool()->getTool() != this)
+            return;
+          app->getCurrentTool()->notifyToolChanged();
+          invalidate();
+        });
+  }
+  m_eraseOnlySavebox.setValue(Preferences::instance()->getFillOnlySavebox());
   if (m_multi.getValue()) resetMulti();
 
-  /*-- 他のツールからpolylineに入った時、前回のpolyline選択をクリアする --*/
+  /*-- When entering polyline from another tool, clear previous polyline
+   * selection --*/
   if (m_eraseType.getValue() == POLYLINEERASE && !m_polyline.empty())
     m_polyline.clear();
 
@@ -1549,14 +1919,8 @@ void EraserTool::onActivate() {
 void EraserTool::multiAreaEraser(const TXshSimpleLevelP &sl, TFrameId &firstFid,
                                  TFrameId &lastFid, TStroke *firstStroke,
                                  TStroke *lastStroke) {
-  TStroke *first           = new TStroke();
-  TStroke *last            = new TStroke();
-  *first                   = *firstStroke;
-  *last                    = *lastStroke;
-  TVectorImageP firstImage = new TVectorImage();
-  TVectorImageP lastImage  = new TVectorImage();
-  firstImage->addStroke(first);
-  lastImage->addStroke(last);
+  TVectorImageP firstImage = makeStrokeImage(firstStroke);
+  TVectorImageP lastImage  = makeStrokeImage(lastStroke);
 
   bool backward = false;
   if (firstFid > lastFid) {
@@ -1576,17 +1940,103 @@ void EraserTool::multiAreaEraser(const TXshSimpleLevelP &sl, TFrameId &firstFid,
   std::vector<TFrameId> fids(i0, i1);
   int m = fids.size();
   assert(m > 0);
+  bool isSegment = m_eraseType.getValue() == SEGMENTERASE;
+  if (isSegment) {
+    std::vector<SegmentFrameTarget> targets;
+    targets.reserve(fids.size());
+    for (const TFrameId &fid : fids) {
+      TToonzImageP image = sl->getFrame(fid, true);
+      if (image) targets.push_back({fid, image});
+    }
+    eraseSegmentFrameRange(sl, targets, backward, firstImage, lastImage);
+    return;
+  }
+
   TUndoManager::manager()->beginBlock();
   for (int i = 0; i < m; ++i) {
     TFrameId fid = fids[i];
     assert(firstFid <= fid && fid <= lastFid);
     TImageP img = sl->getFrame(fid, true);
-    double t    = m > 1 ? (double)i / (double)(m - 1) : 0.5;
-    doMultiEraser(img, backward ? 1 - t : t, sl, fid, firstImage, lastImage);
+    double t = m > 1 ? (double)i / (double)(m - 1) : 0.5;
+    double progress = backward ? 1 - t : t;
+    doMultiEraser(img, progress, sl, fid, firstImage, lastImage);
     sl->getProperties()->setDirtyFlag(true);
     notifyImageChanged(fid);
   }
   TUndoManager::manager()->endBlock();
+}
+
+//-------------------------------------------------------------------------------------------------
+
+void EraserTool::multiAreaSegmentEraserByRows(
+    const TXshSimpleLevelP &sl, int firstRow, int lastRow,
+    TStroke *firstStroke, TStroke *lastStroke) {
+  bool backward = false;
+  if (firstRow > lastRow) {
+    std::swap(firstRow, lastRow);
+    backward = true;
+  }
+
+  std::vector<SegmentFrameTarget> targets;
+  TFrameId previousFid;
+  bool previousWasTarget = false;
+  TXsheet *xsheet = TTool::getApplication()->getCurrentXsheet()->getXsheet();
+  for (int row = firstRow; row <= lastRow; ++row) {
+    TXshCell cell = xsheet->getCell(row, m_currCell.first);
+    if (cell.isEmpty() || cell.getSimpleLevel() != sl.getPointer()) {
+      previousWasTarget = false;
+      continue;
+    }
+
+    TFrameId fid = cell.getFrameId();
+    if (previousWasTarget && fid == previousFid) continue;
+
+    TToonzImageP image = (TToonzImageP)cell.getImage(true);
+    if (!image) {
+      previousWasTarget = false;
+      continue;
+    }
+
+    targets.push_back({fid, image});
+    previousFid       = fid;
+    previousWasTarget = true;
+  }
+
+  TVectorImageP firstImage = makeStrokeImage(firstStroke);
+  TVectorImageP lastImage  = makeStrokeImage(lastStroke);
+  eraseSegmentFrameRange(sl, targets, backward, firstImage, lastImage);
+}
+
+//-------------------------------------------------------------------------------------------------
+
+void EraserTool::eraseSegmentFrameRange(
+    const TXshSimpleLevelP &sl,
+    const std::vector<SegmentFrameTarget> &targets, bool backward,
+    const TVectorImageP &firstImage, const TVectorImageP &lastImage) {
+  if (targets.empty()) return;
+
+  int styleId      = TTool::getApplication()->getCurrentLevelStyleIndex();
+  bool selective   = m_currentStyle.getValue();
+  bool saveboxOnly = Preferences::instance()->getFillOnlySavebox();
+  bool anyChanged  = false;
+  TUndoManager::manager()->beginBlock();
+  for (int i = 0; i < (int)targets.size(); ++i) {
+    const SegmentFrameTarget &target = targets[i];
+    double t = targets.size() > 1
+                   ? (double)i / (double)(targets.size() - 1)
+                   : 0.5;
+    SegmentEraseOptions options{sl.getPointer(), target.frameId, styleId,
+                                selective, saveboxOnly};
+    bool changed = eraseSegmentFrame(target.image, backward ? 1 - t : t,
+                                     options, firstImage, lastImage);
+    if (!changed) continue;
+    sl->getProperties()->setDirtyFlag(true);
+    notifyImageChanged(target.frameId);
+    anyChanged = true;
+  }
+  TUndoManager::manager()->endBlock();
+  if (anyChanged)
+    TTool::getApplication()->getCurrentXsheet()->notifyXsheetChanged();
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -1600,11 +2050,13 @@ void EraserTool::doMultiEraser(const TImageP &img, double t,
   if (t == 0)
     eraseStroke(img, firstImage->getStroke(0), m_eraseType.getValue(),
                 m_colorType.getValue(), m_invertOption.getValue(),
-                m_currentStyle.getValue(), styleId, sl, fid);
+                m_currentStyle.getValue(), m_pencil.getValue(), styleId, sl,
+                fid);
   else if (t == 1)
     eraseStroke(img, lastImage->getStroke(0), m_eraseType.getValue(),
                 m_colorType.getValue(), m_invertOption.getValue(),
-                m_currentStyle.getValue(), styleId, sl, fid);
+                m_currentStyle.getValue(), m_pencil.getValue(), styleId, sl,
+                fid);
   else {
     assert(firstImage->getStrokeCount() == 1);
     assert(lastImage->getStrokeCount() == 1);
@@ -1612,13 +2064,14 @@ void EraserTool::doMultiEraser(const TImageP &img, double t,
     assert(vi->getStrokeCount() == 1);
     eraseStroke(img, vi->getStroke(0), m_eraseType.getValue(),
                 m_colorType.getValue(), m_invertOption.getValue(),
-                m_currentStyle.getValue(), styleId, sl, fid);
+                m_currentStyle.getValue(), m_pencil.getValue(), styleId, sl,
+                fid);
   }
 }
 
 //--------------------------------------------------------------------------------------------------
-/*!ドラッグ中にツールが切り替わった時、終了処理を行う
-*/
+/*! When the tool is switched while dragging, finish the operation
+ */
 
 void EraserTool::onDeactivate() {
   if (!m_isLeftButtonPressed || !m_selecting) return;
@@ -1627,14 +2080,14 @@ void EraserTool::onDeactivate() {
 }
 
 //--------------------------------------------------------------------------------------------------
-/*-- Erase終了処理 --*/
+/*-- Erase finalization --*/
 void EraserTool::storeUndoAndRefresh() {
   m_isLeftButtonPressed = false;
 
-  /*-- 各データのリフレッシュ --*/
+  /*-- Refresh each data --*/
   if (m_firstStroke) {
     delete m_firstStroke;
-    m_firstStroke = 0;
+    m_firstStroke = nullptr;
   }
   if (m_normalEraser) {
     TUndoManager::manager()->add(new RasterEraserUndo(
@@ -1648,27 +2101,28 @@ void EraserTool::storeUndoAndRefresh() {
         m_workingFrameId.isEmptyFrame() ? getCurrentFid() : m_workingFrameId,
         (m_pencil.getValue() || m_colorType.getValue() == AREAS)));
     delete m_normalEraser;
-    m_normalEraser = 0;
+    m_normalEraser = nullptr;
   }
   if (m_bluredBrush) {
     m_backupRas = TRasterCM32P();
     m_workRas   = TRaster32P();
     delete m_bluredBrush;
-    m_bluredBrush = 0;
+    m_bluredBrush = nullptr;
     TUndoManager::manager()->add(new RasterBluredEraserUndo(
         m_tileSet, m_points,
         TTool::getApplication()->getCurrentLevelStyleIndex(),
-        m_currentStyle.getValue(), TTool::getApplication()
-                                       ->getCurrentLevel()
-                                       ->getLevel()
-                                       ->getSimpleLevel(),
+        m_currentStyle.getValue(),
+        TTool::getApplication()
+            ->getCurrentLevel()
+            ->getLevel()
+            ->getSimpleLevel(),
         m_workingFrameId.isEmptyFrame() ? getCurrentFid() : m_workingFrameId,
         m_toolSize.getValue(), m_hardness.getValue() * 0.01,
         m_colorType.getValue()));
   }
   if (m_tileSaver) {
     delete m_tileSaver;
-    m_tileSaver = 0;
+    m_tileSaver = nullptr;
   }
 
   TRectD invalidateRect;
@@ -1686,8 +2140,8 @@ void EraserTool::storeUndoAndRefresh() {
 }
 
 //--------------------------------------------------------------------------------------------------
-/*! Brush、PaintBrush、EraserToolがPencilModeのときにTrueを返す
-*/
+/*! Returns True when Brush, PaintBrush, or EraserTool is in PencilMode
+ */
 bool EraserTool::isPencilModeActive() {
   return m_eraseType.getValue() == NORMALERASE && m_pencil.getValue();
 }

@@ -16,6 +16,7 @@
 #include "pluginhost.h"
 #include "tenv.h"
 #include "tsystem.h"
+#include "docklayout.h"
 
 #include "toonz/tcamera.h"
 #include "toonz/toonzfolders.h"
@@ -38,11 +39,17 @@
 #include <QMap>
 #include <QPainter>
 #include <QCheckBox>
-#include <QDialog>
+#include <QCoreApplication>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QScopedValueRollback>
+#include <QComboBox>
+#include <cmath>
 
 #include <QDesktopServices>
 #include <QUrl>
+#include <QGuiApplication>
+#include <QScreen>
 
 using namespace DVGui;
 
@@ -63,44 +70,45 @@ bool hasEmptyInputPort(const TFxP &currentFx) {
   if (currentFx->getInputPortCount() == 0) return false;
   return hasEmptyInputPort(currentFx->getInputPort(0)->getFx());
 }
-/*
-TFxP cloneInputPort(const TFxP &currentFx)
-{
-        int i;
-  for (i=0; i<getInputPortCount(); ++i)
-  {
-                TFx *inputFx = sceneFx->getInputPort(i)->getFx();
-                if(inputFx)
-                {
-                        if(TLevelColumnFx* affFx = dynamic_cast<TLevelColumnFx*
->(inputFx))
-                                currentFx->getInputPort(i)->setFx(inputFx);
-                        else
-                                currentFx->getInputPort(i)->setFx(cloneInputPort());
-                }
-                TFxPort *port = getInputPort(i);
-                if (port->getFx())
-                        fx->connect(getInputPortName(i),
-cloneInputPort(port->getFx()));
-}
-void setLevelFxInputPort(const TFxP &currentFx, const TFxP &sceneFx)
-{
-        for (int i=0; i<sceneFx->getInputPortCount(); ++i)
-        {
-                TFx *inputFx = sceneFx->getInputPort(i)->getFx();
-                if(inputFx)
-                {
-                        if(TLevelColumnFx* affFx = dynamic_cast<TLevelColumnFx*
->(inputFx))
-                                currentFx->getInputPort(i)->setFx(inputFx);
-                        else
-                                setLevelFxInputPort(currentFx->getInputPort(i)->getFx(),
-inputFx);
-                }
+
+// find the field by parameter name and register the field and its label widget
+bool findItemByParamName(QLayout *layout, std::string name,
+                         QList<QWidget *> &ret) {
+  for (int i = 0; i < layout->count(); i++) {
+    QLayoutItem *item = layout->itemAt(i);
+    if (!item) continue;
+    if (item->widget()) {
+      ParamField *pf = dynamic_cast<ParamField *>(item->widget());
+      if (pf && (pf->getParamName().toStdString() == name ||
+                 pf->property("fxParamName").toString() ==
+                     QString::fromStdString(name))) {
+        ret.push_back(pf);
+        if (i > 0 && layout->itemAt(i - 1)->widget()) {
+          QLabel *label =
+              dynamic_cast<QLabel *>(layout->itemAt(i - 1)->widget());
+          if (label) ret.push_back(label);
         }
-}
-*/
-}
+        const QList<QCheckBox*> checkBoxes =
+            pf->parentWidget()->findChildren<QCheckBox*>();
+        for (QCheckBox* checkBox : checkBoxes) {
+          if (checkBox->property("macroParamName").toString() ==
+              QString::fromStdString(name))
+            ret.push_back(checkBox);
+        }
+        return true;
+      }
+      // the widget may be a container of another layout
+      else if (item->widget()->layout()) {
+        if (findItemByParamName(item->widget()->layout(), name, ret))
+          return true;
+      }
+    } else if (item->layout()) {
+      if (findItemByParamName(item->layout(), name, ret)) return true;
+    }
+  }
+  return false;
+};
+}  // namespace
 
 //=============================================================================
 // ParamViewer
@@ -110,12 +118,14 @@ ParamsPage::ParamsPage(QWidget *parent, ParamViewer *paramViewer)
     : QFrame(parent)
     , m_paramViewer(paramViewer)
     , m_horizontalLayout(NULL)
-    , m_groupLayout(NULL) {
+    , m_groupLayout(NULL)
+    , m_macroFxIndex(-1)
+    , m_isPinnedPage(false) {
   m_fxHistogramRender = new FxHistogramRender();
   setFrameStyle(QFrame::StyledPanel);
 
   m_mainLayout = new QGridLayout(this);
-  m_mainLayout->setMargin(12);
+  m_mainLayout->setContentsMargins(12, 12, 12, 12);
   m_mainLayout->setVerticalSpacing(10);
   m_mainLayout->setHorizontalSpacing(5);
 
@@ -127,7 +137,100 @@ ParamsPage::ParamsPage(QWidget *parent, ParamViewer *paramViewer)
 
 //-----------------------------------------------------------------------------
 
-ParamsPage::~ParamsPage() {}
+ParamsPage::~ParamsPage() {
+  for (const auto &group : m_indexedColors)
+    if (group.m_actualCount) group.m_actualCount->removeObserver(this);
+}
+
+//-----------------------------------------------------------------------------
+
+void ParamsPage::configureMacroPage(TMacroFx* macroFx,
+                                    const std::vector<int>& macroFxPath,
+                                    int fxIndex) {
+  m_actualMacroFx = TFxP(macroFx);
+  m_macroFxPath   = macroFxPath;
+  m_macroFxIndex  = fxIndex;
+  if (fxIndex >= 0) {
+    m_mainLayout->setColumnStretch(1, 0);
+    m_mainLayout->setColumnStretch(2, 1);
+  }
+}
+
+//-----------------------------------------------------------------------------
+
+int ParamsPage::labelColumn() const { return m_macroFxIndex >= 0 ? 1 : 0; }
+
+int ParamsPage::fieldColumn() const { return m_macroFxIndex >= 0 ? 2 : 1; }
+
+int ParamsPage::pageColumnCount() const { return m_macroFxIndex >= 0 ? 3 : 2; }
+
+//-----------------------------------------------------------------------------
+
+void ParamsPage::registerPageParam(ParamField* field,
+                                   const std::string& paramName) {
+  if (!field) return;
+  field->setProperty("fxParamName", QString::fromStdString(paramName));
+  m_pageParams.push_back({field, paramName, nullptr});
+}
+
+//-----------------------------------------------------------------------------
+
+QCheckBox* ParamsPage::createPinCheckBox(ParamField* field,
+                                         const std::string& paramName) {
+  if (!field || m_macroFxIndex < 0 || m_isPinnedPage) return nullptr;
+
+  TMacroFx* macroFx = dynamic_cast<TMacroFx*>(m_actualMacroFx.getPointer());
+  if (!macroFx) return nullptr;
+  const std::vector<TFxP>& fxs = macroFx->getFxs();
+  if (m_macroFxIndex >= (int)fxs.size() ||
+      dynamic_cast<TMacroFx*>(fxs[m_macroFxIndex].getPointer()))
+    return nullptr;
+
+  for (PageParam& pageParam : m_pageParams) {
+    if (pageParam.m_field == field) continue;
+    if (pageParam.m_paramName == paramName && pageParam.m_pinCheckBox)
+      return nullptr;
+  }
+
+  QCheckBox* checkBox = new QCheckBox(this);
+  checkBox->setToolTip(QCoreApplication::translate(
+      "FxSettings", "Show this parameter on the Pinned tab"));
+  checkBox->setProperty("macroParamName", QString::fromStdString(paramName));
+  checkBox->setChecked(
+      macroFx->isParamExposed(fxs[m_macroFxIndex].getPointer(), paramName));
+
+  for (PageParam& pageParam : m_pageParams) {
+    if (pageParam.m_field == field) {
+      pageParam.m_pinCheckBox = checkBox;
+      break;
+    }
+  }
+
+  connect(checkBox, &QCheckBox::toggled, this, [this, paramName](bool exposed) {
+    TMacroFx* currentMacro =
+        dynamic_cast<TMacroFx*>(m_actualMacroFx.getPointer());
+    if (!currentMacro) return;
+    const std::vector<TFxP>& fxs = currentMacro->getFxs();
+    if (m_macroFxIndex < 0 || m_macroFxIndex >= (int)fxs.size()) return;
+    TFx* memberFx = fxs[m_macroFxIndex].getPointer();
+    if (currentMacro->isParamExposed(memberFx, paramName) == exposed) return;
+    const int pageIndex = m_paramViewer->getCurrentPageIndex();
+    const bool hadPinnedPage = !currentMacro->getExposedParams().empty();
+    currentMacro->setParamExposed(memberFx, paramName, exposed);
+    const bool hasPinnedPage = !currentMacro->getExposedParams().empty();
+    emit m_paramViewer->actualFxParamChanged();
+    if (TFxHandle* fxHandle = ParamField::getFxHandle()) {
+      fxHandle->onFxNodeDoubleClicked();
+      int restoredPageIndex = pageIndex;
+      if (!hadPinnedPage && hasPinnedPage)
+        ++restoredPageIndex;
+      else if (hadPinnedPage && !hasPinnedPage)
+        --restoredPageIndex;
+      m_paramViewer->setCurrentPageIndex(restoredPageIndex);
+    }
+  });
+  return checkBox;
+}
 
 //-----------------------------------------------------------------------------
 
@@ -136,7 +239,7 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
   // metodo, per sicurezza verifico.
   if (isVertical == false && !m_horizontalLayout) {
     m_horizontalLayout = new QHBoxLayout();
-    m_horizontalLayout->setMargin(0);
+    m_horizontalLayout->setContentsMargins(0, 0, 0, 0);
     m_horizontalLayout->setSpacing(5);
   }
 
@@ -148,10 +251,14 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
   while (!is.matchEndTag()) {
     std::string tagName;
     if (!is.matchTag(tagName)) throw TException("expected tag");
-    if (tagName == "control") {
+    if (tagName == "indexedColors") {
+      addIndexedColors(is, fx);
+    } else if (tagName == "indexedGroups") {
+      addIndexedGroups(is, fx);
+    } else if (tagName == "control") {
       /*--- 設定ファイルからインタフェースの桁数を決める (PairSliderのみ実装。)
        * ---*/
-      int decimals            = 0;
+      int decimals            = -1;
       std::string decimalsStr = is.getTagAttribute("decimals");
       if (decimalsStr != "") {
         decimals = QString::fromStdString(decimalsStr).toInt();
@@ -160,16 +267,24 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
       std::string name;
       is >> name;
       is.matchEndTag();
+
       /*-- Layout設定名とFxParameterの名前が一致するものを取得 --*/
       TParamP param = fx->getParams()->getParam(name);
-      if (param) {
+      bool isHidden =
+          (param) ? fx->getParams()->getParamVar(name)->isHidden() : true;
+
+      if (param && !isHidden) {
         std::string paramName = fx->getFxType() + "." + name;
         QString str =
             QString::fromStdWString(TStringTable::translate(paramName));
         ParamField *field = ParamField::create(this, str, param);
         if (field) {
-          if (decimals) field->setPrecision(decimals);
+          if (fx->requiresFullPrecisionSerialization())
+            field->setProperty("preserveColorPrecision", true);
+          if (decimals >= 0) field->setPrecision(decimals);
           m_fields.push_back(field);
+          registerPageParam(field, name);
+          QCheckBox* pinCheckBox = createPinCheckBox(field, name);
           /*-- hboxタグに挟まれているとき --*/
           if (isVertical == false) {
             assert(m_horizontalLayout);
@@ -177,21 +292,30 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
             label->setObjectName("FxSettingsLabel");
             if (isFirstParamInRow) {
               int currentRow = m_mainLayout->rowCount();
-              m_mainLayout->addWidget(label, currentRow, 0,
+              if (pinCheckBox)
+                m_mainLayout->addWidget(pinCheckBox, currentRow, 0,
+                                        Qt::AlignCenter);
+              m_mainLayout->addWidget(label, currentRow, labelColumn(),
                                       Qt::AlignRight | Qt::AlignVCenter);
               isFirstParamInRow = false;
-            } else
+            } else {
+              if (pinCheckBox)
+                m_horizontalLayout->addWidget(pinCheckBox, 0, Qt::AlignCenter);
               m_horizontalLayout->addWidget(label, 0,
                                             Qt::AlignRight | Qt::AlignVCenter);
+            }
             m_horizontalLayout->addWidget(field);
             m_horizontalLayout->addSpacing(10);
           } else {
             int currentRow = m_mainLayout->rowCount();
             QLabel *label  = new QLabel(str, this);
             label->setObjectName("FxSettingsLabel");
-            m_mainLayout->addWidget(label, currentRow, 0,
+            if (pinCheckBox)
+              m_mainLayout->addWidget(pinCheckBox, currentRow, 0,
+                                      Qt::AlignCenter);
+            m_mainLayout->addWidget(label, currentRow, labelColumn(),
                                     Qt::AlignRight | Qt::AlignVCenter);
-            m_mainLayout->addWidget(field, currentRow, 1);
+            m_mainLayout->addWidget(field, currentRow, fieldColumn());
           }
           connect(field, SIGNAL(currentParamChanged()), m_paramViewer,
                   SIGNAL(currentFxParamChanged()));
@@ -212,7 +336,7 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
       } else {
         int currentRow = m_mainLayout->rowCount();
         m_mainLayout->addWidget(new QLabel(str.fromStdString(name)), currentRow,
-                                0, 1, 2);
+                                0, 1, pageColumnCount());
       }
     } else if (tagName == "separator") {
       // <separator/> o <separator label="xxx"/>
@@ -220,7 +344,7 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
       QString str;
       Separator *sep = new Separator(str.fromStdString(label), this);
       int currentRow = m_mainLayout->rowCount();
-      m_mainLayout->addWidget(sep, currentRow, 0, 1, 2);
+      m_mainLayout->addWidget(sep, currentRow, 0, 1, pageColumnCount());
       m_mainLayout->setRowStretch(currentRow, 0);
     } else if (tagName == "histogram") {
       Histogram *histogram = new Histogram();
@@ -230,7 +354,7 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
         m_horizontalLayout->addWidget(histogram);
       } else {
         int currentRow = m_mainLayout->rowCount();
-        m_mainLayout->addWidget(histogram, currentRow, 0, 1, 2);
+        m_mainLayout->addWidget(histogram, currentRow, 0, 1, pageColumnCount());
       }
     } else if (tagName == "test") {
       // <test/>
@@ -238,46 +362,87 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
     } else if (tagName == "hbox") {
       int currentRow     = m_mainLayout->rowCount();
       m_horizontalLayout = new QHBoxLayout();
-      m_horizontalLayout->setMargin(0);
+      m_horizontalLayout->setContentsMargins(0, 0, 0, 0);
       m_horizontalLayout->setSpacing(5);
       setPageField(is, fx, false);
-      m_mainLayout->addLayout(m_horizontalLayout, currentRow, 1, 1, 2);
+      m_mainLayout->addLayout(m_horizontalLayout, currentRow, fieldColumn(), 1,
+                              1);
     } else if (tagName == "vbox") {
-      int shrink            = 0;
-      std::string shrinkStr = is.getTagAttribute("shrink");
-      if (shrinkStr != "") {
-        shrink              = QString::fromStdString(shrinkStr).toInt();
-        std::string label   = is.getTagAttribute("label");
-        QCheckBox *checkBox = new QCheckBox(this);
-        QHBoxLayout *sepLay = new QHBoxLayout();
-        sepLay->setMargin(0);
-        sepLay->setSpacing(5);
-        sepLay->addWidget(checkBox, 0);
-        sepLay->addWidget(new Separator(QString::fromStdString(label), this),
-                          1);
-        int currentRow = m_mainLayout->rowCount();
-        m_mainLayout->addLayout(sepLay, currentRow, 0, 1, 2);
-        m_mainLayout->setRowStretch(currentRow, 0);
+      int shrink                   = 0;
+      std::string shrinkStr        = is.getTagAttribute("shrink");
+      std::string modeSensitiveStr = is.getTagAttribute("modeSensitive");
+      if (shrinkStr != "" || modeSensitiveStr != "") {
+        QWidget *tmpWidget;
+        if (shrinkStr != "") {
+          shrink              = QString::fromStdString(shrinkStr).toInt();
+          std::string label   = is.getTagAttribute("label");
+          QCheckBox *checkBox = new QCheckBox(this);
+          QHBoxLayout *sepLay = new QHBoxLayout();
+          sepLay->setContentsMargins(0, 0, 0, 0);
+          sepLay->setSpacing(5);
+          sepLay->addWidget(checkBox, 0);
+          sepLay->addWidget(new Separator(QString::fromStdString(label), this),
+                            1);
+          int currentRow = m_mainLayout->rowCount();
+          m_mainLayout->addLayout(sepLay, currentRow, 0, 1, pageColumnCount());
+          m_mainLayout->setRowStretch(currentRow, 0);
+          tmpWidget = new ModeSensitiveBox(this, checkBox);
+          checkBox->setChecked(shrink == 1);
+          tmpWidget->setVisible(shrink == 1);
+        } else {  // modeSensitiveStr != ""
+          QList<int> modes;
+          QStringList modeListStr =
+              QString::fromStdString(is.getTagAttribute("mode"))
+                  .split(',', Qt::SkipEmptyParts);
+          for (QString modeNum : modeListStr) modes.push_back(modeNum.toInt());
+          // find the mode combobox
+          ModeChangerParamField *modeChanger = nullptr;
+          for (int r = 0; r < m_mainLayout->rowCount(); r++) {
+            QLayoutItem* li = m_mainLayout->itemAtPosition(r, fieldColumn());
+            if (!li || !li->widget()) continue;
+            ModeChangerParamField *field =
+                dynamic_cast<ModeChangerParamField *>(li->widget());
+            if (!field ||
+                (field->getParamName().toStdString() != modeSensitiveStr &&
+                 field->property("fxParamName").toString() !=
+                     QString::fromStdString(modeSensitiveStr)))
+              continue;
+            modeChanger = field;
+            break;
+          }
+          // modeChanger may be in another vbox in the page
+          if (!modeChanger) {
+            QList<ModeChangerParamField *> allModeChangers =
+                findChildren<ModeChangerParamField *>();
+            for (auto field : allModeChangers) {
+              if (field->getParamName().toStdString() == modeSensitiveStr ||
+                  field->property("fxParamName").toString() ==
+                      QString::fromStdString(modeSensitiveStr)) {
+                modeChanger = field;
+                break;
+              }
+            }
+          }
+          assert(modeChanger);
+          tmpWidget = new ModeSensitiveBox(this, modeChanger, modes);
+        }
+
+        int currentRow           = m_mainLayout->rowCount();
         QGridLayout *keepMainLay = m_mainLayout;
-        /*-- レイアウトを一時的に差し替え --*/
-        m_mainLayout = new QGridLayout(this);
-        m_mainLayout->setMargin(12);
+        // temporary switch the layout
+        m_mainLayout = new QGridLayout();
+        m_mainLayout->setContentsMargins(0, 0, 0, 0);
         m_mainLayout->setVerticalSpacing(10);
         m_mainLayout->setHorizontalSpacing(5);
         m_mainLayout->setColumnStretch(0, 0);
-        m_mainLayout->setColumnStretch(1, 1);
+        m_mainLayout->setColumnStretch(labelColumn(), 0);
+        m_mainLayout->setColumnStretch(fieldColumn(), 1);
         setPageField(is, fx, true);
 
-        QWidget *tmpWidget = new QWidget(this);
         tmpWidget->setLayout(m_mainLayout);
-        /*-- レイアウト戻し --*/
+        // turn back the layout
         m_mainLayout = keepMainLay;
-        m_mainLayout->addWidget(tmpWidget, currentRow + 1, 0, 1, 2);
-        //--- signal-slot connection
-        connect(checkBox, SIGNAL(toggled(bool)), tmpWidget,
-                SLOT(setVisible(bool)));
-        checkBox->setChecked(shrink == 1);
-        tmpWidget->setVisible(shrink == 1);
+        m_mainLayout->addWidget(tmpWidget, currentRow, 0, 1, pageColumnCount());
       } else
         setPageField(is, fx, true);
     }
@@ -293,7 +458,7 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
       PixelParamField *ppf1 = 0;
       PixelParamField *ppf2 = 0;
       for (int r = 0; r < m_mainLayout->rowCount(); r++) {
-        QLayoutItem *li = m_mainLayout->itemAtPosition(r, 1);
+        QLayoutItem* li = m_mainLayout->itemAtPosition(r, fieldColumn());
         if (!li) continue;
         QWidget *w = li->widget();
         if (!w) continue;
@@ -302,10 +467,14 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
         if (pf) {
           PixelParamField *ppf = dynamic_cast<PixelParamField *>(pf);
           if (ppf) {
-            if (ppf1 == 0 && ppf->getParamName().toStdString() == name1)
+            if (ppf1 == 0 && (ppf->getParamName().toStdString() == name1 ||
+                              ppf->property("fxParamName").toString() ==
+                                  QString::fromStdString(name1)))
               ppf1 = ppf;
 
-            if (ppf2 == 0 && ppf->getParamName().toStdString() == name2)
+            if (ppf2 == 0 && (ppf->getParamName().toStdString() == name2 ||
+                              ppf->property("fxParamName").toString() ==
+                                  QString::fromStdString(name2)))
               ppf2 = ppf;
           }
         }
@@ -319,14 +488,12 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
           QString::fromStdWString(TStringTable::translate(paramName1));
       QString str2 =
           QString::fromStdWString(TStringTable::translate(paramName2));
-      QString buttonStr = QString("Copy RGB : %1 > %2").arg(str1).arg(str2);
 
-      RgbLinkButton *linkBut = new RgbLinkButton(buttonStr, this, ppf1, ppf2);
-      linkBut->setFixedHeight(21);
-      connect(linkBut, SIGNAL(clicked()), linkBut, SLOT(onButtonClicked()));
+      RgbLinkButtons *linkBut =
+          new RgbLinkButtons(str1, str2, this, ppf1, ppf2);
 
       int currentRow = m_mainLayout->rowCount();
-      m_mainLayout->addWidget(linkBut, currentRow, 1,
+      m_mainLayout->addWidget(linkBut, currentRow, fieldColumn(),
                               Qt::AlignLeft | Qt::AlignVCenter);
     }
     /*-- チェックボックスによって他のインタフェースを表示/非表示させる ---*/
@@ -346,58 +513,21 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
           std::string name;
           is >> name;
           is.matchEndTag();
-          for (int r = 0; r < m_mainLayout->rowCount(); r++) {
-            QLayoutItem *li = m_mainLayout->itemAtPosition(r, 1);
-            if (!li) continue;
-            QWidget *w = li->widget();
-            if (!w) continue;
-            ParamField *pf = dynamic_cast<ParamField *>(w);
-            if (pf) {
-              if (pf->getParamName().toStdString() == name) {
-                if (tagName == "controller")
-                  controller_bpf = dynamic_cast<BoolParamField *>(pf);
-                else if (tagName == "on") {
-                  on_items.push_back(w);
-                  on_items.push_back(
-                      m_mainLayout->itemAtPosition(r, 0)->widget());
-                } else if (tagName == "off") {
-                  off_items.push_back(w);
-                  off_items.push_back(
-                      m_mainLayout->itemAtPosition(r, 0)->widget());
-                }
-              }
-            }
-            /*-- 入れ子のLayoutも１段階探す --*/
-            else {
-              QGridLayout *gridLay = dynamic_cast<QGridLayout *>(w->layout());
-              if (!gridLay) continue;
-              for (int r_s = 0; r_s < gridLay->rowCount(); r_s++) {
-                QLayoutItem *li_s = gridLay->itemAtPosition(r_s, 1);
-                if (!li_s) continue;
-                ParamField *pf_s = dynamic_cast<ParamField *>(li_s->widget());
-                if (pf_s) {
-                  if (pf_s->getParamName().toStdString() == name) {
-                    if (tagName == "controller")
-                      controller_bpf = dynamic_cast<BoolParamField *>(pf_s);
-                    else if (tagName == "on") {
-                      on_items.push_back(pf_s);
-                      on_items.push_back(
-                          gridLay->itemAtPosition(r_s, 0)->widget());
-                    } else if (tagName == "off") {
-                      off_items.push_back(pf_s);
-                      off_items.push_back(
-                          gridLay->itemAtPosition(r_s, 0)->widget());
-                    }
-                  }
-                }
-              }
-            }
+
+          QList<QWidget *> widgets;
+          if (findItemByParamName(m_mainLayout, name, widgets)) {
+            if (tagName == "controller") {
+              controller_bpf = dynamic_cast<BoolParamField *>(widgets[0]);
+            } else if (tagName == "on")
+              on_items.append(widgets);
+            else if (tagName == "off")
+              off_items.append(widgets);
           }
         } else
           throw TException("unexpected tag " + tagName);
       }
       /*-- 表示コントロールをconnect --*/
-      if (controller_bpf) {
+      if (controller_bpf && (!on_items.isEmpty() || !off_items.isEmpty())) {
         /*-- ラベルとWidgetを両方表示/非表示 --*/
         for (int i = 0; i < on_items.size(); i++) {
           connect(controller_bpf, SIGNAL(toggled(bool)), on_items[i],
@@ -409,6 +539,8 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
                   SLOT(setHidden(bool)));
           off_items[i]->show();
         }
+        connect(controller_bpf, SIGNAL(toggled(bool)), this,
+                SIGNAL(preferredPageSizeChanged()));
       } else
         std::cout << "controller_bpf NOT found!" << std::endl;
     } else
@@ -421,14 +553,52 @@ void ParamsPage::setPageField(TIStream &is, const TFxP &fx, bool isVertical) {
 }
 
 //-----------------------------------------------------------------------------
+// add a slider for global control
+void ParamsPage::addGlobalControl(const TFxP &fx) {
+  if (!fx->getAttributes()->hasGlobalControl()) return;
+
+  std::string name = "globalIntensity";
+
+  TParamP param = fx->getParams()->getParam(name);
+  if (!param) return;
+
+  assert(param->hasUILabel());
+  QString str       = QString::fromStdString(param->getUILabel());
+  ParamField *field = ParamField::create(this, str, param);
+  if (!field) return;
+
+  int currentRow = m_mainLayout->rowCount();
+  if (!m_fields.isEmpty()) {
+    Separator *sep = new Separator("", this);
+    m_mainLayout->addWidget(sep, currentRow, 0, 1, pageColumnCount());
+    m_mainLayout->setRowStretch(currentRow, 0);
+    currentRow = m_mainLayout->rowCount();
+  }
+
+  m_fields.push_back(field);
+  registerPageParam(field, name);
+  QCheckBox* pinCheckBox = createPinCheckBox(field, name);
+  QLabel *label = new QLabel(str, this);
+  label->setObjectName("FxSettingsLabel");
+  if (pinCheckBox)
+    m_mainLayout->addWidget(pinCheckBox, currentRow, 0, Qt::AlignCenter);
+  m_mainLayout->addWidget(label, currentRow, labelColumn(),
+                          Qt::AlignRight | Qt::AlignVCenter);
+  m_mainLayout->addWidget(field, currentRow, fieldColumn());
+
+  connect(field, SIGNAL(currentParamChanged()), m_paramViewer,
+          SIGNAL(currentFxParamChanged()));
+  connect(field, SIGNAL(actualParamChanged()), m_paramViewer,
+          SIGNAL(actualFxParamChanged()));
+  connect(field, SIGNAL(paramKeyToggle()), m_paramViewer,
+          SIGNAL(paramKeyChanged()));
+}
+
+//-----------------------------------------------------------------------------
 
 void ParamsPage::setPageSpace() {
   if (m_fields.count() != 0) {
-    QWidget *spaceWidget = new QWidget();
-
     int currentRow = m_mainLayout->rowCount();
-    m_mainLayout->addWidget(spaceWidget, currentRow, 0, 1, 2);
-
     for (int i = 0; i < currentRow; i++) m_mainLayout->setRowStretch(i, 0);
     m_mainLayout->setRowStretch(currentRow, 1);
   }
@@ -440,7 +610,8 @@ void ParamsPage::beginGroup(const char *name) {
 
   QGroupBox *group = new QGroupBox(QString::fromUtf8(name), this);
   group->setLayout(m_groupLayout);
-  m_mainLayout->addWidget(group, m_mainLayout->rowCount(), 0, 1, 2);
+  m_mainLayout->addWidget(group, m_mainLayout->rowCount(), 0, 1,
+                          pageColumnCount());
 }
 
 void ParamsPage::endGroup() { m_groupLayout = NULL; }
@@ -448,31 +619,42 @@ void ParamsPage::endGroup() { m_groupLayout = NULL; }
 void ParamsPage::addWidget(QWidget *field, bool isVertical) {
   QLabel *label  = NULL;
   ParamField *pf = qobject_cast<ParamField *>(field);
+  QCheckBox* pinCheckBox = nullptr;
   if (pf) {
     label = new QLabel(pf->getUIName(), this);
     label->setObjectName("FxSettingsLabel");
     if (!pf->getDescription().isEmpty())
       label->setToolTip(pf->getDescription());
+    for (const PageParam& pageParam : m_pageParams) {
+      if (pageParam.m_field == pf) {
+        pinCheckBox = createPinCheckBox(pf, pageParam.m_paramName);
+        break;
+      }
+    }
   }
 
   if (isVertical) {
     if (m_groupLayout) {
       int row = m_groupLayout->rowCount();
+      if (pinCheckBox)
+        m_groupLayout->addWidget(pinCheckBox, row, 0, Qt::AlignCenter);
       if (label)
-        m_groupLayout->addWidget(label, row, 0,
+        m_groupLayout->addWidget(label, row, labelColumn(),
                                  Qt::AlignRight | Qt::AlignVCenter);
-      m_groupLayout->addWidget(field, row, 1);
+      m_groupLayout->addWidget(field, row, fieldColumn());
     } else {
       int row = m_mainLayout->rowCount();
+      if (pinCheckBox)
+        m_mainLayout->addWidget(pinCheckBox, row, 0, Qt::AlignCenter);
       if (label)
-        m_mainLayout->addWidget(label, row, 0,
+        m_mainLayout->addWidget(label, row, labelColumn(),
                                 Qt::AlignRight | Qt::AlignVCenter);
-      m_mainLayout->addWidget(field, row, 1);
+      m_mainLayout->addWidget(field, row, fieldColumn());
     }
   } else {
     if (!m_horizontalLayout) {
       m_horizontalLayout = new QHBoxLayout();
-      m_horizontalLayout->setMargin(0);
+      m_horizontalLayout->setContentsMargins(0, 0, 0, 0);
       m_horizontalLayout->setSpacing(5);
     }
     m_horizontalLayout->addWidget(field);
@@ -487,7 +669,10 @@ void ParamsPage::addWidget(QWidget *field, bool isVertical) {
         QString::fromStdString(fx->getFxType() + "." + name);                  \
     ParamField *field = MAKE(this, paramName, param);                          \
     if (!field) return NULL;                                                   \
+    if (fx->requiresFullPrecisionSerialization())                              \
+      field->setProperty("preserveColorPrecision", true);                      \
     m_fields.push_back(field);                                                 \
+    registerPageParam(field, name);                                            \
     connect(field, SIGNAL(currentParamChanged()), m_paramViewer,               \
             SIGNAL(currentFxParamChanged()));                                  \
     connect(field, SIGNAL(actualParamChanged()), m_paramViewer,                \
@@ -512,23 +697,129 @@ TOONZ_DEFINE_NEW_COMPONENT(newComboBox, make_combobox);
 void ParamsPage::setFx(const TFxP &currentFx, const TFxP &actualFx, int frame) {
   assert(currentFx);
   assert(actualFx);
+  if (!m_indexedColors.empty()) {
+    const bool changedTarget = currentFx != m_indexedCurrentFx ||
+                               actualFx != m_indexedActualFx ||
+                               frame != m_indexedFrame;
+    m_indexedCurrentFx = currentFx;
+    m_indexedActualFx  = actualFx;
+    m_indexedFrame     = frame;
+    syncIndexedCounts(changedTarget);
+  }
   for (int i = 0; i < (int)m_fields.size(); i++) {
     ParamField *field = m_fields[i];
-    QString fieldName = field->getParamName();
-
-    TFxP fx = getCurrentFx(currentFx, actualFx->getFxId());
-    assert(fx.getPointer());
-    TParamP currentParam =
-        currentFx->getParams()->getParam(fieldName.toStdString());
-    TParamP actualParam =
-        actualFx->getParams()->getParam(fieldName.toStdString());
-    assert(currentParam);
-    assert(actualParam);
+    std::string paramName = field->getParamName().toStdString();
+    for (const PageParam& pageParam : m_pageParams) {
+      if (pageParam.m_field == field) {
+        paramName = pageParam.m_paramName;
+        break;
+      }
+    }
+    TParamP currentParam = currentFx->getParams()->getParam(paramName);
+    TParamP actualParam  = actualFx->getParams()->getParam(paramName);
+    if (!currentParam || !actualParam) continue;
     field->setParam(currentParam, actualParam, frame);
   }
+  updateIndexedColors();
   if (actualFx->getInputPortCount() > 0)
     m_fxHistogramRender->computeHistogram(actualFx->getInputPort(0)->getFx(),
                                           frame);
+}
+
+//-----------------------------------------------------------------------------
+
+void ParamsPage::setMacroFx(const TFxP& currentFx, const TFxP& actualFx,
+                            int frame) {
+  TMacroFx* currentMacro = dynamic_cast<TMacroFx*>(currentFx.getPointer());
+  TMacroFx* actualMacro  = dynamic_cast<TMacroFx*>(actualFx.getPointer());
+  if (!currentMacro || !actualMacro) return;
+
+  for (int index : m_macroFxPath) {
+    const std::vector<TFxP>& currentMembers = currentMacro->getFxs();
+    const std::vector<TFxP>& actualMembers  = actualMacro->getFxs();
+    if (index < 0 || index >= (int)currentMembers.size() ||
+        index >= (int)actualMembers.size())
+      return;
+    currentMacro = dynamic_cast<TMacroFx*>(currentMembers[index].getPointer());
+    actualMacro  = dynamic_cast<TMacroFx*>(actualMembers[index].getPointer());
+    if (!currentMacro || !actualMacro) return;
+  }
+
+  m_actualMacroFx                     = TFxP(actualMacro);
+  const std::vector<TFxP>& currentFxs = currentMacro->getFxs();
+  const std::vector<TFxP>& actualFxs  = actualMacro->getFxs();
+
+  if (m_macroFxIndex >= 0) {
+    if (m_macroFxIndex >= (int)currentFxs.size() ||
+        m_macroFxIndex >= (int)actualFxs.size())
+      return;
+    TFx* actualMember = actualFxs[m_macroFxIndex].getPointer();
+    for (PageParam& pageParam : m_pageParams) {
+      if (!pageParam.m_pinCheckBox) continue;
+      const QSignalBlocker blocker(pageParam.m_pinCheckBox);
+      pageParam.m_pinCheckBox->setChecked(
+          actualMacro->isParamExposed(actualMember, pageParam.m_paramName));
+    }
+    setFx(currentFxs[m_macroFxIndex], actualFxs[m_macroFxIndex], frame);
+    return;
+  }
+
+  for (auto it = m_exposedParamTargets.cbegin();
+       it != m_exposedParamTargets.cend(); ++it) {
+    const int fxIndex = it.value().m_fxIndex;
+    if (fxIndex < 0 || fxIndex >= (int)currentFxs.size() ||
+        fxIndex >= (int)actualFxs.size())
+      continue;
+    TParamP currentParam =
+        currentFxs[fxIndex]->getParams()->getParam(it.value().m_paramName);
+    TParamP actualParam =
+        actualFxs[fxIndex]->getParams()->getParam(it.value().m_paramName);
+    if (currentParam && actualParam)
+      it.key()->setParam(currentParam, actualParam, frame);
+  }
+}
+
+//-----------------------------------------------------------------------------
+
+void ParamsPage::addNodeSeparator(const QString& name) {
+  Separator* separator = new Separator(name, this);
+  const int row        = m_mainLayout->rowCount();
+  m_mainLayout->addWidget(separator, row, 0, 1, pageColumnCount());
+  m_mainLayout->setRowStretch(row, 0);
+}
+
+//-----------------------------------------------------------------------------
+
+void ParamsPage::addExposedParam(int fxIndex, const TFxP& fx,
+                                 const std::string& paramName) {
+  TParamP param = fx->getParams()->getParam(paramName);
+  if (!param) return;
+
+  const std::string translationKey = fx->getFxType() + "." + paramName;
+  const QString label =
+      QString::fromStdWString(TStringTable::translate(translationKey));
+  ParamField* field = ParamField::create(this, label, param);
+  if (!field) return;
+  if (fx->requiresFullPrecisionSerialization())
+    field->setProperty("preserveColorPrecision", true);
+
+  m_fields.push_back(field);
+  m_exposedParamTargets[field] = {fxIndex, paramName};
+  connect(field, SIGNAL(currentParamChanged()), m_paramViewer,
+          SIGNAL(currentFxParamChanged()));
+  connect(field, SIGNAL(actualParamChanged()), m_paramViewer,
+          SIGNAL(actualFxParamChanged()));
+  connect(field, SIGNAL(paramKeyToggle()), m_paramViewer,
+          SIGNAL(paramKeyChanged()));
+
+  const int row     = m_mainLayout->rowCount();
+  QLabel* nameLabel = new QLabel(label, this);
+  nameLabel->setObjectName("FxSettingsLabel");
+  if (!field->getDescription().isEmpty())
+    nameLabel->setToolTip(field->getDescription());
+  m_mainLayout->addWidget(nameLabel, row, labelColumn(),
+                          Qt::AlignRight | Qt::AlignVCenter);
+  m_mainLayout->addWidget(field, row, fieldColumn());
 }
 
 //-----------------------------------------------------------------------------
@@ -541,10 +832,204 @@ void ParamsPage::setPointValue(int index, const TPointD &p) {
 //-----------------------------------------------------------------------------
 
 void ParamsPage::update(int frame) {
+  if (!m_indexedColors.empty()) {
+    const bool changedFrame = frame != m_indexedFrame;
+    m_indexedFrame          = frame;
+    syncIndexedCounts(changedFrame);
+  }
   int i;
   for (i = 0; i < (int)m_fields.size(); i++) {
     ParamField *field = m_fields[i];
     field->update(frame);
+  }
+  updateIndexedColors();
+}
+
+void ParamsPage::onChange(const TParamChange &change) {
+  for (auto &group : m_indexedColors)
+    if (group.m_actualCount.getPointer() == change.m_param)
+      group.m_countNeedsSync = true;
+}
+
+void ParamsPage::syncIndexedCounts(bool changedTarget) {
+  if (!m_indexedCurrentFx || !m_indexedActualFx) return;
+  for (auto &group : m_indexedColors) {
+    TDoubleParamP actual =
+        TParamP(m_indexedActualFx->getParams()->getParam(group.m_countName));
+    if (actual != group.m_actualCount) {
+      if (group.m_actualCount) group.m_actualCount->removeObserver(this);
+      group.m_actualCount = actual;
+      if (actual) actual->addObserver(this);
+      group.m_countNeedsSync = true;
+    }
+    TParam *current =
+        m_indexedCurrentFx->getParams()->getParam(group.m_countName);
+    if (actual && current && current != actual.getPointer() &&
+        (changedTarget || group.m_countNeedsSync))
+      current->copy(actual.getPointer());
+    group.m_countNeedsSync = false;
+  }
+}
+
+// Each list entry owns a normal bound ParamField. Navigation never writes a
+// parameter, and native undo, key toggles and macro pins retain stable targets.
+void ParamsPage::addIndexedColors(TIStream &is, const TFxP &fx) {
+  IndexedColors group;
+  group.m_countName   = is.getTagAttribute("count");
+  const QString title = QString::fromStdString(is.getTagAttribute("label"));
+  QWidget *container  = new QWidget(this);
+  container->setObjectName("FxIndexedColors");
+  QVBoxLayout *layout = new QVBoxLayout(container);
+  layout->setContentsMargins(0, 0, 0, 0);
+  group.m_selector = new QComboBox(container);
+  group.m_selector->setObjectName("indexedColorSelector");
+  group.m_selector->setAccessibleName(title);
+  group.m_editors = new QStackedWidget(container);
+  layout->addWidget(group.m_selector);
+  layout->addWidget(group.m_editors);
+  while (!is.matchEndTag()) {
+    std::string tag, name;
+    if (!is.matchTag(tag) || tag != "control")
+      throw TException("indexedColors expects color controls");
+    is >> name;
+    is.matchEndTag();
+    TPixelParamP param = TParamP(fx->getParams()->getParam(name));
+    if (!param) throw TException("indexedColors requires a pixel parameter");
+    const QString label = QString::fromStdWString(
+        TStringTable::translate(fx->getFxType() + "." + name));
+    QWidget *row           = new QWidget(group.m_editors);
+    QHBoxLayout *rowLayout = new QHBoxLayout(row);
+    rowLayout->setContentsMargins(0, 0, 0, 0);
+    PixelParamField *field = new PixelParamField(row, label, param);
+    field->setProperty("preserveColorPrecision", true);
+    m_fields.push_back(field);
+    registerPageParam(field, name);
+    if (QCheckBox *pin = createPinCheckBox(field, name))
+      rowLayout->addWidget(pin);
+    rowLayout->addWidget(field);
+    group.m_names.push_back(name);
+    group.m_selector->addItem(label);
+    group.m_editors->addWidget(row);
+    connect(field, SIGNAL(currentParamChanged()), m_paramViewer,
+            SIGNAL(currentFxParamChanged()));
+    connect(field, SIGNAL(actualParamChanged()), m_paramViewer,
+            SIGNAL(actualFxParamChanged()));
+    connect(field, SIGNAL(paramKeyToggle()), m_paramViewer,
+            SIGNAL(paramKeyChanged()));
+  }
+  connect(group.m_selector, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          group.m_editors, &QStackedWidget::setCurrentIndex);
+  const int row = m_mainLayout->rowCount();
+  QLabel *label = new QLabel(title, this);
+  label->setObjectName("FxSettingsLabel");
+  m_mainLayout->addWidget(label, row, labelColumn(), Qt::AlignTop);
+  m_mainLayout->addWidget(container, row, fieldColumn());
+  m_indexedColors.push_back(group);
+}
+
+// An entry is a native layout, so all of its controls keep ordinary parameter
+// binding, animation, undo and macro exposure. The color attribute supplies
+// the navigation swatch; the optional label only names the entry in the list.
+void ParamsPage::addIndexedGroups(TIStream &is, const TFxP &fx) {
+  IndexedColors group;
+  group.m_countName = is.getTagAttribute("count");
+  if (!TDoubleParamP(TParamP(fx->getParams()->getParam(group.m_countName))))
+    throw TException("indexedGroups requires a numeric count parameter");
+  const QString title = QString::fromStdString(is.getTagAttribute("label"));
+  QWidget *container  = new QWidget(this);
+  container->setObjectName("FxIndexedColors");
+  QVBoxLayout *layout = new QVBoxLayout(container);
+  layout->setContentsMargins(0, 0, 0, 0);
+  group.m_selector = new QComboBox(container);
+  group.m_selector->setObjectName("indexedColorSelector");
+  group.m_selector->setAccessibleName(title);
+  group.m_editors = new QStackedWidget(container);
+  layout->addWidget(group.m_selector);
+  layout->addWidget(group.m_editors);
+
+  while (!is.matchEndTag()) {
+    std::string tag;
+    if (!is.matchTag(tag) || tag != "entry")
+      throw TException("indexedGroups expects entries");
+    const std::string name = is.getTagAttribute("color");
+    if (!TPixelParamP(TParamP(fx->getParams()->getParam(name))))
+      throw TException("indexedGroups requires an entry color parameter");
+    QString label = QString::fromStdString(is.getTagAttribute("label"));
+    if (label.isEmpty())
+      label = QString::fromStdWString(
+          TStringTable::translate(fx->getFxType() + "." + name));
+
+    QWidget *row           = new QWidget(group.m_editors);
+    QGridLayout *rowLayout = new QGridLayout(row);
+    rowLayout->setContentsMargins(0, 0, 0, 0);
+    rowLayout->setVerticalSpacing(10);
+    rowLayout->setHorizontalSpacing(5);
+    rowLayout->setColumnStretch(labelColumn(), 0);
+    rowLayout->setColumnStretch(fieldColumn(), 1);
+    {
+      QScopedValueRollback<QGridLayout *> mainLayout(m_mainLayout, rowLayout);
+      QScopedValueRollback<QHBoxLayout *> horizontalLayout(m_horizontalLayout,
+                                                           nullptr);
+      QScopedValueRollback<QGridLayout *> groupLayout(m_groupLayout, nullptr);
+      setPageField(is, fx, true);
+    }
+    group.m_names.push_back(name);
+    group.m_labels.push_back(label);
+    group.m_selector->addItem(label);
+    group.m_editors->addWidget(row);
+  }
+  connect(group.m_selector, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          group.m_editors, &QStackedWidget::setCurrentIndex);
+  connect(group.m_selector, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          this, &ParamsPage::preferredPageSizeChanged);
+  const int row = m_mainLayout->rowCount();
+  QLabel *label = new QLabel(title, this);
+  label->setObjectName("FxSettingsLabel");
+  m_mainLayout->addWidget(label, row, labelColumn(), Qt::AlignTop);
+  m_mainLayout->addWidget(container, row, fieldColumn());
+  m_indexedColors.push_back(group);
+}
+
+void ParamsPage::updateIndexedColors() {
+  if (!m_indexedCurrentFx) return;
+  for (const IndexedColors &group : m_indexedColors) {
+    TDoubleParamP countParam =
+        TParamP(m_indexedCurrentFx->getParams()->getParam(group.m_countName));
+    if (!countParam) continue;
+    const double value = countParam->getValue(m_indexedFrame);
+    for (auto *field : m_fields) {
+      if (field->getParamName().toStdString() != group.m_countName) continue;
+      if (auto *number = dynamic_cast<MeasuredDoubleParamField *>(field))
+        number->updateField(value);
+    }
+    const int count =
+        std::isfinite(value)
+            ? int(std::floor(
+                  std::max(0.0, std::min(double(group.m_names.size()), value)) +
+                  0.5))
+            : 0;
+    const QSignalBlocker blocker(group.m_selector);
+    for (int i = 0; i < int(group.m_names.size()); ++i) {
+      TPixelParamP color =
+          TParamP(m_indexedCurrentFx->getParams()->getParam(group.m_names[i]));
+      const TPixelD pixel       = color->getValueD(m_indexedFrame);
+      const auto displayChannel = [](double value) {
+        return std::isfinite(value) ? std::max(0.0, std::min(1.0, value)) : 0.0;
+      };
+      QPixmap swatch(16, 16);
+      swatch.fill(QColor::fromRgbF(displayChannel(pixel.r),
+                                   displayChannel(pixel.g),
+                                   displayChannel(pixel.b)));
+      group.m_selector->setItemIcon(i, QIcon(swatch));
+      const QString name =
+          i < int(group.m_labels.size())
+              ? group.m_labels[i]
+              : QString::fromStdWString(TStringTable::translate(
+                    m_indexedCurrentFx->getFxType() + "." + group.m_names[i]));
+      group.m_selector->setItemText(
+          i, i < count ? name : name + tr(" (inactive)"));
+      group.m_editors->widget(i)->setEnabled(i < count);
+    }
   }
 }
 
@@ -569,7 +1054,10 @@ QSize getItemSize(QLayoutItem *item) {
   }
 
   ParamField *pF = dynamic_cast<ParamField *>(item->widget());
-  if (pF) return pF->getPreferedSize();
+  if (pF) return pF->getPreferredSize();
+
+  if (item->widget() && item->widget()->objectName() == "FxIndexedColors")
+    return item->widget()->sizeHint();
 
   Separator *sep = dynamic_cast<Separator *>(item->widget());
   if (sep) return QSize(0, 16);
@@ -577,7 +1065,7 @@ QSize getItemSize(QLayoutItem *item) {
   Histogram *histo = dynamic_cast<Histogram *>(item->widget());
   if (histo) return QSize(278, 162);
 
-  RgbLinkButton *linkBut = dynamic_cast<RgbLinkButton *>(item->widget());
+  RgbLinkButtons *linkBut = dynamic_cast<RgbLinkButtons *>(item->widget());
   if (linkBut) return QSize(0, 21);
 
   return QSize();
@@ -585,17 +1073,19 @@ QSize getItemSize(QLayoutItem *item) {
 
 void updateMaximumPageSize(QGridLayout *layout, int &maxLabelWidth,
                            int &maxWidgetWidth, int &fieldsHeight) {
+  const int labelColumn = layout->columnCount() >= 3 ? 1 : 0;
+  const int fieldColumn = layout->columnCount() >= 3 ? 2 : 1;
   /*-- Label側の横幅の最大値を得る --*/
   for (int r = 0; r < layout->rowCount(); r++) {
     /*-- アイテムが無ければ次の行へ --*/
-    if (!layout->itemAtPosition(r, 0)) continue;
+    if (!layout->itemAtPosition(r, labelColumn)) continue;
     /*-- ラベルの横幅を得て、最大値を更新していく --*/
     QLabel *label =
-        dynamic_cast<QLabel *>(layout->itemAtPosition(r, 0)->widget());
-    QGroupBox *gBox =
-        dynamic_cast<QGroupBox *>(layout->itemAtPosition(r, 0)->widget());
+        dynamic_cast<QLabel*>(layout->itemAtPosition(r, labelColumn)->widget());
+    QGroupBox* gBox = dynamic_cast<QGroupBox*>(
+        layout->itemAtPosition(r, labelColumn)->widget());
     if (label) {
-      int tmpWidth = label->fontMetrics().width(label->text());
+      int tmpWidth = label->fontMetrics().horizontalAdvance(label->text());
       if (maxLabelWidth < tmpWidth) maxLabelWidth = tmpWidth;
     }
     /*-- PlugInFxのGroupパラメータのサイズ --*/
@@ -612,31 +1102,50 @@ void updateMaximumPageSize(QGridLayout *layout, int &maxLabelWidth,
     }
   }
 
+  int itemCount = 0;
   /*-- Widget側の最適な縦サイズおよび横幅の最大値を得る --*/
   for (int r = 0; r < layout->rowCount(); r++) {
     /*-- Column1にある可能性のあるもの：ParamField, Histogram, Layout,
-     * RgbLinkButton --*/
+     * RgbLinkButtons --*/
 
-    QLayoutItem *item = layout->itemAtPosition(r, 1);
-    if (!item) continue;
+    QLayoutItem* item = layout->itemAtPosition(r, fieldColumn);
+    if (!item || (item->widget() && item->widget()->isHidden())) continue;
 
-    QSize itemSize                                        = getItemSize(item);
+    ModeSensitiveBox *box = dynamic_cast<ModeSensitiveBox *>(item->widget());
+    if (box) {
+      if (!box->isActive()) continue;
+      // if (box->isHidden()) continue;
+      QGridLayout *innerLay = dynamic_cast<QGridLayout *>(box->layout());
+      if (!innerLay) continue;
+      int tmpHeight = 0;
+      updateMaximumPageSize(innerLay, maxLabelWidth, maxWidgetWidth, tmpHeight);
+
+      fieldsHeight += tmpHeight;
+
+      const int innerLabelColumn = innerLay->columnCount() >= 3 ? 1 : 0;
+      innerLay->setColumnMinimumWidth(innerLabelColumn, maxLabelWidth);
+      continue;
+    }
+
+    QSize itemSize = getItemSize(item);
     if (maxWidgetWidth < itemSize.width()) maxWidgetWidth = itemSize.width();
     fieldsHeight += itemSize.height();
+    itemCount++;
   }
 
-  if (layout->rowCount() > 1) fieldsHeight += (layout->rowCount() - 1) * 10;
+  if (itemCount >= 1) fieldsHeight += itemCount * 10;
 }
-};
+};  // namespace
 
-QSize ParamsPage::getPreferedSize() {
+QSize ParamsPage::getPreferredSize() {
   int maxLabelWidth  = 0;
   int maxWidgetWidth = 0;
   int fieldsHeight   = 0;
 
   updateMaximumPageSize(m_mainLayout, maxLabelWidth, maxWidgetWidth,
                         fieldsHeight);
-  return QSize(maxLabelWidth + maxWidgetWidth +
+  const int pinColumnWidth = m_macroFxIndex >= 0 ? 20 : 0;
+  return QSize(maxLabelWidth + maxWidgetWidth + pinColumnWidth +
                    m_mainLayout->horizontalSpacing() +
                    2 * m_mainLayout->margin(),
                fieldsHeight + 2 * m_mainLayout->margin() +
@@ -647,25 +1156,25 @@ QSize ParamsPage::getPreferedSize() {
 // ParamsPageSet
 //-----------------------------------------------------------------------------
 
-#if QT_VERSION >= 0x050500
 ParamsPageSet::ParamsPageSet(QWidget *parent, Qt::WindowFlags flags)
-#else
-ParamsPageSet::ParamsPageSet(QWidget *parent, Qt::WFlags flags)
-#endif
     : QWidget(parent, flags)
-    , m_preferedSize(0, 0)
+    , m_preferredSize(0, 0)
     , m_helpFilePath("")
-    , m_helpCommand("") {
+    , m_helpCommand("")
+    , m_buildingMacroFx(nullptr)
+    , m_buildingMacroFxIndex(-1) {
   // TabBar
   m_tabBar = new TabBar(this);
   // This widget is used to set the background color of the tabBar
-  // using the styleSheet.
-  // It is also used to take 6px on the left before the tabBar
-  // and to draw the two lines on the bottom size
+  // using the styleSheet and to draw the two lines on the bottom size.
   m_tabBarContainer = new TabBarContainter(this);
   m_pagesList       = new QStackedWidget(this);
 
-  m_helpButton = new QPushButton(tr("Fx Help"), this);
+  m_helpButton = new QPushButton(tr(""), this);
+  m_helpButton->setIconSize(QSize(20, 20));
+  m_helpButton->setIcon(createQIcon("help"));
+  m_helpButton->setFixedWidth(28);
+  m_helpButton->setToolTip(tr("View help page"));
 
   m_parent = dynamic_cast<ParamViewer *>(parent);
   m_pageFxIndexTable.clear();
@@ -675,16 +1184,24 @@ ParamsPageSet::ParamsPageSet(QWidget *parent, Qt::WFlags flags)
   m_helpButton->setObjectName("FxSettingsHelpButton");
   m_helpButton->setFocusPolicy(Qt::NoFocus);
 
+  m_warningMark = new QLabel(this);
+  static QIcon warningIcon(":Resources/paramignored_on.svg");
+  m_warningMark->setPixmap(warningIcon.pixmap(QSize(22, 22)));
+  m_warningMark->setFixedSize(22, 22);
+  m_warningMark->setStyleSheet(
+      "margin: 0px; padding: 0px; background-color: rgba(0,0,0,0);");
+
   //----layout
   QVBoxLayout *mainLayout = new QVBoxLayout();
-  mainLayout->setMargin(1);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
   mainLayout->setSpacing(0);
   {
     QHBoxLayout *hLayout = new QHBoxLayout();
-    hLayout->setMargin(0);
-    hLayout->addSpacing(6);
+    hLayout->setContentsMargins(0, 0, 0, 0);
+    hLayout->addSpacing(0);
     {
       hLayout->addWidget(m_tabBar);
+      hLayout->addWidget(m_warningMark);
       hLayout->addStretch(1);
       hLayout->addWidget(m_helpButton);
     }
@@ -717,20 +1234,23 @@ void ParamsPageSet::setPage(int index) {
 
 //-----------------------------------------------------------------------------
 
+void ParamsPageSet::setCurrentPageIndex(int index) {
+  if (index < 0 || index >= m_tabBar->count()) return;
+  m_tabBar->setCurrentIndex(index);
+}
+
+//-----------------------------------------------------------------------------
+
 void ParamsPageSet::setFx(const TFxP &currentFx, const TFxP &actualFx,
                           int frame) {
   TMacroFx *currentFxMacro = dynamic_cast<TMacroFx *>(currentFx.getPointer());
   if (currentFxMacro) {
     TMacroFx *actualFxMacro = dynamic_cast<TMacroFx *>(actualFx.getPointer());
     assert(actualFxMacro);
-    const std::vector<TFxP> &currentFxMacroFxs = currentFxMacro->getFxs();
-    const std::vector<TFxP> &actualFxMacroFxs  = actualFxMacro->getFxs();
-    assert(currentFxMacroFxs.size() == actualFxMacroFxs.size());
     for (int i = 0; i < m_pagesList->count(); i++) {
       ParamsPage *page = getParamsPage(i);
-      if (!page || !m_pageFxIndexTable.contains(page)) continue;
-      int index = m_pageFxIndexTable[page];
-      page->setFx(currentFxMacroFxs[index], actualFxMacroFxs[index], frame);
+      if (!page) continue;
+      page->setMacroFx(currentFx, actualFx, frame);
     }
   } else {
     for (int i = 0; i < m_pagesList->count(); i++) {
@@ -781,15 +1301,19 @@ void ParamsPageSet::setIsCameraViewMode(bool isCameraViewMode) {
 //-----------------------------------------------------------------------------
 
 ParamsPage *ParamsPageSet::createParamsPage() {
-  return new ParamsPage(this, m_parent);
+  ParamsPage* page = new ParamsPage(this, m_parent);
+  if (m_buildingMacroFx)
+    page->configureMacroPage(m_buildingMacroFx, m_buildingMacroFxPath,
+                             m_buildingMacroFxIndex);
+  return page;
 }
 
 void ParamsPageSet::addParamsPage(ParamsPage *page, const char *name) {
   /*-- このFxで最大サイズのページに合わせてダイアログをリサイズ --*/
-  QSize pagePreferedSize = page->getPreferedSize();
-  m_preferedSize         = m_preferedSize.expandedTo(
-      pagePreferedSize + QSize(m_tabBarContainer->height() + 2,
-                               2)); /*-- 2は上下左右のマージン --*/
+  QSize pagePreferredSize = page->getPreferredSize();
+  m_preferredSize         = m_preferredSize.expandedTo(
+      pagePreferredSize + QSize(m_tabBarContainer->height() + 2,
+                                        2)); /*-- 2は上下左右のマージン --*/
 
   QScrollArea *pane = new QScrollArea(this);
   pane->setWidgetResizable(true);
@@ -803,15 +1327,67 @@ void ParamsPageSet::addParamsPage(ParamsPage *page, const char *name) {
 
 //-----------------------------------------------------------------------------
 
-void ParamsPageSet::createControls(const TFxP &fx, int index) {
+void ParamsPageSet::createControls(const TFxP& fx, int index,
+                                   TMacroFx* owningMacro,
+                                   const std::vector<int>& macroFxPath) {
   if (TMacroFx *macroFx = dynamic_cast<TMacroFx *>(fx.getPointer())) {
+    if (!macroFx->getExposedParams().empty()) {
+      ParamsPage* page = createParamsPage();
+      page->configureMacroPage(macroFx, macroFxPath, -1);
+      page->setPinnedPage(true);
+      bool hasExposedParam         = false;
+      const std::vector<TFxP>& fxs = macroFx->getFxs();
+      for (int fxIndex = 0; fxIndex < (int)fxs.size(); ++fxIndex) {
+        bool hasNodeSeparator = false;
+        for (const TMacroFx::ExposedParam& param :
+             macroFx->getExposedParams()) {
+          if (param.m_fxId != fxs[fxIndex]->getFxId() ||
+              !fxs[fxIndex]->getParams()->getParam(param.m_paramName))
+            continue;
+          if (!hasNodeSeparator) {
+            QString nodeName = QString::fromStdWString(fxs[fxIndex]->getName());
+            const QString fxType = QString::fromStdWString(
+                TStringTable::translate(fxs[fxIndex]->getFxType()));
+            page->addNodeSeparator(
+                nodeName.isEmpty() ? fxType
+                                   : QString("%1 (%2)").arg(nodeName, fxType));
+            hasNodeSeparator = true;
+          }
+          page->addExposedParam(fxIndex, fxs[fxIndex], param.m_paramName);
+          hasExposedParam = true;
+        }
+      }
+      if (!hasExposedParam) {
+        delete page;
+      } else {
+        page->setPageSpace();
+        const QByteArray tabName =
+            QCoreApplication::translate("FxSettings", "Pinned").toUtf8();
+        addParamsPage(page, tabName.constData());
+      }
+    }
+
     const std::vector<TFxP> &fxs = macroFx->getFxs();
-    for (int i = 0; i < (int)fxs.size(); i++) createControls(fxs[i], i);
+    for (int i = 0; i < (int)fxs.size(); i++) {
+      if (dynamic_cast<TMacroFx*>(fxs[i].getPointer())) {
+        std::vector<int> childPath = macroFxPath;
+        childPath.push_back(i);
+        createControls(fxs[i], -1, nullptr, childPath);
+      } else {
+        createControls(fxs[i], i, macroFx, macroFxPath);
+      }
+    }
     return;
   }
   if (RasterFxPluginHost *plugin =
           dynamic_cast<RasterFxPluginHost *>(fx.getPointer())) {
+    m_buildingMacroFx      = owningMacro;
+    m_buildingMacroFxPath  = macroFxPath;
+    m_buildingMacroFxIndex = index;
     plugin->build(this);
+    m_buildingMacroFx = nullptr;
+    m_buildingMacroFxPath.clear();
+    m_buildingMacroFxIndex = -1;
     std::string url = plugin->getUrl();
     if (!url.empty()) {
       connect(m_helpButton, SIGNAL(pressed()), this, SLOT(openHelpUrl()));
@@ -842,7 +1418,11 @@ void ParamsPageSet::createControls(const TFxP &fx, int index) {
         m_helpCommand = is.getTagAttribute("help_command");
       }
 
-      while (!is.matchEndTag()) createPage(is, fx, index);
+      bool isFirstPageOfFx = owningMacro ? true : (m_pagesList->count() == 0);
+      while (!is.matchEndTag()) {
+        createPage(is, fx, index, owningMacro, macroFxPath, isFirstPageOfFx);
+        isFirstPageOfFx = false;
+      }
     } catch (TException const &) {
     }
   }
@@ -869,21 +1449,29 @@ ParamsPage *ParamsPageSet::getParamsPage(int index) const {
 
 //-----------------------------------------------------------------------------
 
-void ParamsPageSet::createPage(TIStream &is, const TFxP &fx, int index) {
+void ParamsPageSet::createPage(TIStream& is, const TFxP& fx, int index,
+                               TMacroFx* macroFx,
+                               const std::vector<int>& macroFxPath,
+                               bool isFirstPageOfFx) {
   std::string tagName;
   if (!is.matchTag(tagName) || tagName != "page")
     throw TException("expected <page>");
-  std::string pageName         = is.getTagAttribute("name");
+  std::string pageName = is.getTagAttribute("name");
   if (pageName == "") pageName = "page";
 
   ParamsPage *paramsPage = new ParamsPage(this, m_parent);
-  paramsPage->setPage(is, fx);
+  if (macroFx) paramsPage->configureMacroPage(macroFx, macroFxPath, index);
+
+  paramsPage->setPage(is, fx, isFirstPageOfFx);
+
+  connect(paramsPage, SIGNAL(preferredPageSizeChanged()), this,
+          SLOT(recomputePreferredSize()));
 
   /*-- このFxで最大サイズのページに合わせてダイアログをリサイズ --*/
-  QSize pagePreferedSize = paramsPage->getPreferedSize();
-  m_preferedSize         = m_preferedSize.expandedTo(
-      pagePreferedSize + QSize(m_tabBarContainer->height() + 2,
-                               2)); /*-- 2は上下左右のマージン --*/
+  QSize pagePreferredSize = paramsPage->getPreferredSize();
+  m_preferredSize         = m_preferredSize.expandedTo(
+      pagePreferredSize + QSize(m_tabBarContainer->height() + 2,
+                                        2)); /*-- 2は上下左右のマージン --*/
 
   QScrollArea *scrollAreaPage = new QScrollArea(this);
   scrollAreaPage->setWidgetResizable(true);
@@ -895,6 +1483,26 @@ void ParamsPageSet::createPage(TIStream &is, const TFxP &fx, int index) {
   m_tabBar->addSimpleTab(str.fromStdString(pageName));
   m_pagesList->addWidget(scrollAreaPage);
   if (index >= 0) m_pageFxIndexTable[paramsPage] = index;
+}
+
+//-----------------------------------------------------------------------------
+
+void ParamsPageSet::recomputePreferredSize() {
+  QSize newSize(0, 0);
+  for (int i = 0; i < m_pagesList->count(); i++) {
+    QScrollArea *area = dynamic_cast<QScrollArea *>(m_pagesList->widget(i));
+    if (!area) continue;
+    ParamsPage *page = dynamic_cast<ParamsPage *>(area->widget());
+    if (!page) continue;
+    QSize pagePreferredSize = page->getPreferredSize();
+    newSize                 = newSize.expandedTo(pagePreferredSize +
+                                                 QSize(m_tabBarContainer->height() + 2, 2));
+  }
+  if (!newSize.isEmpty()) {
+    m_preferredSize = newSize;
+    // resize the parent FxSettings
+    m_parent->notifyPreferredSizeChanged(m_preferredSize + QSize(2, 50));
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -932,15 +1540,54 @@ void ParamsPageSet::openHelpUrl() {
   QDesktopServices::openUrl(QUrl(QString(m_helpUrl.c_str())));
 }
 
+void ParamsPageSet::updateWarnings(const TFxP &currentFx, bool isFloat) {
+  if (!isFloat) {
+    m_warningMark->hide();
+    return;
+  }
+
+  bool isFloatSupported = true;
+
+  TMacroFx *currentFxMacro = dynamic_cast<TMacroFx *>(currentFx.getPointer());
+  if (currentFxMacro) {
+    const std::vector<TFxP> &currentFxMacroFxs = currentFxMacro->getFxs();
+    for (auto fxP : currentFxMacroFxs) {
+      TRasterFx *rasFx = dynamic_cast<TRasterFx *>(fxP.getPointer());
+      if (rasFx) {
+        isFloatSupported = isFloatSupported & rasFx->canComputeInFloat();
+      }
+      if (!isFloatSupported) break;
+    }
+  } else {
+    TRasterFx *rasFx = dynamic_cast<TRasterFx *>(currentFx.getPointer());
+    if (rasFx) {
+      isFloatSupported = rasFx->canComputeInFloat();
+    }
+  }
+
+  bool showFloatWarning = isFloat && !isFloatSupported;
+  if (!showFloatWarning) {
+    m_warningMark->hide();
+    return;
+  }
+
+  QString warningTxt;
+  if (showFloatWarning) {
+    warningTxt +=
+        tr("This Fx does not support rendering in floating point channel width "
+           "(32bit).\n"
+           "The output pixel values from this fx will be clamped to 0.0 - 1.0\n"
+           "and tone may be slightly discretized.");
+  }
+  m_warningMark->setToolTip(warningTxt);
+  m_warningMark->show();
+}
+
 //=============================================================================
 // ParamViewer
 //-----------------------------------------------------------------------------
 
-#if QT_VERSION >= 0x050500
 ParamViewer::ParamViewer(QWidget *parent, Qt::WindowFlags flags)
-#else
-ParamViewer::ParamViewer(QWidget *parent, Qt::WFlags flags)
-#endif
     : QFrame(parent, flags), m_fx(0) {
   m_tablePageSet = new QStackedWidget(this);
   m_tablePageSet->addWidget(new QWidget());
@@ -950,20 +1597,21 @@ ParamViewer::ParamViewer(QWidget *parent, Qt::WFlags flags)
   QLabel *swatchLabel           = new QLabel(tr("Swatch Viewer"), this);
 
   swatchLabel->setObjectName("TitleTxtLabel");
-  showSwatchButton->setObjectName("FxSettingsPreviewShowButton");
+  showSwatchButton->setObjectName("menuToggleButton");
   showSwatchButton->setFixedSize(15, 15);
+  showSwatchButton->setIcon(createQIcon("menu_toggle"));
   showSwatchButton->setCheckable(true);
   showSwatchButton->setChecked(false);
   showSwatchButton->setFocusPolicy(Qt::NoFocus);
 
   QVBoxLayout *mainLayout = new QVBoxLayout(this);
-  mainLayout->setMargin(1);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
   mainLayout->setSpacing(0);
   {
     mainLayout->addWidget(m_tablePageSet, 1);
 
     QHBoxLayout *showPreviewButtonLayout = new QHBoxLayout(this);
-    showPreviewButtonLayout->setMargin(3);
+    showPreviewButtonLayout->setContentsMargins(3, 3, 3, 3);
     showPreviewButtonLayout->setSpacing(3);
     {
       showPreviewButtonLayout->addWidget(showSwatchButton, 0);
@@ -993,7 +1641,11 @@ void ParamViewer::setFx(const TFxP &currentFx, const TFxP &actualFx, int frame,
   std::string name = actualFx->getFxType();
   if (name == "macroFx") {
     TMacroFx *macroFx = dynamic_cast<TMacroFx *>(currentFx.getPointer());
-    if (macroFx) name = macroFx->getMacroFxType();
+    if (macroFx)
+      name =
+          macroFx->getMacroFxType() + "[" + macroFx->getExposedParamKey() + "]";
+  } else {
+    name += std::to_string(actualFx->getFxVersion());
   }
 
   int currentIndex = -1;
@@ -1016,9 +1668,12 @@ void ParamViewer::setFx(const TFxP &currentFx, const TFxP &actualFx, int frame,
 
   if (m_fx != currentFx) {
     getCurrentPageSet()->setFx(currentFx, actualFx, frame);
-    QSize pageViewerPreferedSize =
-        getCurrentPageSet()->getPreferedSize() + QSize(2, 20);
-    emit preferedSizeChanged(pageViewerPreferedSize);
+    if (m_actualFx != actualFx) {
+      m_actualFx = actualFx;
+      QSize pageViewerPreferredSize =
+          getCurrentPageSet()->getPreferredSize() + QSize(2, 50);
+      emit preferredSizeChanged(pageViewerPreferredSize);
+    }
   }
 }
 
@@ -1066,8 +1721,27 @@ void ParamViewer::setPointValue(int index, const TPointD &p) {
 
 //-----------------------------------------------------------------------------
 
+int ParamViewer::getCurrentPageIndex() const {
+  ParamsPageSet* pageSet = getCurrentPageSet();
+  return pageSet ? pageSet->getCurrentPageIndex() : -1;
+}
+
+void ParamViewer::setCurrentPageIndex(int index) {
+  ParamsPageSet* pageSet = getCurrentPageSet();
+  if (pageSet) pageSet->setCurrentPageIndex(index);
+}
+
+//-----------------------------------------------------------------------------
+
 ParamsPageSet *ParamViewer::getCurrentPageSet() const {
   return dynamic_cast<ParamsPageSet *>(m_tablePageSet->currentWidget());
+}
+
+//-----------------------------------------------------------------------------
+// show warning if the current Fx does not support float / linear rendering
+void ParamViewer::updateWarnings(const TFxP &currentFx, bool isFloat) {
+  if (getCurrentPageSet())
+    getCurrentPageSet()->updateWarnings(currentFx, isFloat);
 }
 
 //=============================================================================
@@ -1086,7 +1760,8 @@ FxSettings::FxSettings(QWidget *parent, const TPixel32 &checkCol1,
     , m_checkCol1(checkCol1)
     , m_checkCol2(checkCol2)
     , m_isCameraModeView(false)
-    , m_container_height(177) {
+    , m_container_height(184)
+    , m_container_width(390) {
   // param viewer
   m_paramViewer = new ParamViewer(this);
   // swatch
@@ -1103,7 +1778,7 @@ FxSettings::FxSettings(QWidget *parent, const TPixel32 &checkCol1,
   addWidget(m_paramViewer);
 
   QVBoxLayout *swatchLayout = new QVBoxLayout(swatchContainer);
-  swatchLayout->setMargin(0);
+  swatchLayout->setContentsMargins(0, 0, 0, 0);
   swatchLayout->setSpacing(0);
   {
     swatchLayout->addWidget(m_viewer, 0, Qt::AlignHCenter);
@@ -1122,12 +1797,12 @@ FxSettings::FxSettings(QWidget *parent, const TPixel32 &checkCol1,
   //---signal-slot connections
   bool ret = true;
   ret      = ret && connect(m_paramViewer, SIGNAL(currentFxParamChanged()),
-                       SLOT(updateViewer()));
-  ret = ret &&
+                            SLOT(updateViewer()));
+  ret      = ret &&
         connect(m_viewer, SIGNAL(pointPositionChanged(int, const TPointD &)),
                 SLOT(onPointChanged(int, const TPointD &)));
-  ret = ret && connect(m_paramViewer, SIGNAL(preferedSizeChanged(QSize)), this,
-                       SLOT(onPreferedSizeChanged(QSize)));
+  ret = ret && connect(m_paramViewer, SIGNAL(preferredSizeChanged(QSize)), this,
+                       SLOT(onPreferredSizeChanged(QSize)));
   ret = ret && connect(m_paramViewer, SIGNAL(showSwatchButtonToggled(bool)),
                        this, SLOT(onShowSwatchButtonToggled(bool)));
   assert(ret);
@@ -1191,10 +1866,9 @@ void FxSettings::setObjectHandle(TObjectHandle *objectHandle) {
 void FxSettings::createToolBar() {
   m_toolBar = new QToolBar(this);
   m_toolBar->setMovable(false);
-  m_toolBar->setFixedHeight(23);
-  m_toolBar->setIconSize(QSize(17, 17));
+  m_toolBar->setFixedHeight(24);
+  m_toolBar->setIconSize(QSize(20, 20));
   m_toolBar->setObjectName("MediumPaddingToolBar");
-  // m_toolBar->setIconSize(QSize(23, 21));
   // m_toolBar->setSizePolicy(QSizePolicy::MinimumExpanding,
   // QSizePolicy::MinimumExpanding);
 
@@ -1202,13 +1876,13 @@ void FxSettings::createToolBar() {
   QActionGroup *viewModeActGroup = new QActionGroup(m_toolBar);
   viewModeActGroup->setExclusive(false);
   // camera
-  QIcon camera       = createQIconOnOff("viewcamera");
+  QIcon camera       = createQIcon("camera");
   QAction *cameraAct = new QAction(camera, tr("&Camera Preview"), m_toolBar);
   cameraAct->setCheckable(true);
   viewModeActGroup->addAction(cameraAct);
   m_toolBar->addAction(cameraAct);
   // preview
-  QIcon preview       = createQIconOnOff("preview");
+  QIcon preview       = createQIcon("preview");
   QAction *previewAct = new QAction(preview, tr("&Preview"), m_toolBar);
   previewAct->setCheckable(true);
   viewModeActGroup->addAction(previewAct);
@@ -1221,7 +1895,7 @@ void FxSettings::createToolBar() {
   QActionGroup *viewModeGroup = new QActionGroup(m_toolBar);
   viewModeGroup->setExclusive(true);
 
-  QAction *whiteBg = new QAction(createQIconOnOff("preview_white"),
+  QAction *whiteBg = new QAction(createQIcon("preview_white"),
                                  tr("&White Background"), m_toolBar);
   whiteBg->setCheckable(true);
   whiteBg->setChecked(true);
@@ -1229,14 +1903,14 @@ void FxSettings::createToolBar() {
   connect(whiteBg, SIGNAL(triggered()), this, SLOT(setWhiteBg()));
   m_toolBar->addAction(whiteBg);
 
-  QAction *blackBg = new QAction(createQIconOnOff("preview_black"),
+  QAction *blackBg = new QAction(createQIcon("preview_black"),
                                  tr("&Black Background"), m_toolBar);
   blackBg->setCheckable(true);
   viewModeGroup->addAction(blackBg);
   connect(blackBg, SIGNAL(triggered()), this, SLOT(setBlackBg()));
   m_toolBar->addAction(blackBg);
 
-  m_checkboardBg = new QAction(createQIconOnOff("preview_checkboard"),
+  m_checkboardBg = new QAction(createQIcon("preview_checkboard"),
                                tr("&Checkered Background"), m_toolBar);
   m_checkboardBg->setCheckable(true);
   viewModeGroup->addAction(m_checkboardBg);
@@ -1272,14 +1946,27 @@ void FxSettings::setFx(const TFxP &currentFx, const TFxP &actualFx) {
     TFxUtil::setKeyframe(currentFxWithoutCamera, m_frameHandle->getFrameIndex(),
                          actualFx, m_frameHandle->getFrameIndex());
 
-  ToonzScene *scene        = 0;
+  ToonzScene *scene = 0;
   if (m_sceneHandle) scene = m_sceneHandle->getScene();
 
-  int frameIndex                = 0;
+  // check if the current render settings are float
+  bool isFloat = false;
+  if (scene) {
+    const TRenderSettings ps =
+        scene->getProperties()->getPreviewProperties()->getRenderSettings();
+    const TRenderSettings os =
+        scene->getProperties()->getOutputProperties()->getRenderSettings();
+    isFloat = (ps.m_bpp == 128) || (os.m_bpp == 128);
+  }
+
+  int frameIndex = 0;
   if (m_frameHandle) frameIndex = m_frameHandle->getFrameIndex();
 
   m_paramViewer->setFx(currentFxWithoutCamera, actualFx, frameIndex, scene);
   m_paramViewer->setIsCameraViewMode(m_isCameraModeView);
+  // show warning if the current Fx does not support float / linear rendering
+  m_paramViewer->updateWarnings(currentFxWithoutCamera, isFloat);
+
   m_viewer->setCameraMode(m_isCameraModeView);
 
   TDimension cameraSize = TDimension(-1, -1);
@@ -1306,7 +1993,7 @@ void FxSettings::setCurrentFrame() {
 //-----------------------------------------------------------------------------
 
 void FxSettings::changeTitleBar(TFx *fx) {
-  QDialog *popup = dynamic_cast<QDialog *>(parentWidget());
+  DockWidget *popup = dynamic_cast<DockWidget *>(parentWidget());
   if (!popup) return;
 
   QString titleText(tr("Fx Settings"));
@@ -1335,7 +2022,7 @@ void FxSettings::setCurrentFx() {
   if (TZeraryColumnFx *zfx = dynamic_cast<TZeraryColumnFx *>(fx.getPointer()))
     fx = zfx->getZeraryFx();
   else
-    hasEmptyInput   = hasEmptyInputPort(fx);
+    hasEmptyInput = hasEmptyInputPort(fx);
   int frame         = m_frameHandle->getFrame();
   ToonzScene *scene = m_sceneHandle->getScene();
   actualFx          = fx;
@@ -1343,7 +2030,7 @@ void FxSettings::setCurrentFx() {
   actualFx->getAttributes()->enable(true);
   if (hasEmptyInput)
     currentFx = actualFx;
-  else {
+  else if (m_viewer->isEnabled()) {
     if (!m_isCameraModeView)
       currentFx = buildSceneFx(scene, frame, actualFx, false);
     else {
@@ -1351,7 +2038,8 @@ void FxSettings::setCurrentFx() {
           scene->getProperties()->getPreviewProperties()->getRenderSettings();
       currentFx = buildPartialSceneFx(scene, (double)frame, actualFx, 1, false);
     }
-  }
+  } else
+    currentFx = TFxP();
 
   if (currentFx) currentFx = currentFx->clone(true);
 
@@ -1510,19 +2198,30 @@ void FxSettings::onViewModeChanged(QAction *triggeredAct) {
 
 //-----------------------------------------------------------------------------
 
-void FxSettings::onPreferedSizeChanged(QSize pvBestSize) {
+void FxSettings::onPreferredSizeChanged(QSize pvBestSize) {
+  DockWidget *popup = dynamic_cast<DockWidget *>(parentWidget());
+  if (!popup || !popup->isFloating()) return;
+
   QSize popupBestSize = pvBestSize;
+
+  static int maximumHeight =
+      (QGuiApplication::primaryScreen()->geometry().height()) * 0.9;
+
+  // Set minimum size, just in case
+  popupBestSize.setHeight(
+      std::min(std::max(popupBestSize.height(), 85), maximumHeight));
+  popupBestSize.setWidth(std::max(popupBestSize.width(), 390));
+
   if (m_toolBar->isVisible()) {
-    popupBestSize += QSize(0, m_viewer->height() + m_toolBar->height());
+    popupBestSize += QSize(0, m_viewer->height() + m_toolBar->height() + 4);
+    popupBestSize.setWidth(
+        std::max(popupBestSize.width(), m_viewer->width() + 13));
   }
 
-  QDialog *popup = dynamic_cast<QDialog *>(parentWidget());
-  if (popup) {
-    QRect geom = popup->geometry();
-    geom.setSize(popupBestSize);
-    popup->setGeometry(geom);
-    popup->update();
-  }
+  QRect geom = popup->geometry();
+  geom.setSize(popupBestSize);
+  popup->setGeometry(geom);
+  popup->update();
 }
 
 //-----------------------------------------------------------------------------
@@ -1530,19 +2229,24 @@ void FxSettings::onPreferedSizeChanged(QSize pvBestSize) {
 void FxSettings::onShowSwatchButtonToggled(bool on) {
   QWidget *bottomContainer = widget(1);
 
-  if (!on)
+  if (!on) {
     m_container_height =
         bottomContainer->height() + handleWidth() /* ハンドル幅 */;
-
+    m_container_width = m_viewer->width() + 13;
+  }
   bottomContainer->setVisible(on);
 
-  QDialog *popup = dynamic_cast<QDialog *>(parentWidget());
-  if (popup) {
+  DockWidget *popup = dynamic_cast<DockWidget *>(parentWidget());
+  if (popup && popup->isFloating()) {
     QRect geom = popup->geometry();
 
     int height_change = (on) ? m_container_height : -m_container_height;
+    int width_change  = 0;
 
-    geom.setSize(geom.size() + QSize(0, height_change));
+    if (on && m_container_width > geom.width())
+      width_change = m_container_width - geom.width();
+
+    geom.setSize(geom.size() + QSize(width_change, height_change));
     popup->setGeometry(geom);
     popup->update();
   }

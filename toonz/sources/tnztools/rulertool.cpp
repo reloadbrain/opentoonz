@@ -18,6 +18,8 @@
 #include "tconst.h"
 #include "toonz/tframehandle.h"
 
+#include <algorithm>
+
 //----------------------------------------------------------------------------------------------
 
 RulerTool::RulerTool()
@@ -34,6 +36,12 @@ RulerTool::RulerTool()
 
 void RulerTool::setToolOptionsBox(RulerToolOptionsBox *toolOptionsBox) {
   m_toolOptionsBox.push_back(toolOptionsBox);
+}
+
+void RulerTool::unsetToolOptionsBox(RulerToolOptionsBox *toolOptionsBox) {
+  m_toolOptionsBox.erase(std::remove(m_toolOptionsBox.begin(),
+                                     m_toolOptionsBox.end(), toolOptionsBox),
+                         m_toolOptionsBox.end());
 }
 
 //----------------------------------------------------------------------------------------------
@@ -209,15 +217,15 @@ void RulerTool::updateToolOption() {
           if (ti) {
             TDimension size = ti->getSize();
             pix1            = TPoint(tround(0.5 * size.lx + p1.x),
-                          tround(0.5 * size.ly + p1.y));
-            pix2 = TPoint(tround(0.5 * size.lx + p2.x),
-                          tround(0.5 * size.ly + p2.y));
+                                     tround(0.5 * size.ly + p1.y));
+            pix2            = TPoint(tround(0.5 * size.lx + p2.x),
+                                     tround(0.5 * size.ly + p2.y));
           } else if (ri) {
             TDimension size = ri->getRaster()->getSize();
             pix1            = TPoint(tround(0.5 * size.lx + p1.x),
-                          tround(0.5 * size.ly + p1.y));
-            pix2 = TPoint(tround(0.5 * size.lx + p2.x),
-                          tround(0.5 * size.ly + p2.y));
+                                     tround(0.5 * size.ly + p1.y));
+            pix2            = TPoint(tround(0.5 * size.lx + p2.x),
+                                     tround(0.5 * size.ly + p2.y));
           }
           int xPix, yPix, wPix, hPix;
           TPointD dpi = sl->getDpi(getCurrentFid());
@@ -258,7 +266,7 @@ void RulerTool::updateToolOption() {
 
 //----------------------------------------------------------------------------------------------
 /*! 現在のマウス位置がRulerに十分近ければTrueを返す
-*/
+ */
 bool RulerTool::isNearRuler() {
   double a, b, c;
 
@@ -301,7 +309,7 @@ TPointD RulerTool::getHVCoordinatedPos(TPointD p, TPointD centerPos) {
     outPoint.y = p.y;
   } else if (degree < -22.5) /*--右斜め下--*/
   {
-    if (abs(vec.x) > abs(vec.y))
+    if (std::abs(vec.x) > std::abs(vec.y))
       outPoint = centerPos + TPointD(-vec.y, vec.y);
     else
       outPoint = centerPos + TPointD(vec.x, -vec.x);
@@ -311,7 +319,7 @@ TPointD RulerTool::getHVCoordinatedPos(TPointD p, TPointD centerPos) {
     outPoint.y = centerPos.y;
   } else if (degree < 67.5) /*--右斜め上--*/
   {
-    if (abs(vec.x) > abs(vec.y))
+    if (std::abs(vec.x) > std::abs(vec.y))
       outPoint = centerPos + TPointD(vec.y, vec.y);
     else
       outPoint = centerPos + TPointD(vec.x, vec.x);

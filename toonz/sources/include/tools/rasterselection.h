@@ -55,8 +55,12 @@ class DVAPI RasterSelection final : public TSelection {
   bool m_isPastedSelection;
   bool m_noAntialiasing;
 
+  bool m_createdFrame;
+  bool m_createdLevel;
+  bool m_renumberedLevel;
+
 private:
-  void pasteSelection(const RasterImageData *data);
+  bool pasteSelection(const RasterImageData *data);
 
 public:
   RasterSelection();
@@ -101,6 +105,10 @@ public:
 
   bool isPastedSelection() const { return m_isPastedSelection; }
 
+  bool wasFrameCreated() const { return m_createdFrame; }
+  bool wasLevelCreated() const { return m_createdLevel; }
+  bool wasLevelRenumbered() const { return m_renumberedLevel; }
+
   /*! Returns strokes bounding box.*/
   TRectD getStrokesBound(std::vector<TStroke> strokes) const;
   /*! Returns m_strokes bounding box in world coordinates.
@@ -143,6 +151,8 @@ Can be different from getSelectionBound() after a free deform transformation. */
   void pasteSelection();
 
   bool isTransformed();
+
+  bool isEditable();
 };
 
 #endif  // RASTER_SELECTION_H

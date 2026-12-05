@@ -1,5 +1,6 @@
 
 
+#include "edittool.h"
 #include "tools/tool.h"
 #include "tools/cursors.h"
 #include "tproperty.h"
@@ -26,6 +27,8 @@
 #include "toonz/tstageobjectcmd.h"
 
 #include "edittoolgadgets.h"
+
+#include <algorithm>
 
 // For Qt translation support
 #include <QCoreApplication>
@@ -69,6 +72,9 @@ namespace {
 
 using EditToolGadgets::DragTool;
 
+// Keep fixed-size labels visible until the handle drops below 5%.
+constexpr double MinTextVisibilityScale = 0.05;
+
 //=============================================================================
 // DragCenterTool
 //-----------------------------------------------------------------------------
@@ -105,14 +111,16 @@ public:
     m_affine.a13 = m_affine.a23 = 0;
   }
 
-  void leftButtonDrag(const TPointD &pos, const TMouseEvent &) override {
+  void leftButtonDrag(const TPointD &pos, const TMouseEvent &e) override {
     if (m_lockCenterX && m_lockCenterY) return;
     double factor = 1.0 / Stage::inch;
+    // precise control with pressing Alt key
+    if (e.isAltPressed()) factor *= 0.1;
     TPointD delta = pos - m_firstPos;
     if (m_lockCenterX)
       delta = TPointD(0.0, delta.y);
     else if (m_lockCenterY)
-      delta  = TPointD(delta.x, 0.0);
+      delta = TPointD(delta.x, 0.0);
     m_center = m_oldCenter + (m_affine * delta) * factor;
     TTool::getApplication()
         ->getCurrentTool()
@@ -121,7 +129,11 @@ public:
         ->setCenter(m_objId, m_frame, m_center);
   }
   void leftButtonUp(const TPointD &pos, const TMouseEvent &) override {
-    if ((m_lockCenterX && m_lockCenterY) || m_firstPos == pos) return;
+    if (m_firstPos == pos) return;
+    leftButtonUp();
+  }
+  void leftButtonUp() override {
+    if (m_lockCenterX && m_lockCenterY) return;
     UndoStageObjectCenterMove *undo =
         new UndoStageObjectCenterMove(m_objId, m_frame, m_oldCenter, m_center);
     TTool::Application *app = TTool::getApplication();
@@ -227,7 +239,11 @@ public:
   }
 
   void leftButtonUp(const TPointD &pos, const TMouseEvent &) override {
-    if (!m_isStarted || m_firstPos == pos)
+    if (m_firstPos == pos) return;
+    leftButtonUp();
+  }
+  void leftButtonUp() override {
+    if (!m_isStarted)
       return;
     else
       m_isStarted = false;
@@ -276,6 +292,8 @@ public:
         delta.x = 0;
     }
     double factor = 1.0 / Stage::inch;
+    // precise control with pressing Alt key
+    if (e.isAltPressed()) factor *= 0.1;
     setValues(getOldValue(0) + delta.x * factor,
               getOldValue(1) + delta.y * factor);
   }
@@ -389,7 +407,7 @@ public:
     m_center   = getCenter();
     start();
   }
-  void leftButtonDrag(const TPointD &pos, const TMouseEvent &) override {
+  void leftButtonDrag(const TPointD &pos, const TMouseEvent &e) override {
     if (m_lockRotation) return;
     TPointD a = m_lastPos - m_center;
     TPointD b = pos - m_center;
@@ -408,6 +426,8 @@ a = m_viewer->mouseToTool(gc) - m_curCenter;
     if (a2 < eps || b2 < eps) return;
 
     double dang = asin(cross(a, b) / sqrt(a2 * b2)) * M_180_PI;
+    // precise control with pressing Alt key
+    if (e.isAltPressed()) dang *= 0.1;
     setValue(getValue(0) + dang);
   }
 };
@@ -441,6 +461,8 @@ public:
     // TPointD a = m_firstPos - m_center;
     double r1 = norm(pos - m_center);
     if (r1 < 0.0001) return;
+    // precise control with pressing Alt key
+    if (e.isAltPressed()) r1 = m_r0 + (r1 - m_r0) * 0.1;
     setValue(getOldValue(0) * r1 / m_r0);
   }
 };
@@ -480,10 +502,10 @@ public:
     const double eps = 1e-8;
     if (norm2(a) < eps || norm2(b) < eps) return;
 
-    double fx            = b.x / a.x;
-    if (fabs(fx) > 1) fx = tsign(fx) * sqrt(abs(fx));
-    double fy            = b.y / a.y;
-    if (fabs(fy) > 1) fy = tsign(fy) * sqrt(abs(fy));
+    double fx = b.x / a.x;
+    if (fabs(fx) > 1) fx = tsign(fx) * sqrt(std::abs(fx));
+    double fy = b.y / a.y;
+    if (fabs(fy) > 1) fy = tsign(fy) * sqrt(std::abs(fy));
 
     int constraint = m_constraint;
     if (constraint == ScaleConstraints::None && e.isShiftPressed())
@@ -503,11 +525,15 @@ public:
       fy = byax / bxay;
     }
     if (fabs(fx) > eps && fabs(fy) > eps) {
-      double oldv0                   = getOldValue(0);
-      double oldv1                   = getOldValue(1);
+      double oldv0 = getOldValue(0);
+      double oldv1 = getOldValue(1);
       if (fabs(oldv0) < 0.001) oldv0 = 0.001;
       if (fabs(oldv1) < 0.001) oldv1 = 0.001;
-
+      // precise control with pressing Alt key
+      if (e.isAltPressed()) {
+        fx = 1.0 + (fx - 1.0) * 0.1;
+        fy = 1.0 + (fy - 1.0) * 0.1;
+      }
       double valueX = oldv0 * fx;
       double valueY = oldv1 * fy;
       if (m_lockScaleH)
@@ -560,6 +586,11 @@ public:
       else
         fx = 0;
     }
+    // precise control with pressing Alt key
+    if (e.isAltPressed()) {
+      fx *= 0.1;
+      fy *= 0.1;
+    }
     setValues(getOldValue(0) + 0.01 * fx, getOldValue(1) + 0.01 * fy);
   }
 };
@@ -570,11 +601,11 @@ public:
 
 class DragZTool final : public DragChannelTool {
   TPointD m_lastPos;
-  TTool::Viewer *m_viewer;
+  TToolViewer *m_viewer;
   double m_dz;
 
 public:
-  DragZTool(TTool::Viewer *viewer, bool globalKeyframesEnabled)
+  DragZTool(TToolViewer *viewer, bool globalKeyframesEnabled)
       : DragChannelTool(TStageObject::T_Z, globalKeyframesEnabled)
       , m_viewer(viewer) {}
 
@@ -586,6 +617,8 @@ public:
   }
   void leftButtonDrag(const TPointD &pos, const TMouseEvent &e) override {
     double dz = m_viewer->projectToZ(e.m_pos - m_lastPos);
+    // precise control with pressing Alt key
+    if (e.isAltPressed()) dz *= 0.1;
     m_lastPos = e.m_pos;
     if (dz != 0.0) {
       m_dz += dz;
@@ -594,131 +627,19 @@ public:
   }
 };
 
+bool hasVisibleChildColumn(const TStageObject *obj, const TXsheet *xsh) {
+  if (!(obj->getId().isColumn())) return false;  // just in case
+  TXshColumn *column = xsh->getColumn(obj->getId().getIndex());
+  if (!column) return false;
+  if (column->isCamstandVisible()) return true;
+  for (const auto child : obj->getChildren()) {
+    if (hasVisibleChildColumn(child, xsh)) return true;
+  }
+  return false;
+}
+
 //=============================================================================
 }  // namespace
-//-----------------------------------------------------------------------------
-
-//=============================================================================
-// EditTool
-//-----------------------------------------------------------------------------
-
-class EditTool final : public TTool {
-  Q_DECLARE_TR_FUNCTIONS(EditTool)
-
-  DragTool *m_dragTool;
-
-  bool m_firstTime;
-
-  enum {
-    None        = -1,
-    Translation = 1,
-    Rotation,
-    Scale,
-    ScaleX,
-    ScaleY,
-    ScaleXY,
-    Center,
-    ZTranslation,
-    Shear,
-  };
-
-  // DragInfo m_dragInfo;
-
-  TPointD m_lastPos;
-  TPointD m_curPos;
-  TPointD m_firstPos;
-  TPointD m_curCenter;
-
-  bool m_active;
-  bool m_keyFrameAdded;
-  int m_what;
-  int m_highlightedDevice;
-
-  double m_oldValues[2];
-
-  double m_currentScaleFactor;
-  FxGadgetController *m_fxGadgetController;
-
-  TEnumProperty m_scaleConstraint;
-  TEnumProperty m_autoSelect;
-  TBoolProperty m_globalKeyframes;
-
-  TBoolProperty m_lockCenterX;
-  TBoolProperty m_lockCenterY;
-  TBoolProperty m_lockPositionX;
-  TBoolProperty m_lockPositionY;
-  TBoolProperty m_lockRotation;
-  TBoolProperty m_lockShearH;
-  TBoolProperty m_lockShearV;
-  TBoolProperty m_lockScaleH;
-  TBoolProperty m_lockScaleV;
-  TBoolProperty m_lockGlobalScale;
-
-  TBoolProperty m_showEWNSposition;
-  TBoolProperty m_showZposition;
-  TBoolProperty m_showSOposition;
-  TBoolProperty m_showRotation;
-  TBoolProperty m_showGlobalScale;
-  TBoolProperty m_showHVscale;
-  TBoolProperty m_showShear;
-  TBoolProperty m_showCenterPosition;
-
-  TEnumProperty m_activeAxis;
-
-  TPropertyGroup m_prop;
-
-  void drawMainHandle();
-  void onEditAllLeftButtonDown(TPointD &pos, const TMouseEvent &e);
-
-public:
-  EditTool();
-  ~EditTool();
-
-  ToolType getToolType() const override { return TTool::ColumnTool; }
-
-  bool doesApply() const;  // ritorna vero se posso deformare l'oggetto corrente
-  void saveOldValues();
-
-  const TStroke *getSpline() const;
-
-  void rotate();
-  void move();
-  void moveCenter();
-  void scale();
-  void isoScale();
-  void squeeze();
-  void shear(const TPointD &pos, bool single);
-
-  void updateTranslation() override;
-
-  void leftButtonDown(const TPointD &pos, const TMouseEvent &) override;
-  void leftButtonDrag(const TPointD &pos, const TMouseEvent &) override;
-  void leftButtonUp(const TPointD &pos, const TMouseEvent &) override;
-
-  void mouseMove(const TPointD &, const TMouseEvent &e) override;
-
-  void draw() override;
-
-  void transform(const TAffine &aff);
-
-  void onActivate() override;
-  void onDeactivate() override;
-  bool onPropertyChanged(std::string propertyName) override;
-
-  void computeBBox();
-
-  int getCursorId() const override;
-
-  TPropertyGroup *getProperties(int targetType) override { return &m_prop; }
-
-  void updateMatrix() override {
-    setMatrix(
-        getCurrentObjectParentMatrix2());  // getCurrentObjectParentMatrix());
-  }
-
-  void drawText(const TPointD &p, double unit, std::string text);
-};
-
 //-----------------------------------------------------------------------------
 
 EditTool::EditTool()
@@ -732,17 +653,17 @@ EditTool::EditTool()
     , m_scaleConstraint("Scale Constraint:")  // W_ToolOptions_ScaleConstraint
     , m_autoSelect("Auto Select Column")      // W_ToolOptions_AutoSelect
     , m_globalKeyframes("Global Key", false)  // W_ToolsOptions_GlobalKeyframes
-    , m_lockCenterX("Lock Center E/W", false)
-    , m_lockCenterY("Lock Center N/S", false)
-    , m_lockPositionX("Lock Position E/W", false)
-    , m_lockPositionY("Lock Position N/S", false)
+    , m_lockCenterX("Lock Center X", false)
+    , m_lockCenterY("Lock Center Y", false)
+    , m_lockPositionX("Lock Position X", false)
+    , m_lockPositionY("Lock Position Y", false)
     , m_lockRotation("Lock Rotation", false)
     , m_lockShearH("Lock Shear H", false)
     , m_lockShearV("Lock Shear V", false)
     , m_lockScaleH("Lock Scale H", false)
     , m_lockScaleV("Lock Scale V", false)
     , m_lockGlobalScale("Lock Global Scale", false)
-    , m_showEWNSposition("E/W and N/S Positions", true)
+    , m_showEWNSposition("X and Y Positions", true)
     , m_showZposition("Z Position", true)
     , m_showSOposition("SO", true)
     , m_showRotation("Rotation", true)
@@ -752,7 +673,8 @@ EditTool::EditTool()
     , m_showCenterPosition("Center Position", true)
     , m_dragTool(0)
     , m_firstTime(true)
-    , m_activeAxis("Active Axis") {
+    , m_activeAxis("Active Axis")
+    , m_isAltPressed(false) {
   bind(TTool::AllTargets);
   m_prop.bind(m_scaleConstraint);
   m_prop.bind(m_autoSelect);
@@ -824,17 +746,17 @@ void EditTool::updateTranslation() {
   m_autoSelect.setItemUIName(L"Pegbar", tr("Pegbar"));
 
   m_globalKeyframes.setQStringName(tr("Global Key"));
-  m_lockCenterX.setQStringName(tr("Lock Center E/W"));
-  m_lockCenterY.setQStringName(tr("Lock Center N/S"));
-  m_lockPositionX.setQStringName(tr("Lock Position E/W"));
-  m_lockPositionY.setQStringName(tr("Lock Position N/S"));
+  m_lockCenterX.setQStringName(tr("Lock Center X"));
+  m_lockCenterY.setQStringName(tr("Lock Center Y"));
+  m_lockPositionX.setQStringName(tr("Lock Position X"));
+  m_lockPositionY.setQStringName(tr("Lock Position Y"));
   m_lockRotation.setQStringName(tr("Lock Rotation"));
   m_lockShearH.setQStringName(tr("Lock Shear H"));
   m_lockShearV.setQStringName(tr("Lock Shear V"));
   m_lockScaleH.setQStringName(tr("Lock Scale H"));
   m_lockScaleV.setQStringName(tr("Lock Scale V"));
   m_lockGlobalScale.setQStringName(tr("Lock Global Scale"));
-  m_showEWNSposition.setQStringName(tr("E/W and N/S Positions"));
+  m_showEWNSposition.setQStringName(tr("X and Y Positions"));
   m_showZposition.setQStringName(tr("Z Position"));
   m_showSOposition.setQStringName(tr("SO"));
   m_showRotation.setQStringName(tr("Rotation"));
@@ -868,6 +790,16 @@ bool EditTool::doesApply() const {
 
 //-----------------------------------------------------------------------------
 
+bool EditTool::transformEnabled() const {
+  // check if the column transformation is enabled
+  TXsheet *xsh = getXsheet();
+  TStageObjectId objId(getObjectId());
+  TStageObject *pegbar = xsh->getStageObject(objId);
+  return (!objId.isColumn() || hasVisibleChildColumn(pegbar, xsh));
+}
+
+//-----------------------------------------------------------------------------
+
 const TStroke *EditTool::getSpline() const {
   TTool::Application *app    = TTool::getApplication();
   TXsheet *xsh               = app->getCurrentXsheet()->getXsheet();
@@ -893,9 +825,8 @@ void EditTool::mouseMove(const TPointD &, const TMouseEvent &e) {
     selectedDevice = m_what;
     if (m_what == Translation && e.isCtrlPressed())
       selectedDevice = ZTranslation;
-    else if (
-        m_what == ZTranslation &&
-        !e.isCtrlPressed()) /*--ここには、一度Z移動をした後に入る可能性がある--*/
+    else if (m_what == ZTranslation &&
+             !e.isCtrlPressed()) /*-- Here, it may enter after a Z movement --*/
       selectedDevice = Translation;
     else if (m_what == Scale && e.isCtrlPressed())
       selectedDevice = ScaleXY;
@@ -907,6 +838,9 @@ void EditTool::mouseMove(const TPointD &, const TMouseEvent &e) {
     m_fxGadgetController->selectById(selectedDevice);
     invalidate();
   }
+
+  // for adding decoration to the cursor while pressing Alt key
+  m_isAltPressed = e.isAltPressed();
 }
 
 //-----------------------------------------------------------------------------
@@ -918,7 +852,7 @@ TPoint lastScreenPos;
 
 void EditTool::leftButtonDown(const TPointD &ppos, const TMouseEvent &e) {
   TPointD pos = ppos;
-  /*-- Soundカラムの場合は何もしない --*/
+  /*-- Do nothing for Sound column --*/
   if (!doesApply()) return;
 
   if (m_activeAxis.getValue() == L"Position")
@@ -946,7 +880,7 @@ void EditTool::leftButtonDown(const TPointD &ppos, const TMouseEvent &e) {
     m_dragTool = m_fxGadgetController->createDragTool(m_highlightedDevice);
   }
 
-  if (!m_dragTool) {
+  if (!m_dragTool && transformEnabled()) {
     switch (m_what) {
     case Center:
       m_dragTool = new DragCenterTool(m_lockCenterX.getValue(),
@@ -1004,9 +938,8 @@ void EditTool::onEditAllLeftButtonDown(TPointD &pos, const TMouseEvent &e) {
   m_what             = selectedDevice >= 0 ? selectedDevice : Translation;
 
   if (selectedDevice < 0 && m_autoSelect.getValue() != L"None") {
-    pos = getMatrix() * pos;
-    int columnIndex =
-        getViewer()->posToColumnIndex(e.m_pos, 5 * getPixelSize(), false);
+    pos             = getMatrix() * pos;
+    int columnIndex = getViewer()->posToColumnIndex(e.m_pos, 5.0, false);
     if (columnIndex >= 0) {
       TStageObjectId id      = TStageObjectId::ColumnId(columnIndex);
       int currentColumnIndex = getColumnIndex();
@@ -1069,6 +1002,48 @@ void EditTool::leftButtonUp(const TPointD &pos, const TMouseEvent &e) {
     TTool::getApplication()->getCurrentObject()->notifyObjectIdChanged(false);
   }
   m_keyFrameAdded = false;
+}
+
+//-----------------------------------------------------------------------------
+
+bool EditTool::keyDown(QKeyEvent *event) {
+  if (!event || !doesApply() || m_dragTool || getSpline() ||
+      (m_activeAxis.getValue() != L"Position" &&
+       m_activeAxis.getValue() != L"All"))
+    return false;
+
+  TPointD delta;
+  switch (event->key()) {
+  case Qt::Key_Up:
+    delta.y = 1.0;
+    break;
+  case Qt::Key_Down:
+    delta.y = -1.0;
+    break;
+  case Qt::Key_Left:
+    delta.x = -1.0;
+    break;
+  case Qt::Key_Right:
+    delta.x = 1.0;
+    break;
+  default:
+    return false;
+  }
+
+  if (event->modifiers() & Qt::ShiftModifier) delta *= 10.0;
+
+  TMouseEvent mouseEvent;
+  DragPositionTool dragTool(m_lockPositionX.getValue(),
+                            m_lockPositionY.getValue(),
+                            m_globalKeyframes.getValue());
+  TUndoManager::manager()->beginBlock();
+  dragTool.leftButtonDown(TPointD(), mouseEvent);
+  dragTool.leftButtonDrag(delta, mouseEvent);
+  dragTool.leftButtonUp();
+  TUndoManager::manager()->endBlock();
+  TTool::getApplication()->getCurrentObject()->notifyObjectIdChanged(false);
+  invalidate();
+  return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -1148,7 +1123,7 @@ void drawCameraIcon() {
 }
 
 void drawZArrow() {
-  /*--矢印--*/
+  /*-- Arrow --*/
   glBegin(GL_LINE_LOOP);
   glVertex2i(0, 3);
   glVertex2i(2, 2);
@@ -1161,7 +1136,7 @@ void drawZArrow() {
   glVertex2i(-1, 2);
   glVertex2i(-2, 2);
   glEnd();
-  /*--Zの文字--*/
+  /*-- Letter Z --*/
   glBegin(GL_LINE_STRIP);
   glVertex2i(3, 4);
   glVertex2i(5, 4);
@@ -1198,8 +1173,11 @@ glColor3d(0,0,0);
 //-----------------------------------------------------------------------------
 
 void EditTool::drawMainHandle() {
-  const TPixel32 normalColor(250, 127, 240);
-  const TPixel32 highlightedColor(150, 255, 140);
+  // Initialize local preference variables
+  const TPixel32 normalColor = Preferences::instance()->getAnimateToolColor();
+  const TPixel32 highlightedColor = TPixel32(150, 255, 140);
+  const double prefScale = Preferences::instance()->getAnimateToolHandleSize();
+  const bool showText    = prefScale >= MinTextVisibilityScale;
 
   // collect information
   TXsheet *xsh         = getXsheet();
@@ -1208,7 +1186,7 @@ void EditTool::drawMainHandle() {
   TAffine parentAff    = xsh->getParentPlacement(objId, frame);
   TAffine aff          = xsh->getPlacement(objId, frame);
   TPointD center       = Stage::inch * xsh->getCenter(objId, frame);
-  int devPixRatio      = getDevPixRatio();
+  qreal devPixRatio    = getDevicePixelRatio(m_viewer->viewerWidget());
   // the gadget appears on the center of the level. orientation and dimension
   // are independent of the movement of the level
   glPushMatrix();
@@ -1218,9 +1196,11 @@ void EditTool::drawMainHandle() {
   // so in the system of ref. of the gadget the center is always in the origin
   center = TPointD();
 
-  double unit = sqrt(tglGetPixelSize2());
-  unit *= devPixRatio;
-  bool dragging = m_dragTool != 0;
+  // Keep text at a DPI-aware screen size while the handle scales.
+  const double textUnit  = sqrt(tglGetPixelSize2()) * devPixRatio;
+  const double unit      = textUnit * prefScale;
+  const double labelUnit = std::max(unit, textUnit);
+  bool dragging          = m_dragTool != 0;
 
   // draw center
   tglColor(m_highlightedDevice == Center ? highlightedColor : normalColor);
@@ -1230,26 +1210,28 @@ void EditTool::drawMainHandle() {
   else {
     tglDrawCircle(center, unit * 10);
     tglDrawCircle(center, unit * 8);
-    if (m_highlightedDevice == Center && !dragging)
-      drawText(center + TPointD(4 * unit, 0), unit, "Move center");
+    if (showText && m_highlightedDevice == Center && !dragging)
+      drawText(center + TPointD(4 * labelUnit, 0), textUnit, "Move center");
   }
   glPopName();
 
   // draw label (column/pegbar name; possibly camera icon)
   tglColor(normalColor);
-  glPushMatrix();
-  glTranslated(center.x + unit * 10, center.y - unit * 20, 0);
-
-  if (objId.isColumn() || objId.isPegbar()) {
+  if (showText && (objId.isColumn() || objId.isPegbar())) {
+    glPushMatrix();
+    glTranslated(center.x + labelUnit * 10, center.y - labelUnit * 20, 0);
     TStageObject *pegbar = xsh->getStageObject(objId);
     std::string name     = pegbar->getFullName();
-    glScaled(unit * 2, unit * 1.5, 1);
+    glScaled(textUnit * 2, textUnit * 1.5, 1);
     tglDrawText(TPointD(0, 0), name);
+    glPopMatrix();
   } else if (objId.isCamera()) {
+    glPushMatrix();
+    glTranslated(center.x + unit * 10, center.y - unit * 20, 0);
     glScaled(unit, unit, 1);
     drawCameraIcon();
+    glPopMatrix();
   }
-  glPopMatrix();
 
   // draw rotation handle
   const double delta = 30;
@@ -1261,8 +1243,8 @@ void EditTool::drawMainHandle() {
   else
     tglDrawDisk(p, unit * 5);
   glPopName();
-  if (m_highlightedDevice == Rotation && !dragging && !isPicking())
-    drawText(p, unit, "Rotate");
+  if (showText && m_highlightedDevice == Rotation && !dragging && !isPicking())
+    drawText(p, textUnit, "Rotate");
   tglColor(normalColor);
   tglDrawSegment(p, center);
 
@@ -1282,17 +1264,16 @@ void EditTool::drawMainHandle() {
   else
     tglDrawRect(p.x - r, p.y - r, p.x + r, p.y + r);
   glPopName();
-  TPointD scaleTooltipPos = p + unit * TPointD(-16, -16);
-  if (m_highlightedDevice == Scale && !dragging && !isPicking())
-    drawText(scaleTooltipPos, unit, "Scale");
+  TPointD scaleTooltipPos = p + labelUnit * TPointD(-16, -16);
+  if (showText && m_highlightedDevice == Scale && !dragging && !isPicking())
+    drawText(scaleTooltipPos, textUnit, "Scale");
 
   tglColor(normalColor);
   tglDrawSegment(p, center);
 
   TPointD q;
   double dd = unit * 10;
-
-  q = p + TPointD(dd, dd);
+  q         = p + TPointD(dd, dd);
   tglColor(m_highlightedDevice == ScaleXY ? highlightedColor : normalColor);
   glPushName(ScaleXY);
   hitRect =
@@ -1303,8 +1284,8 @@ void EditTool::drawMainHandle() {
   else
     tglDrawRect(q.x - r, q.y - r, q.x + r, q.y + r);
   glPopName();
-  if (m_highlightedDevice == ScaleXY && !dragging && !isPicking())
-    drawText(scaleTooltipPos, unit, "Horizontal/Vertical scale");
+  if (showText && m_highlightedDevice == ScaleXY && !dragging && !isPicking())
+    drawText(scaleTooltipPos, textUnit, "Horizontal/Vertical scale");
 
   // draw shear handle
   p = center + m_currentScaleFactor * unit * delta * TPointD(1, -1);
@@ -1328,31 +1309,25 @@ void EditTool::drawMainHandle() {
     glEnd();
   }
   glPopName();
-  if (m_highlightedDevice == Shear && !dragging)
-    drawText(p + TPointD(0, -unit * 10), unit, "Shear");
+  if (showText && m_highlightedDevice == Shear && !dragging)
+    drawText(p + TPointD(0, -labelUnit * 10), textUnit, "Shear");
   tglColor(normalColor);
   tglDrawSegment(p, center);
 
-  //
   if (objId.isCamera()) {
     if (xsh->getStageObjectTree()->getCurrentCameraId() != objId) {
       glEnable(GL_LINE_STIPPLE);
-      glColor3d(1.0, 0.0, 1.0);
+      tglColor(normalColor);
       glLineStipple(1, 0x1111);
       TRectD cameraRect = TTool::getApplication()
                               ->getCurrentScene()
                               ->getScene()
                               ->getCurrentCamera()
                               ->getStageRect();
-
-      glPushMatrix();
-      // tglMultMatrix(mat);
       tglDrawRect(cameraRect);
-      glPopMatrix();
       glDisable(GL_LINE_STIPPLE);
     }
   }
-
   glPopMatrix();
 }
 //-----------------------------------------------------------------------------
@@ -1364,11 +1339,20 @@ void EditTool::draw() {
 
   /*-- Show nothing on Level Editing mode --*/
   if (TTool::getApplication()->getCurrentFrame()->isEditingLevel()) return;
-  const TPixel32 normalColor(250, 127, 240);
-  const TPixel32 highlightedColor(150, 255, 140);
 
-  // collect information
-  TXsheet *xsh = getXsheet();
+  // if the column and its children are all hidden, only draw fx gadgets
+  if (!transformEnabled()) {
+    m_fxGadgetController->draw(isPicking());
+    return;
+  }
+
+  // GLOBAL DEFINITION OF COLORS AND SCALE FOR THIS FUNCTION
+  const TPixel32 normalColor = Preferences::instance()->getAnimateToolColor();
+  const TPixel32 highlightedColor = TPixel32(150, 255, 140);
+  const double prefScale = Preferences::instance()->getAnimateToolHandleSize();
+  const bool showText    = prefScale >= MinTextVisibilityScale;
+
+  TXsheet *xsh         = getXsheet();
   /*-- Obtain ID of the current editing stage object --*/
   TStageObjectId objId = getObjectId();
   int frame            = getFrame();
@@ -1380,17 +1364,15 @@ void EditTool::draw() {
   if (getViewer()->is3DView()) {
     glPushMatrix();
     glPushName(ZTranslation);
-
     tglColor(m_highlightedDevice == ZTranslation ? highlightedColor
                                                  : normalColor);
-
     glPushMatrix();
     double z = xsh->getZ(objId, frame);
     glTranslated(0, -1, z);
-    drawArrow(50, isPicking());
+    // Apply prefScale to the 3D arrow as well
+    drawArrow(50 * prefScale, isPicking());
     glPopName();
     glPopMatrix();
-
     glPopMatrix();
     return;
   }
@@ -1402,7 +1384,10 @@ void EditTool::draw() {
     return;
   }
 
-  double unit = getPixelSize();
+  // Keep text at a DPI-aware screen size while the handle scales.
+  const double textUnit  = getPixelSize();
+  const double unit      = textUnit * prefScale;
+  const double labelUnit = std::max(unit, textUnit);
 
   /*-- Obtain object's center position --*/
   glPushMatrix();
@@ -1417,7 +1402,7 @@ void EditTool::draw() {
     tglColor(normalColor);
     glPushMatrix();
     TStageObjectId currentCamId =
-        xsh->getStageObjectTree()->getCurrentCameraId();
+        TStageObjectId::CameraId(xsh->getCameraColumnIndex());
     TAffine camParentAff = xsh->getParentPlacement(currentCamId, frame);
     TAffine camAff       = xsh->getPlacement(currentCamId, frame);
     tglMultMatrix(camParentAff.inv() *
@@ -1425,45 +1410,35 @@ void EditTool::draw() {
     glScaled(unit * 8, unit * 8, 1);
     drawZArrow();
     glPopMatrix();
-  }
-  /*-- Rotation, Position : Draw vertical and horizontal lines --*/
-  else if (m_activeAxis.getValue() == L"Rotation" ||
-           m_activeAxis.getValue() == L"Position") {
+  } else if (m_activeAxis.getValue() == L"Rotation" ||
+             m_activeAxis.getValue() == L"Position") {
     glPushMatrix();
     tglMultMatrix(parentAff.inv() * aff * TTranslation(center));
     glScaled(unit, unit, 1);
     tglColor(normalColor);
-    glBegin(GL_LINE_STRIP);
-    glVertex2i(-800, 0);
-    glVertex2i(800, 0);
-    glEnd();
-    glBegin(GL_LINE_STRIP);
-    glVertex2i(0, -100);
-    glVertex2i(0, 100);
+    const int crossHairRadius = 100;
+    glBegin(GL_LINES);  // GL_LINE_STRIP to GL_LINES for continuous axes
+    glVertex2i(-crossHairRadius, 0);
+    glVertex2i(crossHairRadius, 0);
+    glVertex2i(0, -crossHairRadius);
+    glVertex2i(0, crossHairRadius);
     glEnd();
     glPopMatrix();
   }
-  glPushMatrix();
 
+  glPushMatrix();
   tglMultMatrix(parentAff.inv() * TTranslation(aff * center));
   center = TPointD();
 
-  bool dragging = m_dragTool != 0;
-
-  // draw center
-  tglColor(normalColor);
+  // Draw center with highlight
+  tglColor(m_highlightedDevice == Center ? highlightedColor : normalColor);
   glPushName(Center);
   {
     tglDrawCircle(center, unit * 10);
     tglDrawCircle(center, unit * 8);
-
-    /*-- Draw crossed lines in the circle. It's already translated to the center
-     * position. --*/
-    glBegin(GL_LINE_STRIP);
+    glBegin(GL_LINES);
     glVertex2d(-unit * 8, 0.0);
     glVertex2d(unit * 8, 0.0);
-    glEnd();
-    glBegin(GL_LINE_STRIP);
     glVertex2d(0.0, -unit * 8);
     glVertex2d(0.0, unit * 8);
     glEnd();
@@ -1472,24 +1447,30 @@ void EditTool::draw() {
 
   // draw label (column/pegbar name; possibly camera icon)
   tglColor(normalColor);
-  glPushMatrix();
-  glTranslated(center.x + unit * 10, center.y - unit * 20, 0);
 
   /*-- Object name --*/
   TStageObject *pegbar = xsh->getStageObject(objId);
   std::string name     = pegbar->getFullName();
-  if (objId.isColumn() || objId.isPegbar() || objId.isTable()) {
-    glScaled(unit * 2, unit * 1.5, 1);
-    tglDrawText(TPointD(0, 0), name);
-  } else if (objId.isCamera()) {
+  if (showText && (objId.isColumn() || objId.isPegbar() || objId.isTable())) {
     glPushMatrix();
-    glScaled(unit * 2, unit * 1.5, 1);
-    tglDrawText(TPointD(12, 0), name);
+    glTranslated(center.x + labelUnit * 10, center.y - labelUnit * 20, 0);
+    glScaled(textUnit * 2, textUnit * 1.5, 1);
+    tglDrawText(TPointD(0, 0), name);
     glPopMatrix();
+  } else if (objId.isCamera()) {
+    if (showText) {
+      glPushMatrix();
+      glTranslated(center.x + labelUnit * 10, center.y - labelUnit * 20, 0);
+      glScaled(textUnit * 2, textUnit * 1.5, 1);
+      tglDrawText(TPointD(12 * labelUnit / textUnit, 0), name);
+      glPopMatrix();
+    }
+    glPushMatrix();
+    glTranslated(center.x + unit * 10, center.y - unit * 20, 0);
     glScaled(unit, unit, 1);
     drawCameraIcon();
+    glPopMatrix();
   }
-  glPopMatrix();
 
   /*--- When editing non-active camera, draw its camera frame ---*/
   if (objId.isCamera()) {
@@ -1497,23 +1478,18 @@ void EditTool::draw() {
       // TODO : glLineStipple has been deprecated in the OpenGL APIs. Need to be
       // replaced. 2016/1/20 shun_iwasawa
       glEnable(GL_LINE_STIPPLE);
-      glColor3d(1.0, 0.0, 1.0);
+      tglColor(normalColor);
       glLineStipple(1, 0x1111);
       TRectD cameraRect = TTool::getApplication()
                               ->getCurrentScene()
                               ->getScene()
                               ->getCurrentCamera()
                               ->getStageRect();
-
-      glPushMatrix();
       tglDrawRect(cameraRect);
-      glPopMatrix();
       glDisable(GL_LINE_STIPPLE);
     }
   }
-
   glPopMatrix();
-
   m_fxGadgetController->draw(isPicking());
 }
 
@@ -1553,16 +1529,26 @@ m_foo.setFxHandle(getApplication()->getCurrentFx());
 
   TStageObjectId objId = getObjectId();
   if (objId == TStageObjectId::NoneId) {
-    int index              = getColumnIndex();
-    if (index == -1) objId = TStageObjectId::CameraId(0);
-    objId                  = TStageObjectId::ColumnId(index);
+    int index    = getColumnIndex();
+    TXsheet *xsh = TTool::getApplication()->getCurrentXsheet()->getXsheet();
+    if (index == -1)
+      objId = TStageObjectId::CameraId(xsh->getCameraColumnIndex());
+    else
+      objId = TStageObjectId::ColumnId(index);
   }
   TTool::getApplication()->getCurrentObject()->setObjectId(objId);
 }
 
 //=============================================================================
 
-void EditTool::onDeactivate() {}
+void EditTool::onDeactivate() {
+  if (m_dragTool) {
+    m_dragTool->leftButtonUp();
+    TUndoManager::manager()->endBlock();
+    delete m_dragTool;
+    m_dragTool = nullptr;
+  }
+}
 
 //-----------------------------------------------------------------------------
 
@@ -1621,7 +1607,7 @@ bool EditTool::onPropertyChanged(std::string propertyName) {
   else if (propertyName == m_showCenterPosition.getName())
     ShowCenterPosition = (int)m_showCenterPosition.getValue();
 
-  /*-- Active Axis の変更 --*/
+  /*-- Active Axis change --*/
   else if (propertyName == m_activeAxis.getName()) {
     std::wstring activeAxis = m_activeAxis.getValue();
     if (activeAxis == L"Position")
@@ -1644,56 +1630,116 @@ bool EditTool::onPropertyChanged(std::string propertyName) {
 //-----------------------------------------------------------------------------
 
 int EditTool::getCursorId() const {
-  /*--- FxParameter操作中のカーソル ---*/
-  if (m_highlightedDevice >= 1000) return ToolCursor::FxGadgetCursor;
-
-  /*--- カーソルをアクティブな軸に応じて選ぶ --*/
-  std::wstring activeAxis = m_activeAxis.getValue();
-  if (activeAxis == L"Position") {
-    if (m_highlightedDevice == ZTranslation)
-      return ToolCursor::MoveZCursor;
-    else if (LockPositionX && LockPositionY)
-      return ToolCursor::DisableCursor;
-    else if (LockPositionX)
-      return ToolCursor::MoveNSCursor;
-    else if (LockPositionY)
-      return ToolCursor::MoveEWCursor;
-    else
-      return ToolCursor::MoveCursor;
-  } else if (activeAxis == L"Rotation") {
-    return ToolCursor::RotCursor;
-  } else if (activeAxis == L"Scale") {
-    if (m_highlightedDevice == ScaleXY) {
-      if (LockScaleH && LockScaleV)
+  int ret;
+  // cursor for controlling the fx gadget
+  if (m_highlightedDevice >= 1000)
+    ret = ToolCursor::FxGadgetCursor;
+  else if (transformEnabled()) {
+    // switch cursors depending on the active axis
+    std::wstring activeAxis = m_activeAxis.getValue();
+    if (activeAxis == L"Position") {
+      if (m_highlightedDevice == ZTranslation)
+        ret = ToolCursor::MoveZCursor;
+      else if (LockPositionX && LockPositionY)
         return ToolCursor::DisableCursor;
-      else if (LockScaleH)
-        return ToolCursor::ScaleVCursor;
-      else if (LockScaleV)
-        return ToolCursor::ScaleHCursor;
+      else if (LockPositionX)
+        ret = ToolCursor::MoveNSCursor;
+      else if (LockPositionY)
+        ret = ToolCursor::MoveEWCursor;
       else
-        return ToolCursor::ScaleHVCursor;
+        ret = ToolCursor::MoveCursor;
+    } else if (activeAxis == L"Rotation") {
+      ret = ToolCursor::RotCursor;
+    } else if (activeAxis == L"Scale") {
+      if (m_highlightedDevice == ScaleXY) {
+        if (LockScaleH && LockScaleV)
+          return ToolCursor::DisableCursor;
+        else if (LockScaleH)
+          ret = ToolCursor::ScaleVCursor;
+        else if (LockScaleV)
+          ret = ToolCursor::ScaleHCursor;
+        else
+          ret = ToolCursor::ScaleHVCursor;
+      } else
+        ret = ToolCursor::ScaleGlobalCursor;
+    } else if (activeAxis == L"Shear") {
+      if (LockShearH && LockShearV)
+        return ToolCursor::DisableCursor;
+      else if (LockShearH)
+        ret = ToolCursor::ScaleVCursor;
+      else if (LockShearV)
+        ret = ToolCursor::ScaleHCursor;
+      else
+        ret = ToolCursor::ScaleCursor;
+    } else if (activeAxis == L"Center") {
+      if (LockCenterX && LockCenterY)
+        return ToolCursor::DisableCursor;
+      else if (LockCenterX)
+        ret = ToolCursor::MoveNSCursor;
+      else if (LockCenterY)
+        ret = ToolCursor::MoveEWCursor;
+      else
+        ret = ToolCursor::MoveCursor;
     } else
-      return ToolCursor::ScaleGlobalCursor;
-  } else if (activeAxis == L"Shear") {
-    if (LockShearH && LockShearV)
-      return ToolCursor::DisableCursor;
-    else if (LockShearH)
-      return ToolCursor::ScaleVCursor;
-    else if (LockShearV)
-      return ToolCursor::ScaleHCursor;
-    else
-      return ToolCursor::ScaleCursor;
-  } else if (activeAxis == L"Center") {
-    if (LockCenterX && LockCenterY)
-      return ToolCursor::DisableCursor;
-    else if (LockCenterX)
-      return ToolCursor::MoveNSCursor;
-    else if (LockCenterY)
-      return ToolCursor::MoveEWCursor;
-    else
-      return ToolCursor::MoveCursor;
+      ret = ToolCursor::StrokeSelectCursor;
   } else
-    return ToolCursor::StrokeSelectCursor;
+    return ToolCursor::DisableCursor;
+  // precise control with pressing Alt key
+  if (m_isAltPressed) ret = ret | ToolCursor::Ex_Precise;
+  return ret;
+}
+
+//-----------------------------------------------------------------------------
+// overriding TTool::updateEnabled()
+QString EditTool::updateEnabled(int rowIndex, int columnIndex) {
+  // toolType = TTool::ColumnTool
+  // targetType = TTool::AllTargets;
+
+  // Disable every tool during playback
+  if (m_application->getCurrentFrame()->isPlaying())
+    return (enable(false), QString());
+
+  // Disable in Level Strip
+  if (m_application->getCurrentFrame()->isEditingLevel())
+    return (
+        enable(false),
+        QObject::tr("The current tool cannot be used in Level Strip mode."));
+
+  // if an object other than column is selected, then enable the tool
+  // regardless of the current column state
+  TStageObjectId objId = m_application->getCurrentObject()->getObjectId();
+  if (!objId.isColumn()) return (enable(true), QString());
+
+  // Retrieve vars and view modes
+  TXsheet *xsh = m_application->getCurrentXsheet()->getXsheet();
+  // if a column object is selected, switch the inspected column to it
+  TXshColumn *column = xsh->getColumn(objId.getIndex());
+
+  // disable if the column is empty
+  if (!column || column->isEmpty()) return (enable(false), QString());
+
+  if (column->getSoundColumn())
+    return (enable(false),
+            QObject::tr("It is not possible to edit the audio column."));
+
+  else if (column->getSoundTextColumn())
+    return (enable(false),
+            QObject::tr(
+                "Note columns can only be edited in the xsheet or timeline."));
+
+  // Enable to control Fx gadgets even on the locked or hidden columns
+  if (m_fxGadgetController && m_fxGadgetController->hasGadget())
+    return (enable(true), QString());
+
+  // Check against unplaced columns
+  if (column->isLocked())
+    return (enable(false), QObject::tr("The current column is locked."));
+
+  // check if the current column and all of its child columns are hidden
+  if (!hasVisibleChildColumn(xsh->getStageObject(objId), xsh))
+    return (enable(false), QObject::tr("The current column is hidden."));
+
+  return (enable(true), QString());
 }
 
 //=============================================================================

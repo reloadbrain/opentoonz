@@ -1,4 +1,4 @@
-﻿set(VERSION 1.2)
+set(VERSION 1.8)
 
 set(MOC_HEADERS
     addfilmstripframespopup.h
@@ -6,84 +6,68 @@ set(MOC_HEADERS
     adjustthicknesspopup.h
     antialiaspopup.h
     audiorecordingpopup.h
+    autoinputcellnumberpopup.h
     batches.h
     batchserversviewer.h
     binarizepopup.h
+    fillholespopup.h
+    boardsettingspopup.h
     brightnessandcontrastpopup.h
     cachefxcommand.h
     camerasettingspopup.h
     canvassizepopup.h
-    castselection.h
     castviewer.h
-    celldata.h
-    cellkeyframedata.h
-    cellkeyframeselection.h
-    cellselection.h
-	../include/cellposition.h
     cleanuppaletteviewer.h
     cleanuppopup.h
     cleanuppreview.h
     cleanupsettingsmodel.h
+    cleanupsettingspane.h
     cleanupsettingspopup.h
     cleanupswatch.h
+    colormodelbehaviorpopup.h
     colormodelviewer.h
-    columncommand.h
-    columnselection.h
+    comboviewerpane.h
     commandbar.h
     commandbarpopup.h
     convertpopup.h
-    curveio.h
-    drawingdata.h
+    crashhandler.h
     duplicatepopup.h
     dvdirtreeview.h
     dvitemview.h
     dvwidgets.h
-    exportlevelcommand.h
     exportlevelpopup.h
-    exportscenepopup.h
+    exportalllevelspopup.h
     exportpanel.h
+    exportscenepopup.h
     filebrowser.h
     filebrowsermodel.h
     filebrowserpopup.h
-    filedata.h
     fileinfopopup.h
-    fileselection.h
     filmstrip.h
-    filmstripcommand.h
-    filmstripselection.h
     flipbook.h
-    floatingpanelcommand.h
     formatsettingspopups.h
     frameheadgadget.h
     fxparameditorpopup.h
     histogrampopup.h
-    history.h
+    historypane.h
     imageviewer.h
-    insertfxpopup.h
-    iocommand.h
-    keyframedata.h
-    keyframeselection.h
-    keyframemover.h
     layerfooterpanel.h
     layerheaderpanel.h
     levelcreatepopup.h
     levelsettingspopup.h
     linesfadepopup.h
-    linetestcapturepane.h
-    linetestpane.h
-    linetestviewer.h
     lipsyncpopup.h
+    autolipsyncpopup.h
     loadfolderpopup.h
+    locatorpopup.h
     magpiefileimportpopup.h
     mainwindow.h
     matchline.h
     menubar.h
     menubarpopup.h
-    menubarcommandids.h
     meshifypopup.h
     messagepanel.h
-    moviegenerator.h
-	../include/orientation.h
+    ocaio.h
     onionskinmaskgui.h
     outputsettingspopup.h
     overwritepopup.h
@@ -94,79 +78,144 @@ set(MOC_HEADERS
     previewfxmanager.h
     projectpopup.h
     psdsettingspopup.h
+    reframepopup.h
     renumberpopup.h
     reslist.h
     ruler.h
-	../include/saveloadqsettings.h
     savepresetpopup.h
-    scanlist.h
     scanpopup.h
+    scenebrowser.h
     scenesettingspopup.h
     sceneviewer.h
     sceneviewercontextmenu.h
-    sceneviewerevents.h
     scriptconsolepanel.h
-    selectionutils.h
+    brushpresetpanel.h
+    toolpropertiespanel.h
+    separatecolorspopup.h
+    separatecolorsswatch.h
     shortcutpopup.h
     soundtrackexport.h
     startuppopup.h
-    subcameramanager.h
-    subscenecommand.h
+    styleshortcutswitchablepanel.h
     svncleanupdialog.h
     svncommitdialog.h
     svndeletedialog.h
     svnlockdialog.h
     svnlockframerangedialog.h
+    svnpurgedialog.h
     svnrevertdialog.h
     svnupdateandlockdialog.h
     svnupdatedialog.h
-    svnpurgedialog.h
     tapp.h
-    kis_tablet_support_win8.h
     tasksviewer.h
     testpanel.h
-    tfarmstuff.h
     timestretchpopup.h
     toolbar.h
     tpanels.h
     trackerpopup.h
+    alignmentpane.h
+    vectorguideddrawingpane.h
     vectorizerpopup.h
     vectorizerswatch.h
     versioncontrol.h
-    versioncontrolgui.h
+    versioncontrolxmlwriter.h
     versioncontroltimeline.h
-    versioncontrolxmlreader.h
     versioncontrolwidget.h
-    viewerdraw.h
     viewerpane.h
-    viewerpopup.h
-    xshcellmover.h
     xshcellviewer.h
     xshcolumnviewer.h
-    xsheetdragtool.h
     xsheetviewer.h
     xshnoteviewer.h
     xshrowviewer.h
     xshtoolbar.h
-    comboviewerpane.h
-    historypane.h
-    cleanupsettingspane.h
-    penciltestpopup.h
-    locatorpopup.h
-    styleshortcutswitchablepanel.h
-	cameracapturelevelcontrol.h
-	reframepopup.h
-	autoinputcellnumberpopup.h
-	colormodelbehaviorpopup.h
-# Tracker file
-    dummyprocessor.h
-    metnum.h
-    ObjectTracker.h
-    predict3d.h
-    processor.h
+    xdtsimportpopup.h
+    expressionreferencemanager.h
+    tooloptionsshortcutinvoker.h
+    exportxsheetpdf.h
+    custompanelmanager.h
+    toolpresetcommandmanager.h
+    custompaneleditorpopup.h
+    convertfolderpopup.h
+    exportcameratrackpopup.h
 )
 
-set(HEADERS ${MOC_HEADERS})
+if(PLATFORM EQUAL 64)
+    set(MOC_HEADERS
+        ${MOC_HEADERS}
+        ../stopmotion/stopmotion.h
+        ../stopmotion/stopmotioncontroller.h
+        ../stopmotion/webcam.h
+        ../stopmotion/jpgconverter.h
+        ../stopmotion/canon.h
+        ../stopmotion/stopmotionserial.h
+        ../stopmotion/stopmotionlight.h
+        cameracapturelevelcontrol.h
+        penciltestpopup.h
+        navtageditorpopup.h
+        xshbreadcrumbs.h
+    )
+else()
+    set(MOC_HEADERS
+        ${MOC_HEADERS}
+        cameracapturelevelcontrol_qt.h
+        penciltestpopup_qt.h
+        navtageditorpopup.h
+        xshbreadcrumbs.h
+    )
+endif()
+
+set(HEADERS
+    ${MOC_HEADERS}
+    celldata.h
+    cellkeyframedata.h
+    cellkeyframeselection.h
+    cellselection.h
+    columncommand.h
+    columnselection.h
+    customhelplink.h
+    curveio.h
+    drawingdata.h
+    exportlevelcommand.h
+    filedata.h
+    fileselection.h
+    filmstripcommand.h
+    filmstripselection.h
+    floatingpanelcommand.h
+    history.h
+    iocommand.h
+    keyframedata.h
+    keyframemover.h
+    keyframeselection.h
+    kis_tablet_support_win8.h
+    menubarcommandids.h
+    moviegenerator.h
+    scanlist.h
+    sceneviewerevents.h
+    selectionutils.h
+    subcameramanager.h
+    subscenecommand.h
+    tfarmstuff.h
+    versioncontrolgui.h
+    versioncontrolxmlreader.h
+    viewerdraw.h
+    viewerpopup.h
+    xshcellmover.h
+    xsheetdragtool.h
+    castselection.h
+    ../include/cellposition.h
+    ../include/orientation.h
+    ../include/saveloadqsettings.h
+    xdtsio.h
+    sxfio.h
+    levelcommand.h
+# Tracker file
+    ObjectTracker.h
+    dummyprocessor.h
+    metnum.h
+    processor.h
+    predict3d.h
+    tvpjson_io.h
+)
 
 set(SOURCES
     floatingpanelcommand.cpp
@@ -178,6 +227,7 @@ set(SOURCES
     loadfolderpopup.cpp
     main.cpp
     mainwindow.cpp
+    customhelplink.cpp
     matchline.cpp
     menubar.cpp
     menubarpopup.cpp
@@ -193,6 +243,7 @@ set(SOURCES
     batchserversviewer.cpp
     castviewer.cpp
     exportlevelpopup.cpp
+    exportalllevelspopup.cpp
     exportscenepopup.cpp
     colormodelviewer.cpp
     exportpanel.cpp
@@ -225,21 +276,20 @@ set(SOURCES
     addfilmstripframespopup.cpp
     camerasettingspopup.cpp
     convertpopup.cpp
+    convertlinestoareascommand.cpp
+    crashhandler.cpp
     duplicatepopup.cpp
     dvdirtreeview.cpp
     filebrowserpopup.cpp
     formatsettingspopups.cpp
     fxparameditorpopup.cpp
     histogrampopup.cpp
-    insertfxpopup.cpp
     layerfooterpanel.cpp
     layerheaderpanel.cpp
     levelcreatepopup.cpp
     levelsettingspopup.cpp
-    linetestcapturepane.cpp
-    linetestpane.cpp
-    linetestviewer.cpp
     lipsyncpopup.cpp
+    autolipsyncpopup.cpp
     magpiefileimportpopup.cpp
     outputsettingspopup.cpp
     overwritepopup.cpp
@@ -251,9 +301,13 @@ set(SOURCES
     runscriptcommand.cpp
     savepresetpopup.cpp
     scanpopup.cpp
+    scenebrowser.cpp
+    scenebrowserversioncontrol.cpp
     sceneviewercontextmenu.cpp
     scenesettingspopup.cpp
     scriptconsolepanel.cpp
+    brushpresetpanel.cpp
+    toolpropertiespanel.cpp
     shortcutpopup.cpp
     soundtrackexport.cpp
     startuppopup.cpp
@@ -261,11 +315,15 @@ set(SOURCES
     kis_tablet_support_win8.cpp
     timestretchpopup.cpp
     trackerpopup.cpp
+    alignmentpane.cpp
+    vectorguideddrawingpane.cpp
     vectorizerpopup.cpp
+    rasterizecommand.cpp
     vectorizerswatch.cpp
     versioncontrol.cpp
     versioncontroltimeline.cpp
     versioncontrolxmlreader.cpp
+    versioncontrolxmlwriter.cpp
     versioncontrolwidget.cpp
     viewerpopup.cpp
     cellselectioncommand.cpp
@@ -273,6 +331,7 @@ set(SOURCES
     filmstripcommand.cpp
     iocommand.cpp
     levelcommand.cpp
+    viewercommand.cpp
     print.cpp
     subscenecommand.cpp
     svncleanupdialog.cpp
@@ -312,6 +371,7 @@ set(SOURCES
     adjustlevelspopup.cpp
     adjustthicknesspopup.cpp
     binarizepopup.cpp
+    fillholespopup.cpp
     brightnessandcontrastpopup.cpp
     linesfadepopup.cpp
     rendercommand.cpp
@@ -323,14 +383,28 @@ set(SOURCES
     comboviewerpane.cpp
     historypane.cpp
     cleanupsettingspane.cpp
-    penciltestpopup.cpp
     audiorecordingpopup.cpp
     locatorpopup.cpp
     styleshortcutswitchablepanel.cpp
-	cameracapturelevelcontrol.cpp
-	reframepopup.cpp
-	autoinputcellnumberpopup.cpp
-	colormodelbehaviorpopup.cpp
+    reframepopup.cpp
+    autoinputcellnumberpopup.cpp
+    colormodelbehaviorpopup.cpp
+    boardsettingspopup.cpp
+    separatecolorsswatch.cpp
+    separatecolorspopup.cpp
+    xdtsio.cpp
+    sxfio.cpp
+    ocaio.cpp
+    xdtsimportpopup.cpp
+    expressionreferencemanager.cpp
+    tooloptionsshortcutinvoker.cpp
+    tvpjson_io.cpp
+    exportxsheetpdf.cpp
+    custompanelmanager.cpp
+    toolpresetcommandmanager.cpp
+    custompaneleditorpopup.cpp
+    convertfolderpopup.cpp
+    exportcameratrackpopup.cpp
 # Tracker file
     dummyprocessor.cpp
     metnum.cpp
@@ -338,7 +412,31 @@ set(SOURCES
     predict3d.cpp
 )
 
-add_translation(toonz ${HEADERS} ${SOURCES})
+if(PLATFORM EQUAL 64)
+    set(SOURCES
+        ${SOURCES}
+        ../stopmotion/stopmotion.cpp
+        ../stopmotion/stopmotioncontroller.cpp
+        ../stopmotion/webcam.cpp
+        ../stopmotion/jpgconverter.cpp
+        ../stopmotion/canon.cpp
+        ../stopmotion/stopmotionserial.cpp
+        ../stopmotion/stopmotionlight.cpp
+        cameracapturelevelcontrol.cpp
+        penciltestpopup.cpp
+        navtageditorpopup.cpp
+        xshbreadcrumbs.cpp
+    )
+else()
+    set(SOURCES
+        ${SOURCES}
+        cameracapturelevelcontrol_qt.cpp
+        penciltestpopup_qt.cpp
+        navtageditorpopup.cpp
+        xshbreadcrumbs.cpp
+    )
+endif()
+
 
 set(OBJCSOURCES filebrowsermodel.cpp)
 
@@ -359,11 +457,12 @@ endif()
 qt5_wrap_cpp(SOURCES ${MOC_HEADERS})
 
 if(BUILD_ENV_MSVC)
-    add_executable(OpenToonz_${VERSION} WIN32 ${HEADERS} ${SOURCES} ${OBJCSOURCES} ${RESOURCES} ${RC_FILE})
+    add_executable(OpenToonz WIN32 ${HEADERS} ${SOURCES} ${OBJCSOURCES} ${RESOURCES} ${RC_FILE})
 else()
     set(MACOSX_BUNDLE_ICON_FILE "OpenToonz.icns")
     set_source_files_properties(OpenToonz.icns PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
-    add_executable(OpenToonz_${VERSION} MACOSX_BUNDLE OpenToonz.icns ${HEADERS} ${SOURCES} ${OBJCSOURCES} ${RESOURCES})
+    add_executable(OpenToonz MACOSX_BUNDLE OpenToonz.icns ${HEADERS} ${SOURCES} ${OBJCSOURCES} ${RESOURCES})
+    add_dependencies(OpenToonz tnzcore tnzbase toonzlib colorfx tnzext image sound toonzqt tnztools tnzstdfx tfarm)
     #add_definitions(
     #    -DTNZBASE_EXPORTS
     #    -DTPARAM_EXPORTS
@@ -372,6 +471,11 @@ else()
     #    -DTAPPTOOLS_EXPORTS
     #    -DTTEST_EXPORTS
     #)
+endif()
+
+if(WITH_TRANSLATION)
+    add_translation(toonz ${HEADERS} ${SOURCES})
+    add_compile_translations_command(OpenToonz toonz)
 endif()
 
 if(BUILD_TARGET_WIN)
@@ -390,13 +494,24 @@ message("Bin: " ${CMAKE_CURRENT_BINARY_DIR})
 include_directories(
     ../../sources/toonzfarm/include
     ../../sources/toonzqt
+    ../../sources/stopmotion
+    ../../sources/tnztools   # Required for SelectionScaleField, SelectionRotationField, etc.
 )
+
+if (WITH_CANON)
+    add_definitions(-DWITH_CANON)
+endif()
+
+if (WITH_WINTAB AND BUILD_TARGET_WIN AND (PLATFORM EQUAL 64))
+    add_definitions(-DWITH_WINTAB)
+endif()
 
 if(BUILD_ENV_APPLE)
     include_directories(../../sources/mousedragfilter)
+    if(PLATFORM EQUAL 64)
+        include_directories(${TURBOJPEG_INCLUDE_DIRS})
+    endif()
 endif()
-
-
 
 if(BUILD_TARGET_WIN)
     if(PLATFORM EQUAL 32)
@@ -408,10 +523,21 @@ if(BUILD_TARGET_WIN)
 endif()
 
 if(BUILD_ENV_MSVC)
-    target_link_libraries(OpenToonz_${VERSION}
+    set(EXTRA_LIBS)
+    if(CMAKE_CXX_FLAGS_DEBUG)
+        target_compile_options(OpenToonz PRIVATE /EHsc) # Enable C++ Exceptions in Debug Mode.
+    endif()
+    if(PLATFORM EQUAL 64)
+        set(EXTRA_LIBS ${EXTRA_LIBS} Qt5::SerialPort ${TURBOJPEG_LIB} ${OpenCV_LIBS})
+        if(WITH_CANON)
+            set(EXTRA_LIBS ${EXTRA_LIBS} ${CANON_LIB})
+        endif()
+    endif()
+    target_link_libraries(OpenToonz
         Qt5::WinMain Qt5::Core Qt5::Gui Qt5::Network Qt5::OpenGL Qt5::Svg Qt5::Xml
-        Qt5::Script Qt5::Widgets Qt5::PrintSupport Qt5::Multimedia
-        ${GL_LIB} ${GLUT_LIB} strmiids
+        Qt5::Script Qt5::Widgets Qt5::PrintSupport Qt5::Multimedia Qt5::UiTools
+        ${GL_LIB} ${GLUT_LIB}
+        ${EXTRA_LIBS} strmiids
         tnzcore tnzbase toonzlib colorfx tnzext image sound toonzqt tnztools tnzstdfx tfarm
     )
 elseif(BUILD_ENV_APPLE)
@@ -419,33 +545,57 @@ elseif(BUILD_ENV_APPLE)
 
     _find_toonz_library(EXTRA_LIBS "tnzcore;tnzbase;toonzlib;colorfx;tnzext;image;sound;toonzqt;tnztools")
 
-    # 変なところにライブラリ生成するカスども
+    # Workaround for non-standard library output locations
     set(EXTRA_LIBS ${EXTRA_LIBS} "$<TARGET_FILE:tnzstdfx>" "$<TARGET_FILE:tfarm>")
+    set(X64ONLY_LIBS)
+    if(PLATFORM EQUAL 64)
+        set(X64ONLY_LIBS ${X64ONLY_LIBS} Qt5::SerialPort ${TURBOJPEG_LIB} ${OpenCV_LIBS})
+        if(WITH_CANON)
+            set(X64ONLY_LIBS ${X64ONLY_LIBS} ${CANON_LIB})
+        endif()
+    endif()
 
-    add_dependencies(OpenToonz_${VERSION} tnzcore tnzbase toonzlib colorfx tnzext image sound toonzqt tnztools tnzstdfx tfarm)
+    target_link_directories(OpenToonz PRIVATE ${MYPAINT_LIB_LIBRARY_DIRS})
 
-    target_link_libraries(OpenToonz_${VERSION}
+    target_link_libraries(OpenToonz
         Qt5::Core Qt5::Gui Qt5::Network Qt5::OpenGL Qt5::Svg Qt5::Xml
-        Qt5::Script Qt5::Widgets Qt5::PrintSupport Qt5::Multimedia Qt5::MultimediaWidgets
+        Qt5::Script Qt5::Widgets Qt5::PrintSupport Qt5::Multimedia Qt5::MultimediaWidgets Qt5::UiTools
         ${GL_LIB} ${GLUT_LIB}
-        ${COCOA_LIB} ${EXTRA_LIBS} mousedragfilter
+        ${COCOA_LIB} ${EXTRA_LIBS} ${X64ONLY_LIBS} mousedragfilter
+        ${MYPAINT_LIB_LIBRARIES}
+    )
+
+    # ADDED/UPDATED: Expanded dependencies for all libs and utilities (ensures build order)
+    add_dependencies(OpenToonz tnzcore tnzbase toonzlib colorfx tnzext image sound toonzqt tnztools tnzstdfx tfarm tcomposer tcleanup tconverter tfarmcontroller tfarmserver)
+
+    # ADDED/UPDATED: Configure Info.plist for bundle (retina support etc.)
+    set_target_properties(OpenToonz PROPERTIES MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/../cmake/BundleInfo.plist.in)
+
+    # ADDED/UPDATED: Merged RPATH command (single one with both paths; || true for CI; COMMENT for logs)
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_INSTALL_NAME_TOOL} -add_rpath @executable_path/. "$<TARGET_FILE:OpenToonz>" || true
+        COMMAND ${CMAKE_INSTALL_NAME_TOOL} -add_rpath ${CMAKE_INSTALL_RPATH} "$<TARGET_FILE:OpenToonz>" || true
+        COMMENT "Adding RPATHs to OpenToonz executable"
     )
 
 elseif(BUILD_ENV_UNIXLIKE)
     _find_toonz_library(EXTRA_LIBS "tnzcore;tnzbase;toonzlib;colorfx;tnzext;image;sound;toonzqt;tnztools")
 
-    # 変なところにライブラリ生成するカスども
+    # Workaround for non-standard library output locations
     set(EXTRA_LIBS ${EXTRA_LIBS} "$<TARGET_FILE:tnzstdfx>" "$<TARGET_FILE:tfarm>")
 
-    set(EXTRA_LIBS ${EXTRA_LIBS} ${Boost_LIBRARIES} ${OPENBLAS_LIB})
+    set(EXTRA_LIBS ${EXTRA_LIBS} ${Boost_LIBRARIES} ${OPENBLAS_LIB} ${EXECINFO_LIBRARY})
+    if(PLATFORM EQUAL 64)
+        set(EXTRA_LIBS ${EXTRA_LIBS} Qt5::SerialPort ${TURBOJPEG_LIB} ${OpenCV_LIBS})
+    endif()
 
     if(BUILD_TARGET_WIN)
         set(EXTRA_LIBS ${EXTRA_LIBS} Qt5::WinMain -lstrmiids -mwindows)
     endif()
 
     target_link_libraries(
-        OpenToonz_${VERSION} Qt5::Core Qt5::Gui Qt5::Network Qt5::OpenGL Qt5::Svg Qt5::Xml
-        Qt5::Script Qt5::Widgets Qt5::PrintSupport Qt5::Multimedia
+        OpenToonz Qt5::Core Qt5::Gui Qt5::Network Qt5::OpenGL Qt5::Svg Qt5::Xml
+        Qt5::Script Qt5::Widgets Qt5::PrintSupport Qt5::Multimedia Qt5::UiTools
         ${GL_LIB} ${GLUT_LIB} ${GLU_LIB}
         ${EXTRA_LIBS}
     )
@@ -453,53 +603,83 @@ endif()
 
 if(BUILD_ENV_APPLE)
     # CMAKE_RUNTIME_OUTPUT_DIRECTORY should be equivalent to usage on windows despite empty
-    # OSX だと CMAKE_RUNTIME_OUTPUT_DIRECTORY が空だが Windows 版と同じ使い方ができるようにしておく
-    get_target_property(bin OpenToonz_${VERSION} LOCATION)
-    get_filename_component(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${bin} DIRECTORY)
-    # show CMAKE_RUNTIME_OUTPUT_DIRECTORY
+    # On OSX, CMAKE_RUNTIME_OUTPUT_DIRECTORY is empty; ensuring it can be used the same way as the Windows version.
+    # Removed: get_target_property(bin OpenToonz LOCATION)
+    # Use generator expression for runtime directory
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:OpenToonz>")
     message("CMAKE_RUNTIME_OUTPUT_DIRECTORY:" ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 endif()
 
-# copy utilty executables onto the directory after build
+# copy utility executables onto the directory after build
 if(LZODRIVER_FOUND)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:lzocompress> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS lzocompress)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:lzodecompress> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS lzodecompress)
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:lzocompress> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying lzocompress to output dir"
+    )
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:lzodecompress> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying lzodecompress to output dir"
+    )
+    add_dependencies(OpenToonz lzocompress lzodecompress)  # Ensures order
 endif()
 
 if(BUILD_ENV_APPLE)
-    get_target_property(loc OpenToonz_${VERSION} MACOSX_BUNDLE_NAME)
+    get_target_property(loc OpenToonz MACOSX_BUNDLE_NAME)
     message(" ==> App Bundle: " ${loc})
-    message(" ==> Mach-o: " ${bin})
+    message(" ==> Mach-o: " $<TARGET_FILE:OpenToonz>)  # Fixed: Use generator expression instead of ${bin}
     foreach(lib ${EXTRA_LIBS})
-        message(" copy:" ${lib} "==>" ${CMAKE_CURRENT_BINARY_DIR}/OpenToonz_${VERSION}.app/Contents/MacOS/)
-        add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND cp ${lib} ${CMAKE_CURRENT_BINARY_DIR}/OpenToonz_${VERSION}.app/Contents/MacOS/)
+        message(" copy:" ${lib} "==>" ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+        add_custom_command(TARGET OpenToonz POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy ${lib} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}  # UPDATED: Use CMAKE_COMMAND for portability (instead of cp)
+            COMMENT "Copying lib ${lib} to output dir"
+        )
     endforeach()
+    # ADDED: Already included in expanded dependencies above
 
-    add_custom_command(TARGET OpenToonz_${VERSION}
-        POST_BUILD COMMAND
-        ${CMAKE_INSTALL_NAME_TOOL} -add_rpath @executable_path/. ${bin}
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tcomposer> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying tcomposer to output dir"
     )
-    add_custom_command(TARGET OpenToonz_${VERSION}
-        POST_BUILD COMMAND
-        ${CMAKE_INSTALL_NAME_TOOL} -add_rpath ${CMAKE_INSTALL_RPATH} ${bin}
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tcleanup> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying tcleanup to output dir"
     )
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/OpenToonz_${VERSION}.app/Contents/Resources)
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tconverter> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying tconverter to output dir"
+    )
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tfarmcontroller> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying tfarmcontroller to output dir"
+    )
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tfarmserver> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        COMMENT "Copying tfarmserver to output dir"
+    )
+    # ADDED: Already included in expanded dependencies above
 
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/OpenToonz_${VERSION}.app/Contents/Resources)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/qss)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/../install/SystemVar.ini ${CMAKE_CURRENT_BINARY_DIR}/OpenToonz_${VERSION}.app/Contents/Resources)
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/../Resources
+        COMMENT "Creating Resources directory"
+    )
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/../install/SystemVar.ini ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/../Resources
+        COMMENT "Copying SystemVar.ini to Resources"
+    )
 
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tcomposer> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS tcomposer)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tcleanup> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS tcleanup)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tconverter> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS tconverter)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tfarmcontroller> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS tfarmcontroller)
-    add_custom_command(TARGET OpenToonz_${VERSION} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tfarmserver> ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} DEPENDS tfarmserver)
+    add_custom_command(TARGET OpenToonz POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/../../../qss
+        COMMENT "Creating qss directory"
+    )
 
-elseif(BUILD_ENV_UNIXLIKE AND BUILD_TARGET_WIN)
+    # REMOVED: The duplicate RPATH commands were merged at the top of if(BUILD_ENV_APPLE)
+endif()
+
+if(BUILD_ENV_UNIXLIKE AND BUILD_TARGET_WIN)
     # Setup files on Windows platform while cross compilation.
     install(
         TARGETS
-            OpenToonz_${VERSION}
+            OpenToonz
         DESTINATION bin
     )
 
@@ -537,7 +717,7 @@ elseif(BUILD_ENV_UNIXLIKE AND BUILD_TARGET_WIN)
             "$<TARGET_FILE:tfarm>"
         DESTINATION bin
     )
-    
+
     install(
         DIRECTORY
             ${CMAKE_SOURCE_DIR}/../../stuff
@@ -553,58 +733,12 @@ elseif(BUILD_ENV_UNIXLIKE AND NOT BUILD_TARGET_WIN)
     # - /usr
     install(
         TARGETS
-            OpenToonz_${VERSION}
+            OpenToonz
         DESTINATION bin
     )
 
-    # Shell script that copies files to the home directory as needed
-    # and sets the library preload path.
-    file(WRITE ${CMAKE_BINARY_DIR}/bin/opentoonz
-"#!/bin/sh
-OPENTOONZ_BASE=\$(dirname \"\$0\")/..
-
-if [ ! -d \$HOME/.config/OpenToonz ]; then
-    mkdir -p \$HOME/.config/OpenToonz
-fi
-
-if [ ! -d \$HOME/.config/OpenToonz/stuff ]; then
-    cp -r \$OPENTOONZ_BASE/share/opentoonz/stuff \$HOME/.config/OpenToonz
-fi
-
-if [ ! -d \$HOME/.config/OpenToonz/stuff/projects/library ]; then
-    mkdir -p \$HOME/.config/OpenToonz/stuff/projects/library
-fi
-
-if [ ! -d \$HOME/.config/OpenToonz/stuff/projects/fxs ]; then
-    mkdir -p \$HOME/.config/OpenToonz/stuff/projects/fxs
-fi
-
-if [ ! -e \$HOME/.config/OpenToonz/SystemVar.ini ]; then
-    cat << EOF > $HOME/.config/OpenToonz/SystemVar.ini
-[General]
-OPENTOONZROOT=\"\$HOME/.config/OpenToonz/stuff\"
-OpenToonzPROFILES=\"\$HOME/.config/OpenToonz/stuff/profiles\"
-TOONZCACHEROOT=\"\$HOME/.config/OpenToonz/stuff/cache\"
-TOONZCONFIG=\"\$HOME/.config/OpenToonz/stuff/config\"
-TOONZFXPRESETS=\"\$HOME/.config/OpenToonz/stuff/fxs\"
-TOONZLIBRARY=\"\$HOME/.config/OpenToonz/stuff/library\"
-TOONZPROFILES=\"\$HOME/.config/OpenToonz/stuff/profiles\"
-TOONZPROJECTS=\"$HOME/.config/OpenToonz/stuff/projects\"
-TOONZROOT=\"\$HOME/.config/OpenToonz/stuff\"
-TOONZSTUDIOPALETTE=\"\$HOME/.config/OpenToonz/stuff/studiopalette\"
-EOF
-fi
-
-export LD_LIBRARY_PATH=\${OPENTOONZ_BASE}/lib/opentoonz:\${LD_LIBRARY_PATH}
-
-exec \$OPENTOONZ_BASE/bin/OpenToonz_${VERSION} \"\$@\"
-")
-    # only needed for executing without installing
-    execute_process(COMMAND chmod +x ${CMAKE_BINARY_DIR}/bin/opentoonz)
-
     install(
         PROGRAMS
-            ${CMAKE_BINARY_DIR}/bin/opentoonz
             "$<TARGET_FILE:tcleanup>"
             "$<TARGET_FILE:tcomposer>"
             "$<TARGET_FILE:tconverter>"
@@ -612,6 +746,14 @@ exec \$OPENTOONZ_BASE/bin/OpenToonz_${VERSION} \"\$@\"
             "$<TARGET_FILE:tfarmserver>"
         DESTINATION bin
     )
+
+    # lowercase symlink so the .desktop file's Exec=opentoonz keeps working
+    install(CODE "
+      file(REMOVE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/opentoonz\")
+      execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
+                      OpenToonz
+                      \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/opentoonz\")
+    ")
 
     if(LZODRIVER_FOUND)
         install(

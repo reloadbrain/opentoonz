@@ -17,6 +17,8 @@
 
 // STD includes
 #include <set>
+#include <cmath>
+#include <vector>
 
 #include "tdoubleparam.h"
 
@@ -40,7 +42,7 @@ public:
   }
   TActualDoubleKeyframe &operator=(const TDoubleKeyframe &src) {
     TDoubleKeyframe::operator=(src);
-    m_unit                   = 0;
+    m_unit = 0;
     if (m_type == Expression || m_type == SimilarShape) {
       m_expression.setText(m_expressionText);
     } else if (m_type == File) {
@@ -96,16 +98,15 @@ inline double getConstantValue(const TActualDoubleKeyframe &k0,
 
 inline double getLinearValue(const TActualDoubleKeyframe &k0,
                              const TActualDoubleKeyframe &k1, double f) {
-  return k0.m_value +
-         (f - k0.m_frame) * (k1.m_value - k0.m_value) /
-             (k1.m_frame - k0.m_frame);
+  return k0.m_value + (f - k0.m_frame) * (k1.m_value - k0.m_value) /
+                          (k1.m_frame - k0.m_frame);
 }
 
 //---------------------------------------------------------
 
 static void truncateSpeeds(double aFrame, double bFrame, TPointD &aSpeedTrunc,
                            TPointD &bSpeedTrunc) {
-  double deltaX                        = bFrame - aFrame;
+  double deltaX = bFrame - aFrame;
   if (aSpeedTrunc.x < 0) aSpeedTrunc.x = 0;
   if (bSpeedTrunc.x > 0) bSpeedTrunc.x = 0;
 
@@ -262,7 +263,7 @@ inline double getExpressionValue(const TActualDoubleKeyframe &k0,
                                  const TActualDoubleKeyframe &k1, double frame,
                                  const TMeasure *measure) {
   double t = 0, rframe = frame - k0.m_frame;
-  if (k1.m_frame > k0.m_frame) t  = rframe / (k1.m_frame - k0.m_frame);
+  if (k1.m_frame > k0.m_frame) t = rframe / (k1.m_frame - k0.m_frame);
   TSyntax::Calculator *calculator = k0.m_expression.getCalculator();
   if (calculator) {
     calculator->setUnit(
@@ -303,6 +304,10 @@ public:
   double m_defaultValue, m_minValue, m_maxValue;
   DoubleKeyframeVector m_keyframes;
   bool m_cycleEnabled;
+  std::vector<std::string> m_uiChoices;
+  bool m_uiCheckbox       = false;
+  bool m_hasUISliderRange = false;
+  double m_uiSliderMin = 0.0, m_uiSliderMax = 0.0;
 
   std::set<TParamObserver *> m_observers;
 
@@ -326,6 +331,11 @@ public:
     m_maxValue     = src->m_maxValue;
     m_keyframes    = src->m_keyframes;
     m_cycleEnabled = src->m_cycleEnabled;
+    m_uiChoices        = src->m_uiChoices;
+    m_uiCheckbox       = src->m_uiCheckbox;
+    m_hasUISliderRange = src->m_hasUISliderRange;
+    m_uiSliderMin      = src->m_uiSliderMin;
+    m_uiSliderMax      = src->m_uiSliderMax;
   }
 
   void notify(const TParamChange &change) {
@@ -378,6 +388,8 @@ double TDoubleParam::Imp::getValue(int segmentIndex, double frame) {
     break;
   case TDoubleKeyframe::SimilarShape:
     value = getSimilarShapeValue(k0, k1, frame, m_measure);
+    break;
+  default:
     break;
   }
   if (convertUnit) value = k0.convertFrom(m_measure, value);
@@ -501,6 +513,40 @@ bool TDoubleParam::getValueRange(double &min, double &max, double &step) const {
   return min < max;
 }
 
+void TDoubleParam::setUISliderRange(double min, double max) {
+  if (!std::isfinite(min) || !std::isfinite(max) || min >= max ||
+      min < m_imp->m_minValue || max > m_imp->m_maxValue)
+    throw TException("Slider bounds must lie within the numeric range");
+  m_imp->m_hasUISliderRange = true;
+  m_imp->m_uiSliderMin      = min;
+  m_imp->m_uiSliderMax      = max;
+}
+
+bool TDoubleParam::getUISliderRange(double &min, double &max) const {
+  if (!m_imp->m_hasUISliderRange) return false;
+  min = std::max(m_imp->m_minValue, m_imp->m_uiSliderMin);
+  max = std::min(m_imp->m_maxValue, m_imp->m_uiSliderMax);
+  return min < max;
+}
+
+//---------------------------------------------------------
+
+void TDoubleParam::setUIChoices(const std::vector<std::string> &choices,
+                                bool checkbox) {
+  if ((!choices.empty() && choices.size() < 2) ||
+      (checkbox && choices.size() != 2))
+    throw TException("Discrete controls require at least two choices");
+  m_imp->m_uiChoices  = choices;
+  m_imp->m_uiCheckbox = checkbox;
+  if (!choices.empty()) setValueRange(0, double(choices.size() - 1));
+}
+
+const std::vector<std::string> &TDoubleParam::getUIChoices() const {
+  return m_imp->m_uiChoices;
+}
+
+bool TDoubleParam::isUICheckbox() const { return m_imp->m_uiCheckbox; }
+
 //---------------------------------------------------------
 
 double TDoubleParam::getDefaultValue() const {
@@ -541,7 +587,7 @@ double TDoubleParam::getValue(double frame, bool leftmost) const {
     if (frame < f0)
       frame = f0;
     else if (frame > f1 && !m_imp->m_cycleEnabled)
-      frame            = f1;
+      frame = f1;
     double valueOffset = 0;
 
     if (m_imp->m_cycleEnabled) {
@@ -596,7 +642,7 @@ double TDoubleParam::getValue(double frame, bool leftmost) const {
         if (b->m_type != TDoubleKeyframe::Expression ||
             !b->m_expression.isCycling())
           tmpKeyframe[0].m_value = getValue(b->m_frame);
-        b                        = tmpKeyframe.begin();
+        b = tmpKeyframe.begin();
       }
       // .. and/or if prev segment is not then update the a value
       if (a != keyframes.begin() &&
@@ -614,7 +660,7 @@ double TDoubleParam::getValue(double frame, bool leftmost) const {
       int relPos = tfloor(b->m_frame - a->m_frame),
           step   = std::min(a->m_step, relPos);
 
-      tmpKeyframe[2].m_frame        = a->m_frame + tfloor(relPos, step);
+      tmpKeyframe[2].m_frame = a->m_frame + tfloor(relPos, step);
       if (frame > b->m_frame) frame = b->m_frame;
 
       frame = a->m_frame + tfloor(tfloor(frame - a->m_frame), step);
@@ -678,7 +724,7 @@ bool TDoubleParam::setValue(double frame, double value) {
   it           = std::lower_bound(keyframes.begin(), keyframes.end(), k);
   int index    = 0;
   bool created = false;
-  /*-- キーフレームが見つかった場合 --*/
+  /*-- If a keyframe is found --*/
   if (it != keyframes.end() && it->m_frame == frame) {
     // changing a keyframe value
     index                             = std::distance(keyframes.begin(), it);
@@ -691,7 +737,7 @@ bool TDoubleParam::setValue(double frame, double value) {
 
     m_imp->notify(TParamChange(this, 0, 0, true, false, false));
   }
-  /*-- セグメントの部分なので、新たにキーフレームを作る --*/
+  /*-- It is a segment, so create a new keyframe. --*/
   else {
     assert(it == keyframes.end() || it->m_frame > frame);
 
@@ -711,7 +757,8 @@ bool TDoubleParam::setValue(double frame, double value) {
       it->m_prevType = TDoubleKeyframe::None;
     else {
       it->m_prevType = it[-1].m_type;
-      /*-- FxGuiでSegment内にKeyを打った場合は、Step値も引き継ぐ --*/
+      /*-- If you create Key in Segment in FxGui, the Step value is also
+       * inherited. --*/
       it->m_step = it[-1].m_step;
     }
     if (it + 1 != keyframes.end()) it[1].m_prevType = it->m_type;
@@ -755,6 +802,9 @@ void TDoubleParam::setKeyframe(int index, const TDoubleKeyframe &k) {
     dst.m_prevType = TDoubleKeyframe::None;
   else
     dst.m_prevType = keyframes[index - 1].m_type;
+
+  if (getKeyframeCount() - 1 != index)
+    keyframes[index + 1].m_prevType = dst.m_type;
 }
 
 //---------------------------------------------------------
@@ -781,7 +831,7 @@ void TDoubleParam::setKeyframes(const std::map<int, TDoubleKeyframe> &ks) {
   }
   if (!keyframes.empty()) {
     keyframes[0].m_prevType = TDoubleKeyframe::None;
-    for (int i                = 1; i < (int)keyframes.size(); i++)
+    for (int i = 1; i < (int)keyframes.size(); i++)
       keyframes[i].m_prevType = keyframes[i - 1].m_type;
   }
 
@@ -825,6 +875,8 @@ void TDoubleParam::setKeyframe(const TDoubleKeyframe &k) {
     it->m_prevType = TDoubleKeyframe::None;
   else
     it->m_prevType = it[-1].m_type;
+
+  if (it + 1 != keyframes.end()) it[1].m_prevType = it->m_type;
 
   m_imp->notify(TParamChange(this, 0, 0, true, false, false));
 
@@ -912,8 +964,8 @@ void TDoubleParam::deleteKeyframe(double frame) {
                         TDoubleKeyframe(frame));
   if (it == keyframes.end() || it->m_frame != frame) return;
 
-  TDoubleKeyframe::Type type                = it->m_prevType;
-  it                                        = m_imp->m_keyframes.erase(it);
+  TDoubleKeyframe::Type type = it->m_prevType;
+  it                         = m_imp->m_keyframes.erase(it);
   if (it != keyframes.end()) it->m_prevType = type;
 
   m_imp->notify(TParamChange(this, 0, 0, true, false, false));
@@ -1146,6 +1198,8 @@ is >> m_imp->m_defaultValue;
       while (!is.eos()) {
         TDoubleKeyframe kk;
         kk.loadData(is);
+        // Throw out invalid interpolation types
+        if (kk.m_type == TDoubleKeyframe::None) continue;
         TActualDoubleKeyframe k(kk);
         k.m_expression.setGrammar(m_imp->m_grammar);
         k.m_expression.setOwnerParameter(this);

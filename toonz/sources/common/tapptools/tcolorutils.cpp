@@ -1,6 +1,6 @@
 
 
-//#include "traster.h"
+// #include "traster.h"
 #include "tcolorutils.h"
 #include "tmathutil.h"
 
@@ -11,16 +11,9 @@
 typedef float KEYER_FLOAT;
 
 //------------------------------------------------------------------------------
-#ifdef _MSC_VER
-#define ISNAN _isnan
-#else
-#define ISNAN std::isnan
-#endif
 
-//------------------------------------------------------------------------------
-
-//#define CLUSTER_ELEM_CONTAINER_IS_A_SET
-//#define WITH_ALPHA_IN_STATISTICS
+// #define CLUSTER_ELEM_CONTAINER_IS_A_SET
+// #define WITH_ALPHA_IN_STATISTICS
 
 //------------------------------------------------------------------------------
 
@@ -180,7 +173,7 @@ void chooseLeafToClusterize(ClusterContainer::iterator &itRet,
     Cluster *cluster = *it;
     // Calculates the covariance matrix.
     const KEYER_FLOAT *clusterCovariance = cluster->statistic.covariance;
-    assert(!ISNAN(clusterCovariance[0]));
+    assert(!std::isnan(clusterCovariance[0]));
 
     // Calculate the eigenvalues ​​of the covariance matrix of the cluster
     // statistics
@@ -221,7 +214,7 @@ void chooseLeafToClusterize(ClusterContainer::iterator &itRet,
 
     const KEYER_FLOAT *clusterCovariance = clusterFound->statistic.covariance;
     int i                                = 0;
-    for (; i < 9; ++i) tmpMatrixM[i]     = clusterCovariance[i];
+    for (; i < 9; ++i) tmpMatrixM[i] = clusterCovariance[i];
 
     tmpMatrixM[0] -= maxEigenValue;
     tmpMatrixM[4] -= maxEigenValue;
@@ -344,9 +337,9 @@ eigenVector[2] /= eigenVectorMagnitude;
     clusterFound->eigenVector[1] = eigenVector[1];
     clusterFound->eigenVector[2] = eigenVector[2];
 
-    assert(!ISNAN(eigenVector[0]));
-    assert(!ISNAN(eigenVector[1]));
-    assert(!ISNAN(eigenVector[2]));
+    assert(!std::isnan(eigenVector[0]));
+    assert(!std::isnan(eigenVector[1]));
+    assert(!std::isnan(eigenVector[2]));
   }
 }
 
@@ -377,9 +370,9 @@ unsigned short int calcCovarianceEigenValues(
   assert(solutionsCount > 0);
   multeplicity = 4 - solutionsCount;
 
-  assert(!ISNAN(eigenValues[0]));
-  assert(!ISNAN(eigenValues[1]));
-  assert(!ISNAN(eigenValues[2]));
+  assert(!std::isnan(eigenValues[0]));
+  assert(!std::isnan(eigenValues[1]));
+  assert(!std::isnan(eigenValues[2]));
 
   assert(multeplicity > 0);
   return multeplicity;
@@ -419,12 +412,12 @@ void SolveCubic(KEYER_FLOAT a,  /* coefficient of x^3 */
     x[0]       = (KEYER_FLOAT)(-2.0 * sqrt(Q) * cos(theta / 3.0) - a1 / 3.0);
     x[1]       = (KEYER_FLOAT)(-2.0 * sqrt(Q) * cos((theta + 2.0 * PI) / 3.0) -
                          a1 / 3.0);
-    x[2] = (KEYER_FLOAT)(-2.0 * sqrt(Q) * cos((theta + 4.0 * PI) / 3.0) -
+    x[2]       = (KEYER_FLOAT)(-2.0 * sqrt(Q) * cos((theta + 4.0 * PI) / 3.0) -
                          a1 / 3.0);
 
-    assert(!ISNAN(x[0]));
-    assert(!ISNAN(x[1]));
-    assert(!ISNAN(x[2]));
+    assert(!std::isnan(x[0]));
+    assert(!std::isnan(x[1]));
+    assert(!std::isnan(x[2]));
 
     /*
 long KEYER_FLOAT v;
@@ -442,7 +435,7 @@ assert(areAlmostEqual(a*v*v*v+b*v*v+c*v+d, 0.0));
     x[0] *= (KEYER_FLOAT)((R < 0.0) ? 1 : -1);
     x[0] -= (KEYER_FLOAT)(a1 / 3.0);
 
-    assert(!ISNAN(x[0]));
+    assert(!std::isnan(x[0]));
 
     /*
 long KEYER_FLOAT v;
@@ -537,7 +530,7 @@ static void clusterize(ClusterContainer &clusters, int clustersCount) {
 
 #endif
 
-    for (j                              = 0; j < 9; ++j)
+    for (j = 0; j < 9; ++j)
       subcluster2->statistic.matrixR[j] = choosedCluster->statistic.matrixR[j] -
                                           subcluster1->statistic.matrixR[j];
 
@@ -602,7 +595,7 @@ void Cluster::computeCovariance() {
   int i = 0;
   for (; i < 9; ++i) {
     statistic.covariance[i] = statistic.matrixR[i] - sumComponentsMatrix[i] / n;
-    assert(!ISNAN(statistic.matrixR[i]));
+    assert(!std::isnan(statistic.matrixR[i]));
     // assert(statistic.covariance[i] >= 0.0);
     // numerical instability???
     if (statistic.covariance[i] < 0.0) statistic.covariance[i] = 0.0;
@@ -631,7 +624,7 @@ void Cluster::computeStatistics() {
 
   statistic.sumCoords = TPoint(0, 0);
 
-  int i                                         = 0;
+  int i = 0;
   for (; i < 3; ++i) statistic.sumComponents[i] = 0.0;
 
   for (i = 0; i < 9; ++i) statistic.matrixR[i] = 0.0;
@@ -736,7 +729,7 @@ void Cluster::getMeanAxis(KEYER_FLOAT axis[3]) {
 
 //------------------------------------------------------------------------------
 
-//#define METODO_USATO_SU_TOONZ46
+// #define METODO_USATO_SU_TOONZ46
 
 static void buildPaletteForBlendedImages(std::set<TPixel32> &palette,
                                          const TRaster32P &raster,
@@ -857,11 +850,11 @@ struct EdgePoint {
     // identify available corners
     if (info & UpperEdge) {
       if (info & RightEdge) info = info | RightUpper;
-      if (info & LeftEdge) info  = info | LeftUpper;
+      if (info & LeftEdge) info = info | LeftUpper;
     }
     if (info & LowerEdge) {
       if (info & RightEdge) info = info | RightLower;
-      if (info & LeftEdge) info  = info | LeftLower;
+      if (info & LeftEdge) info = info | LeftLower;
     }
   }
 
@@ -939,7 +932,7 @@ bool colorChipLeftUpperThan(const ColorChip &chip1, const ColorChip &chip2) {
 
 }  // namespace
 
-/*-- 似ている色をまとめて1つのStyleにする --*/
+/*-- Combine similar colors into one style. --*/
 void TColorUtils::buildPalette(std::set<TPixel32> &palette,
                                const TRaster32P &raster, int maxColorCount) {
   int lx   = raster->getLx();
@@ -980,7 +973,7 @@ void TColorUtils::buildPalette(std::set<TPixel32> &palette,
 }
 //------------------------------------------------------------------------------
 
-/*-- 全ての異なるピクセルの色を別のStyleにする --*/
+/*-- Make each different pixel color a separate style --*/
 void TColorUtils::buildPrecisePalette(std::set<TPixel32> &palette,
                                       const TRaster32P &raster,
                                       int maxColorCount) {
@@ -1004,7 +997,8 @@ void TColorUtils::buildPrecisePalette(std::set<TPixel32> &palette,
 
   raster->unlock();
 
-  /*-- 色数が最大値を超えたら、似ている色をまとめて1つのStyleにする手法を行う
+  /*-- If the maximum number of colors is exceeded, perform the method of
+   * combining similar colors into a single style.
    * --*/
   if (count == 0) {
     palette.clear();
@@ -1043,11 +1037,11 @@ void TColorUtils::buildColorChipPalette(QList<QPair<TPixel32, TPoint>> &palette,
 
   // std::cout << "edgePoints.count = " << edgePoints.count() << std::endl;
   // This may be unnecessary
-  qSort(edgePoints.begin(), edgePoints.end(), lowerLeftThan);
+  std::sort(edgePoints.begin(), edgePoints.end(), lowerLeftThan);
 
   QList<ColorChip> colorChips;
 
-  // make rectangles by serching in the corner points
+  // make rectangles by searching in the corner points
   for (int ep0 = 0; ep0 < edgePoints.size(); ep0++) {
     QMap<EdgePoint::QUADRANT, int> corners;
 
@@ -1110,10 +1104,10 @@ void TColorUtils::buildColorChipPalette(QList<QPair<TPixel32, TPoint>> &palette,
                      edgePoints.at(corners[EdgePoint::LeftLower]).pos);
       if (chip.validate(raster, step)) colorChips.append(chip);
 
-      // remove the coner information from the corner point
+      // remove the corner information from the corner point
       QMap<EdgePoint::QUADRANT, int>::const_iterator i = corners.constBegin();
       while (i != corners.constEnd()) {
-        edgePoints[i.value()].info & ~i.key();
+        edgePoints[i.value()].info &= ~i.key();
         ++i;
       }
       if (colorChips.count() >= maxColorCount) break;
@@ -1126,13 +1120,13 @@ void TColorUtils::buildColorChipPalette(QList<QPair<TPixel32, TPoint>> &palette,
     // sort the color chips
     switch (colorChipOrder) {
     case 0:
-      qSort(colorChips.begin(), colorChips.end(), colorChipUpperLeftThan);
+      std::sort(colorChips.begin(), colorChips.end(), colorChipUpperLeftThan);
       break;
     case 1:
-      qSort(colorChips.begin(), colorChips.end(), colorChipLowerLeftThan);
+      std::sort(colorChips.begin(), colorChips.end(), colorChipLowerLeftThan);
       break;
     case 2:
-      qSort(colorChips.begin(), colorChips.end(), colorChipLeftUpperThan);
+      std::sort(colorChips.begin(), colorChips.end(), colorChipLeftUpperThan);
       break;
     }
 

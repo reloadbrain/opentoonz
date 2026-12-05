@@ -8,24 +8,33 @@
 #include "tools/toolutils.h"
 #include "tools/toolhandle.h"
 #include "tools/tooloptions.h"
+#include "tools/replicator.h"
 
 #include "mypainttoonzbrush.h"
 
 // TnzQt includes
 #include "toonzqt/dvdialog.h"
+#include "toonzqt/brushpresetbridge.h"
+#include "toonzqt/tselectionhandle.h"
+#include "toonzqt/styleselection.h"
+#include "tundo.h"
 
 // TnzLib includes
 #include "toonz/tpalettehandle.h"
 #include "toonz/txsheethandle.h"
 #include "toonz/txshlevelhandle.h"
 #include "toonz/tobjecthandle.h"
+#include "toonz/tframehandle.h"
 #include "toonz/ttileset.h"
 #include "toonz/ttilesaver.h"
 #include "toonz/strokegenerator.h"
 #include "toonz/tstageobject.h"
 #include "toonz/palettecontroller.h"
 #include "toonz/mypaintbrushstyle.h"
+#include "toonz/imagestyles.h"
 #include "toonz/preferences.h"
+#include "toonz/toonzfolders.h"
+#include "toonz/txshsimplelevel.h"
 
 // TnzCore includes
 #include "tgl.h"
@@ -38,6 +47,8 @@
 #include "tstroke.h"
 #include "timagecache.h"
 #include "tpixelutils.h"
+#include "tsystem.h"
+#include "tcolorstyles.h"
 
 // Qt includes
 #include <QCoreApplication>  // Qt translation support
@@ -54,6 +65,8 @@ TEnv::DoubleVar FullcolorModifierSize("FullcolorModifierSize", 0);
 TEnv::DoubleVar FullcolorModifierOpacity("FullcolorModifierOpacity", 100);
 TEnv::IntVar FullcolorModifierEraser("FullcolorModifierEraser", 0);
 TEnv::IntVar FullcolorModifierLockAlpha("FullcolorModifierLockAlpha", 0);
+TEnv::IntVar FullcolorAssistants("FullcolorAssistants", 1);
+TEnv::StringVar FullcolorBrushPreset("FullcolorBrushPreset", "<custom>");
 
 //----------------------------------------------------------------------------------
 
@@ -112,25 +125,29 @@ public:
 
 FullColorBrushTool::FullColorBrushTool(std::string name)
     : TTool(name)
-    , m_thickness("Size", 1, 100, 1, 5, false)
+    , m_thickness("Size", 1, 1000, 1, 5, false)
     , m_pressure("Pressure", true)
     , m_opacity("Opacity", 0, 100, 100, 100, true)
     , m_hardness("Hardness:", 0, 100, 100)
     , m_modifierSize("ModifierSize", -3, 3, 0, true)
     , m_modifierOpacity("ModifierOpacity", 0, 100, 100, true)
     , m_modifierEraser("ModifierEraser", false)
-    , m_modifierLockAlpha("ModifierLockAlpha", false)
+    , m_modifierLockAlpha("Lock Alpha", false)
+    , m_assistants("Assistants", true)
     , m_preset("Preset:")
+    , m_enabledPressure(false)
     , m_minCursorThick(0)
     , m_maxCursorThick(0)
-    , m_enabledPressure(false)
-    , m_toonz_brush(0)
     , m_tileSet(0)
     , m_tileSaver(0)
     , m_notifier(0)
     , m_presetsLoaded(false)
-    , m_firstTime(true) {
+    , m_firstTime(true)
+    , m_started(false)
+    , m_strokeFrameId()
+    , m_strokeLevel() {
   bind(TTool::RasterImage | TTool::EmptyTarget);
+  m_thickness.setNonLinearSlider();
 
   m_prop.bind(m_thickness);
   m_prop.bind(m_hardness);
@@ -140,11 +157,38 @@ FullColorBrushTool::FullColorBrushTool(std::string name)
   m_prop.bind(m_modifierEraser);
   m_prop.bind(m_modifierLockAlpha);
   m_prop.bind(m_pressure);
+  m_prop.bind(m_assistants);
   m_prop.bind(m_preset);
 
-  m_preset.setId("BrushPreset");
+  m_inputmanager.setHandler(this);
+#ifndef NDEBUG
+  m_modifierTest = new TModifierTest();
+#endif
+  m_modifierLine         = new TModifierLine();
+  m_modifierTangents     = new TModifierTangents();
+  m_modifierAssistants   = new TModifierAssistants();
+  m_modifierSegmentation = new TModifierSegmentation();
 
-  m_brushTimer.start();
+  m_inputmanager.addModifier(
+      TInputModifierP(m_modifierAssistants.getPointer()));
+
+  m_thickness.setNonLinearSlider();
+  m_preset.setId("BrushPreset");
+  m_modifierEraser.setId("RasterEraser");
+  m_modifierLockAlpha.setId("LockAlpha");
+  m_pressure.setId("PressureSensitivity");
+}
+
+//-------------------------------------------------------------------------------------------------------
+
+unsigned int FullColorBrushTool::getToolHints() const {
+  unsigned int h = TTool::getToolHints() & ~HintAssistantsAll;
+  if (m_assistants.getValue()) {
+    h |= HintReplicators;
+    h |= HintReplicatorsPoints;
+    h |= HintReplicatorsEnabled;
+  }
+  return h;
 }
 
 //---------------------------------------------------------------------------------------------------
@@ -181,39 +225,47 @@ void FullColorBrushTool::updateTranslation() {
   m_modifierOpacity.setQStringName(tr("Opacity"));
   m_modifierEraser.setQStringName(tr("Eraser"));
   m_modifierLockAlpha.setQStringName(tr("Lock Alpha"));
+  m_assistants.setQStringName(tr("Assistants"));
 }
 
 //---------------------------------------------------------------------------------------------------
 
 void FullColorBrushTool::onActivate() {
   if (!m_notifier) m_notifier = new FullColorBrushToolNotifier(this);
+  m_notifier->onActivate();
 
   updateCurrentStyle();
 
   if (m_firstTime) {
     m_firstTime = false;
-    m_thickness.setValue(
-        TIntPairProperty::Value(FullcolorBrushMinSize, FullcolorBrushMaxSize));
-    m_pressure.setValue(FullcolorPressureSensitivity ? 1 : 0);
-    m_opacity.setValue(
-        TDoublePairProperty::Value(FullcolorMinOpacity, FullcolorMaxOpacity));
-    m_hardness.setValue(FullcolorBrushHardness);
-    m_modifierSize.setValue(FullcolorModifierSize);
-    m_modifierOpacity.setValue(FullcolorModifierOpacity);
-    m_modifierEraser.setValue(FullcolorModifierEraser ? true : false);
-    m_modifierLockAlpha.setValue(FullcolorModifierLockAlpha ? true : false);
+
+    std::wstring wpreset =
+        QString::fromStdString(FullcolorBrushPreset.getValue()).toStdWString();
+    if (wpreset != CUSTOM_WSTR) {
+      initPresets();
+      if (!m_preset.isValue(wpreset)) wpreset = CUSTOM_WSTR;
+      m_preset.setValue(wpreset);
+      FullcolorBrushPreset = m_preset.getValueAsString();
+      loadPreset();
+    } else
+      loadLastBrush();
   }
 
   setWorkAndBackupImages();
   onColorStyleChanged();
+  updateModifiers();
+  m_skipStrokeUntilDown = false;
 }
 
 //--------------------------------------------------------------------------------------------------
 
 void FullColorBrushTool::onDeactivate() {
-  if (m_mousePressed) leftButtonUp(m_mousePos, m_mouseEvent);
-  m_workRaster = TRaster32P();
-  m_backUpRas  = TRasterP();
+  if (m_notifier) m_notifier->onDeactivate();
+
+  m_inputmanager.finishTracks();
+  m_workRaster          = TRaster32P();
+  m_backUpRas           = TRasterP();
+  m_skipStrokeUntilDown = false;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -225,6 +277,7 @@ void FullColorBrushTool::updateWorkAndBackupRasters(const TRect &rect) {
   if (!ri) return;
 
   TRasterP ras = ri->getRaster();
+  if (!ras || !m_workRaster || !m_backUpRas) return;
 
   const int denominator = 8;
   TRect enlargedRect    = rect + m_lastRect;
@@ -270,6 +323,7 @@ bool FullColorBrushTool::askRead(const TRect &rect) { return askWrite(rect); }
 
 bool FullColorBrushTool::askWrite(const TRect &rect) {
   if (rect.isEmpty()) return true;
+  if (!m_tileSaver || !m_workRaster) return false;
   m_strokeRect += rect;
   m_strokeSegmentRect += rect;
   updateWorkAndBackupRasters(rect);
@@ -279,160 +333,122 @@ bool FullColorBrushTool::askWrite(const TRect &rect) {
 
 //--------------------------------------------------------------------------------------------------
 
+void FullColorBrushTool::updateModifiers() {
+  m_modifierAssistants->magnetism = m_assistants.getValue() ? 1 : 0;
+  m_inputmanager.drawPreview      = false; //!m_modifierAssistants->drawOnly;
+
+  m_modifierReplicate.clear();
+  if (m_assistants.getValue())
+    TReplicator::scanReplicators(this, nullptr, &m_modifierReplicate, false, true, false, false, nullptr);
+  
+  m_inputmanager.clearModifiers();
+  m_inputmanager.addModifier(TInputModifierP(m_modifierTangents.getPointer()));
+  m_inputmanager.addModifier(
+      TInputModifierP(m_modifierAssistants.getPointer()));
+#ifndef NDEBUG
+  m_inputmanager.addModifier(TInputModifierP(m_modifierTest.getPointer()));
+#endif
+  m_inputmanager.addModifiers(m_modifierReplicate);
+  m_inputmanager.addModifier(
+      TInputModifierP(m_modifierSegmentation.getPointer()));
+}
+
+//--------------------------------------------------------------------------------------------------
+
 bool FullColorBrushTool::preLeftButtonDown() {
+  updateModifiers();
   touchImage();
 
-  if (m_isFrameCreated) setWorkAndBackupImages();
+  if (m_isFrameCreated) {
+    setWorkAndBackupImages();
+    // When the xsheet frame is selected, whole viewer will be updated from
+    // SceneViewer::onXsheetChanged() on adding a new frame.
+    // We need to take care of a case when the level frame is selected.
+    if (m_application->getCurrentFrame()->isEditingLevel()) invalidate();
+  }
 
   return true;
 }
 
 //---------------------------------------------------------------------------------------------------
 
+void FullColorBrushTool::handleMouseEvent(MouseEventType type,
+                                          const TPointD &pos,
+                                          const TMouseEvent &e) {
+  TTimerTicks t = TToolTimer::ticks();
+  bool alt      = e.getModifiersMask() & TMouseEvent::ALT_KEY;
+  bool shift    = e.getModifiersMask() & TMouseEvent::SHIFT_KEY;
+  bool control  = e.getModifiersMask() & TMouseEvent::CTRL_KEY;
+
+  if (shift && type == ME_DOWN && e.button() == Qt::LeftButton && !m_started) {
+    m_modifierAssistants->magnetism = 0;
+    m_inputmanager.clearModifiers();
+    m_inputmanager.addModifier(TInputModifierP(m_modifierLine.getPointer()));
+    m_inputmanager.addModifier(
+        TInputModifierP(m_modifierAssistants.getPointer()));
+    m_inputmanager.addModifiers(m_modifierReplicate);
+    m_inputmanager.addModifier(
+        TInputModifierP(m_modifierSegmentation.getPointer()));
+    m_inputmanager.drawPreview = true;
+  }
+
+  if (alt != m_inputmanager.state.isKeyPressed(TKey::alt))
+    m_inputmanager.keyEvent(alt, TKey::alt, t, nullptr);
+  if (shift != m_inputmanager.state.isKeyPressed(TKey::shift))
+    m_inputmanager.keyEvent(shift, TKey::shift, t, nullptr);
+  if (control != m_inputmanager.state.isKeyPressed(TKey::control))
+    m_inputmanager.keyEvent(control, TKey::control, t, nullptr);
+
+  if (m_skipStrokeUntilDown) {
+    if (type == ME_DOWN)
+      m_skipStrokeUntilDown = false;
+    else if (type != ME_MOVE)
+      return;
+  }
+
+  if (type == ME_MOVE) {
+    THoverList hovers(1, pos);
+    m_inputmanager.hoverEvent(hovers);
+  } else {
+    TColorStyle *levelStyle = getApplication()->getCurrentLevelStyle();
+    bool isMyPaint          = levelStyle && levelStyle->getTagId() == 4001;
+    int    deviceId    = e.isTablet() ? 1 : 0;
+    double defPressure = isMyPaint ? 0.5 : 1.0;
+    bool   hasPressure = e.isTablet();
+    double pressure    = hasPressure ? e.m_pressure : defPressure;
+    bool   final       = type == ME_UP;
+    m_inputmanager.trackEvent(
+      deviceId, 0, pos, pressure, TPointD(), hasPressure, false, final, t);
+    m_inputmanager.processTracks();
+  }
+}
+
+//---------------------------------------------------------------------------------------------------
+
 void FullColorBrushTool::leftButtonDown(const TPointD &pos,
                                         const TMouseEvent &e) {
-  TPointD previousBrushPos = m_brushPos;
-  m_brushPos = m_mousePos = pos;
-  m_mousePressed          = true;
-  m_mouseEvent            = e;
-  Viewer *viewer          = getViewer();
-  if (!viewer) return;
-
-  TRasterImageP ri = (TRasterImageP)getImage(true);
-  if (!ri) ri      = (TRasterImageP)touchImage();
-
-  if (!ri) return;
-
-  /* update color here since the current style might be switched with numpad
-   * shortcut keys */
-  updateCurrentStyle();
-
-  TRasterP ras = ri->getRaster();
-
-  if (!(m_workRaster && m_backUpRas)) setWorkAndBackupImages();
-
-  m_workRaster->lock();
-
-  TPointD rasCenter = ras->getCenterD();
-  TPointD point(pos + rasCenter);
-  double pressure = m_enabledPressure && e.isTablet() ? e.m_pressure : 0.5;
-
-  m_tileSet   = new TTileSetFullColor(ras->getSize());
-  m_tileSaver = new TTileSaverFullColor(ras, m_tileSet);
-
-  mypaint::Brush mypaintBrush;
-  applyToonzBrushSettings(mypaintBrush);
-  m_toonz_brush = new MyPaintToonzBrush(m_workRaster, *this, mypaintBrush);
-
-  m_strokeRect.empty();
-  m_strokeSegmentRect.empty();
-  m_toonz_brush->beginStroke();
-  m_toonz_brush->strokeTo(point, pressure, restartBrushTimer());
-  TRect updateRect = m_strokeSegmentRect * ras->getBounds();
-  if (!updateRect.isEmpty())
-    ras->extract(updateRect)->copy(m_workRaster->extract(updateRect));
-
-  TPointD thickOffset(m_maxCursorThick * 0.5, m_maxCursorThick * 0.5);
-  TRectD invalidateRect = convert(m_strokeSegmentRect) - rasCenter;
-  invalidateRect += TRectD(m_brushPos - thickOffset, m_brushPos + thickOffset);
-  invalidateRect +=
-      TRectD(previousBrushPos - thickOffset, previousBrushPos + thickOffset);
-  invalidate(invalidateRect.enlarge(2.0));
+  handleMouseEvent(ME_DOWN, pos, e);
 }
-
-//-------------------------------------------------------------------------------------------------------------
-
 void FullColorBrushTool::leftButtonDrag(const TPointD &pos,
                                         const TMouseEvent &e) {
-  TPointD previousBrushPos = m_brushPos;
-  m_brushPos = m_mousePos = pos;
-  m_mouseEvent            = e;
-  TRasterImageP ri        = (TRasterImageP)getImage(true);
-  if (!ri) return;
-
-  TRasterP ras      = ri->getRaster();
-  TPointD rasCenter = ras->getCenterD();
-  TPointD point(pos + rasCenter);
-  double pressure = m_enabledPressure && e.isTablet() ? e.m_pressure : 0.5;
-
-  m_strokeSegmentRect.empty();
-  m_toonz_brush->strokeTo(point, pressure, restartBrushTimer());
-  TRect updateRect = m_strokeSegmentRect * ras->getBounds();
-  if (!updateRect.isEmpty())
-    ras->extract(updateRect)->copy(m_workRaster->extract(updateRect));
-
-  TPointD thickOffset(m_maxCursorThick * 0.5, m_maxCursorThick * 0.5);
-  TRectD invalidateRect = convert(m_strokeSegmentRect) - rasCenter;
-  invalidateRect += TRectD(m_brushPos - thickOffset, m_brushPos + thickOffset);
-  invalidateRect +=
-      TRectD(previousBrushPos - thickOffset, previousBrushPos + thickOffset);
-  invalidate(invalidateRect.enlarge(2.0));
+  handleMouseEvent(ME_DRAG, pos, e);
 }
-
-//---------------------------------------------------------------------------------------------------------------
-
 void FullColorBrushTool::leftButtonUp(const TPointD &pos,
                                       const TMouseEvent &e) {
-  TPointD previousBrushPos = m_brushPos;
-  m_brushPos = m_mousePos = pos;
-
-  TRasterImageP ri = (TRasterImageP)getImage(true);
-  if (!ri) return;
-
-  TRasterP ras      = ri->getRaster();
-  TPointD rasCenter = ras->getCenterD();
-  TPointD point(pos + rasCenter);
-  double pressure = m_enabledPressure && e.isTablet() ? e.m_pressure : 0.5;
-
-  m_strokeSegmentRect.empty();
-  m_toonz_brush->strokeTo(point, pressure, restartBrushTimer());
-  m_toonz_brush->endStroke();
-  TRect updateRect = m_strokeSegmentRect * ras->getBounds();
-  if (!updateRect.isEmpty())
-    ras->extract(updateRect)->copy(m_workRaster->extract(updateRect));
-
-  TPointD thickOffset(m_maxCursorThick * 0.5, m_maxCursorThick * 0.5);
-  TRectD invalidateRect = convert(m_strokeSegmentRect) - rasCenter;
-  invalidateRect += TRectD(m_brushPos - thickOffset, m_brushPos + thickOffset);
-  invalidateRect +=
-      TRectD(previousBrushPos - thickOffset, previousBrushPos + thickOffset);
-  invalidate(invalidateRect.enlarge(2.0));
-
-  if (m_toonz_brush) {
-    delete m_toonz_brush;
-    m_toonz_brush = 0;
-  }
-
-  m_lastRect.empty();
-  m_workRaster->unlock();
-
-  if (m_tileSet->getTileCount() > 0) {
-    delete m_tileSaver;
-    TTool::Application *app   = TTool::getApplication();
-    TXshLevel *level          = app->getCurrentLevel()->getLevel();
-    TXshSimpleLevelP simLevel = level->getSimpleLevel();
-    TFrameId frameId          = getCurrentFid();
-    TRasterP subras           = ras->extract(m_strokeRect)->clone();
-    TUndoManager::manager()->add(new FullColorBrushUndo(
-        m_tileSet, simLevel.getPointer(), frameId, m_isFrameCreated, subras,
-        m_strokeRect.getP00()));
-  }
-
-  notifyImageChanged();
-  m_strokeRect.empty();
-  m_mousePressed = false;
+  handleMouseEvent(ME_UP, pos, e);
+}
+void FullColorBrushTool::mouseMove(const TPointD &pos, const TMouseEvent &e) {
+  handleMouseEvent(ME_MOVE, pos, e);
 }
 
 //---------------------------------------------------------------------------------------------------------------
 
-void FullColorBrushTool::mouseMove(const TPointD &pos, const TMouseEvent &e) {
+void FullColorBrushTool::inputMouseMove(const TPointD &position,
+                                        const TInputState &state) {
   struct Locals {
     FullColorBrushTool *m_this;
 
-    void setValue(TIntPairProperty &prop,
-                  const TIntPairProperty::Value &value) {
-      prop.setValue(value);
-
+    void notify(TProperty &prop) {
       m_this->onPropertyChanged(prop.getName());
       TTool::getApplication()->getCurrentTool()->notifyToolChanged();
     }
@@ -444,8 +460,9 @@ void FullColorBrushTool::mouseMove(const TPointD &pos, const TMouseEvent &e) {
       value.second =
           tcrop<double>(value.second + add, range.first, range.second);
       value.first = tcrop<double>(value.first + add, range.first, range.second);
+      prop.setValue(value);
 
-      setValue(prop, value);
+      notify(prop);
     }
 
     void addMinMaxSeparate(TIntPairProperty &prop, double min, double max) {
@@ -456,32 +473,142 @@ void FullColorBrushTool::mouseMove(const TPointD &pos, const TMouseEvent &e) {
       value.first += min;
       value.second += max;
       if (value.first > value.second) value.first = value.second;
-      value.first  = tcrop<double>(value.first, range.first, range.second);
-      value.second = tcrop<double>(value.second, range.first, range.second);
+      value.first = tcrop<double>(value.first, range.first, range.second);
 
-      setValue(prop, value);
+      value.second = tcrop<double>(value.second, range.first, range.second);
+      prop.setValue(value);
+
+      notify(prop);
     }
 
+    void add(TDoubleProperty &prop, double x) {
+      if (x == 0.0) return;
+
+      const TDoubleProperty::Range &range = prop.getRange();
+      double value =
+          tcrop<double>(prop.getValue() + x, range.first, range.second);
+      prop.setValue(value);
+
+      notify(prop);
+    }
   } locals = {this};
 
-  // if (e.isAltPressed() && !e.isCtrlPressed()) {
-  // const TPointD &diff = pos - m_mousePos;
-  // double add = (fabs(diff.x) > fabs(diff.y)) ? diff.x : diff.y;
+  const bool resizeBrush =
+      Preferences::instance()->useCtrlAltToResizeBrushEnabled() &&
+      state.isKeyPressed(TKey::control) && state.isKeyPressed(TKey::alt) &&
+      !state.isKeyPressed(TKey::shift);
 
-  // locals.addMinMax(m_thickness, int(add));
-  //} else
-  if (e.isCtrlPressed() && e.isAltPressed()) {
-    const TPointD &diff = pos - m_mousePos;
-    double max          = diff.x / 2;
-    double min          = diff.y / 2;
-
-    locals.addMinMaxSeparate(m_thickness, int(min), int(max));
+  if (resizeBrush) {
+    const TPointD &diff = position - m_mousePos;
+    if (getBrushStyle()) {
+      locals.add(m_modifierSize, 0.01 * diff.x);
+    } else {
+      locals.addMinMaxSeparate(m_thickness, int(diff.x / 2), int(diff.y / 2));
+    }
   } else {
-    m_brushPos = pos;
+    m_brushPos = position;
   }
 
-  m_mousePos = pos;
+  m_mousePos = position;
   invalidate();
+}
+
+//-------------------------------------------------------------------------------------------------------------
+
+void FullColorBrushTool::inputSetBusy(bool busy) {
+  if (m_skipStrokeUntilDown && busy) return;
+  if (m_started == busy) return;
+  if (busy) {
+    // begin paint
+    TRasterImageP ri = (TRasterImageP)getImage(true);
+    if (!ri) return;// ri = (TRasterImageP)touchImage(); touch in preLeftButtonDown
+    TRasterP ras = ri->getRaster();
+    if (!ras) return;
+
+    if (!(m_workRaster && m_backUpRas)) setWorkAndBackupImages();
+    if (!m_workRaster) return;
+    m_workRaster->lock();
+    m_tileSet       = new TTileSetFullColor(ras->getSize());
+    m_tileSaver     = new TTileSaverFullColor(ras, m_tileSet);
+    m_strokeFrameId = getCurrentFid();
+    m_strokeLevel   = TXshSimpleLevelP();
+    if (TTool::Application *app = TTool::getApplication()) {
+      if (TXshLevelHandle *lh = app->getCurrentLevel()) {
+        if (TXshLevel *xl = lh->getLevel())
+          m_strokeLevel = xl->getSimpleLevel();
+      }
+    }
+
+    // update color here since the current style might be switched
+    // with numpad shortcut keys
+    updateCurrentStyle();
+  } else {
+    commitStroke();
+  }
+  m_started = busy;
+}
+
+//-------------------------------------------------------------------------------------------------------------
+
+void FullColorBrushTool::inputPaintTrackPoint(const TTrackPoint &point,
+                                              const TTrack &track,
+                                              bool firstTrack,
+                                              bool preview)
+{
+  // get raster
+  if (!m_started || !getViewer() || preview)
+    return;
+  
+  TRasterImageP ri = (TRasterImageP)getImage(true);
+  if (!ri) return;
+  TRasterP ras = ri->getRaster();
+  if (!ras) return;
+  TPointD rasCenter = ras->getCenterD();
+
+  // init brush
+  TrackHandler *handler;
+  if (track.size() == track.pointsAdded && !track.handler && m_workRaster) {
+    mypaint::Brush mypaintBrush;
+    applyToonzBrushSettings(mypaintBrush);
+    handler = new TrackHandler(m_workRaster, *this, mypaintBrush);
+    handler->brush.beginStroke();
+    track.handler = handler;
+  }
+  handler = dynamic_cast<TrackHandler *>(track.handler.getPointer());
+  if (!handler) return;
+
+  TColorStyle *levelStyle = getApplication()->getCurrentLevelStyle();
+  bool isMyPaint          = levelStyle && levelStyle->getTagId() == 4001;
+  double defPressure = isMyPaint ? 0.5 : 1.0;
+  double pressure    = m_enabledPressure ? point.pressure : defPressure;
+  
+  // paint stroke
+  m_strokeSegmentRect.empty();
+  handler->brush.strokeTo(point.position + rasCenter,
+                          pressure, point.tilt,
+                          point.time - track.previous().time);
+  if (track.pointsAdded == 1 && track.finished()) handler->brush.endStroke();
+
+  // update affected area
+  TRect updateRect = m_strokeSegmentRect * ras->getBounds();
+  if (!updateRect.isEmpty())
+    ras->extract(updateRect)->copy(m_workRaster->extract(updateRect));
+  TRectD invalidateRect = convert(m_strokeSegmentRect) - rasCenter;
+  if (firstTrack) {
+    TPointD thickOffset(m_maxCursorThick * 0.5, m_maxCursorThick * 0.5);
+    invalidateRect +=
+        TRectD(m_brushPos - thickOffset, m_brushPos + thickOffset);
+    invalidateRect +=
+        TRectD(point.position - thickOffset, point.position + thickOffset);
+    m_brushPos = m_mousePos = point.position;
+  }
+  invalidate(invalidateRect.enlarge(2.0));
+}
+
+//-------------------------------------------------------------------------------------------------------------
+
+void FullColorBrushTool::inputInvalidateRect(const TRectD &bounds) {
+  invalidate(bounds);
 }
 
 //-------------------------------------------------------------------------------------------------------------
@@ -492,6 +619,7 @@ void FullColorBrushTool::draw() {
     if (!Preferences::instance()->isCursorOutlineEnabled()) return;
 
     TRasterP ras = ri->getRaster();
+    if (!ras) return;
 
     double alpha       = 1.0;
     double alphaRadius = 3.0;
@@ -522,6 +650,7 @@ void FullColorBrushTool::draw() {
 
     glPopAttrib();
   }
+  m_inputmanager.draw();
 }
 
 //--------------------------------------------------------------------------------------------------------------
@@ -544,7 +673,52 @@ TPropertyGroup *FullColorBrushTool::getProperties(int targetType) {
 
 //----------------------------------------------------------------------------------------------------------
 
-void FullColorBrushTool::onImageChanged() { setWorkAndBackupImages(); }
+void FullColorBrushTool::commitStroke() {
+  if (!m_started) return;
+
+  TFrameId frameId =
+      m_strokeFrameId.isEmptyFrame() ? getCurrentFid() : m_strokeFrameId;
+  TXshSimpleLevel *sl = m_strokeLevel.getPointer();
+
+  TRasterImageP ri =
+      sl ? TRasterImageP(sl->getFrame(frameId, true)) : TRasterImageP();
+  TRasterP ras = ri ? ri->getRaster() : TRasterP();
+
+  m_lastRect.empty();
+  if (m_workRaster) m_workRaster->unlock();
+
+  if (ras && sl && m_tileSet && m_tileSet->getTileCount() > 0) {
+    delete m_tileSaver;
+    m_tileSaver     = 0;
+    TRasterP subras = ras->extract(m_strokeRect)->clone();
+    TUndoManager::manager()->add(
+        new FullColorBrushUndo(m_tileSet, sl, frameId, m_isFrameCreated, subras,
+                               m_strokeRect.getP00()));
+    m_tileSet = 0;
+  } else {
+    delete m_tileSaver;
+    m_tileSaver = 0;
+    delete m_tileSet;
+    m_tileSet = 0;
+  }
+
+  m_started       = false;
+  m_strokeFrameId = TFrameId();
+  m_strokeLevel   = TXshSimpleLevelP();
+  m_strokeRect.empty();
+  if (ras && sl) notifyImageChanged(frameId, sl);
+}
+
+//----------------------------------------------------------------------------------------------------------
+
+void FullColorBrushTool::onImageChanged() {
+  m_inputmanager.reset();
+  if (m_started) {
+    commitStroke();
+    m_skipStrokeUntilDown = true;
+  }
+  setWorkAndBackupImages();
+}
 
 //----------------------------------------------------------------------------------------------------------
 
@@ -552,15 +726,16 @@ void FullColorBrushTool::setWorkAndBackupImages() {
   TRasterImageP ri = (TRasterImageP)getImage(false, 1);
   if (!ri) return;
 
-  TRasterP ras   = ri->getRaster();
+  TRasterP ras = ri->getRaster();
+  if (!ras) return;
   TDimension dim = ras->getSize();
 
-  if (!m_workRaster || m_workRaster->getLx() > dim.lx ||
-      m_workRaster->getLy() > dim.ly)
+  if (!m_workRaster || m_workRaster->getLx() != dim.lx ||
+      m_workRaster->getLy() != dim.ly)
     m_workRaster = TRaster32P(dim);
 
-  if (!m_backUpRas || m_backUpRas->getLx() > dim.lx ||
-      m_backUpRas->getLy() > dim.ly ||
+  if (!m_backUpRas || m_backUpRas->getLx() != dim.lx ||
+      m_backUpRas->getLy() != dim.ly ||
       m_backUpRas->getPixelSize() != ras->getPixelSize())
     m_backUpRas = ras->create(dim.lx, dim.ly);
 
@@ -571,6 +746,23 @@ void FullColorBrushTool::setWorkAndBackupImages() {
 //------------------------------------------------------------------
 
 bool FullColorBrushTool::onPropertyChanged(std::string propertyName) {
+  if (m_propertyUpdating) return true;
+
+  updateCurrentStyle();
+
+  if (propertyName == "Preset:") {
+    if (m_preset.getValue() != CUSTOM_WSTR)
+      loadPreset();
+    else  // Chose <custom>, go back to last saved brush settings
+      loadLastBrush();
+
+    FullcolorBrushPreset = m_preset.getValueAsString();
+    m_propertyUpdating   = true;
+    getApplication()->getCurrentTool()->notifyToolChanged();
+    m_propertyUpdating = false;
+    return true;
+  }
+
   FullcolorBrushMinSize        = m_thickness.getValue().first;
   FullcolorBrushMaxSize        = m_thickness.getValue().second;
   FullcolorPressureSensitivity = m_pressure.getValue();
@@ -581,18 +773,14 @@ bool FullColorBrushTool::onPropertyChanged(std::string propertyName) {
   FullcolorModifierOpacity     = m_modifierOpacity.getValue();
   FullcolorModifierEraser      = m_modifierEraser.getValue() ? 1 : 0;
   FullcolorModifierLockAlpha   = m_modifierLockAlpha.getValue() ? 1 : 0;
-
-  updateCurrentStyle();
-
-  if (propertyName == "Preset:") {
-    loadPreset();
-    getApplication()->getCurrentTool()->notifyToolChanged();
-    return true;
-  }
+  FullcolorAssistants          = m_assistants.getValue() ? 1 : 0;
 
   if (m_preset.getValue() != CUSTOM_WSTR) {
     m_preset.setValue(CUSTOM_WSTR);
+    FullcolorBrushPreset = m_preset.getValueAsString();
+    m_propertyUpdating   = true;
     getApplication()->getCurrentTool()->notifyToolChanged();
+    m_propertyUpdating = false;
   }
 
   return true;
@@ -631,8 +819,8 @@ void FullColorBrushTool::loadPreset() {
 
   try  // Don't bother with RangeErrors
   {
-    m_thickness.setValue(
-        TIntPairProperty::Value(std::max((int)preset.m_min, 1), preset.m_max));
+    m_thickness.setValue(TIntPairProperty::Value(std::max((int)preset.m_min, 1),
+                                                 (int)preset.m_max));
     m_hardness.setValue(preset.m_hardness, true);
     m_opacity.setValue(
         TDoublePairProperty::Value(preset.m_opacityMin, preset.m_opacityMax));
@@ -641,6 +829,124 @@ void FullColorBrushTool::loadPreset() {
     m_modifierOpacity.setValue(preset.m_modifierOpacity);
     m_modifierEraser.setValue(preset.m_modifierEraser);
     m_modifierLockAlpha.setValue(preset.m_modifierLockAlpha);
+    m_assistants.setValue(preset.m_assistants);
+    
+    // Style snapshot restoration.
+    // When Selective Preset mode is ON, this entire block is skipped: only the
+    // tool parameters above are injected. The user's current style acts as a
+    // "base" that receives dynamic brush settings from any chosen preset.
+    if (preset.m_styleInfoVersion >= 1 &&
+        !BrushPresetBridge::isSelectivePresetMode()) {
+      if (TTool::Application *app = getApplication()) {
+        TPaletteHandle *paletteHandle =
+            app->getPaletteController()->getCurrentLevelPalette();
+        TPalette *palette = paletteHandle ? paletteHandle->getPalette() : nullptr;
+        int styleIndex = app ? app->getCurrentLevelStyleIndex() : 0;
+        // Style 0 is the transparent/eraser style and must never be
+        // overwritten, matching the Level Palette protection rules.
+        if (palette && styleIndex >= 1) {
+            TColorStyle *currentStyle = palette->getStyle(styleIndex);
+            TPixel32 currentColor = TPixel32::Black;
+            if (currentStyle) {
+              if (dynamic_cast<TTextureStyle *>(currentStyle) &&
+                  currentStyle->getColorParamCount() > 0)
+                currentColor = currentStyle->getColorParamValue(0);
+              else
+                currentColor = currentStyle->getMainColor();
+            }
+            
+            auto commitStyle = [&](TColorStyle *newStyle) {
+              if (BrushPresetBridge::isNonDestructiveMode()) {
+                if (TSelection *sel =
+                        app->getCurrentSelection()->getSelection())
+                  if (TStyleSelection *ss =
+                          dynamic_cast<TStyleSelection *>(sel))
+                    ss->selectNone();
+
+                int matchIdx =
+                    BrushPresetBridge::findMatchingStyleInPalette(palette, newStyle);
+                if (matchIdx >= 0) {
+                  delete newStyle;
+                  app->setCurrentLevelStyleIndex(matchIdx, true);
+                } else {
+                  int newId = palette->addStyle(newStyle);
+                  if (newId >= 0) {
+                    for (int p = 0; p < palette->getPageCount(); ++p) {
+                      TPalette::Page *pg = palette->getPage(p);
+                      if (!pg) continue;
+                      for (int s = 0; s < pg->getStyleCount(); ++s) {
+                        if (pg->getStyleId(s) == styleIndex) {
+                          pg->addStyle(newId);
+                          p = palette->getPageCount();
+                          break;
+                        }
+                      }
+                    }
+                    palette->setDirtyFlag(true);
+                    app->setCurrentLevelStyleIndex(newId, true);
+                    paletteHandle->notifyPaletteChanged();
+                  }
+                }
+              } else {
+                TColorStyle *oldStyle = palette->getStyle(styleIndex);
+                TUndo *undo = BrushPresetBridge::createStyleOverwriteUndo(
+                    palette, styleIndex, oldStyle, newStyle, paletteHandle);
+                palette->setStyle(styleIndex, newStyle);
+                paletteHandle->notifyColorStyleChanged(false);
+                TUndoManager::manager()->add(undo);
+              }
+            };
+            
+            if (preset.m_hasStyleSnapshot && preset.m_styleInfoVersion >= 3) {
+              TColorStyle *newStyle = nullptr;
+              
+              if (preset.m_snapshotStyleTagId == 4001) {
+                TFilePath mpPath(preset.m_snapshotFilePath);
+                newStyle = new TMyPaintBrushStyle(mpPath);
+              } else {
+                newStyle = TColorStyle::create(preset.m_snapshotBrushIdName);
+              }
+              
+              if (newStyle) {
+                for (const auto &param : preset.m_snapshotParams) {
+                  int idx = param.first;
+                  double val = param.second;
+                  if (idx >= newStyle->getParamCount()) continue;
+                  TColorStyle::ParamType ptype = newStyle->getParamType(idx);
+                  switch (ptype) {
+                    case TColorStyle::BOOL:
+                      newStyle->setParamValue(idx, (bool)(val != 0));
+                      break;
+                    case TColorStyle::INT:
+                    case TColorStyle::ENUM:
+                      newStyle->setParamValue(idx, (int)val);
+                      break;
+                    case TColorStyle::DOUBLE:
+                      newStyle->setParamValue(idx, val);
+                      break;
+                    default:
+                      break;
+                  }
+                }
+                newStyle->setMainColor(currentColor);
+                commitStyle(newStyle);
+              }
+            } else if (preset.m_hasMyPaint) {
+              TFilePath myPaintPath(preset.m_myPaintPath);
+              TMyPaintBrushStyle *newStyle = new TMyPaintBrushStyle(myPaintPath);
+              newStyle->setMainColor(currentColor);
+              commitStyle(newStyle);
+            } else if (!preset.m_hasMyPaint && !preset.m_hasTexture && !preset.m_hasStyleSnapshot) {
+              if (BrushPresetBridge::isNonDestructiveMode() ||
+                  dynamic_cast<TMyPaintBrushStyle*>(currentStyle) ||
+                  dynamic_cast<TTextureStyle*>(currentStyle)) {
+                TSolidColorStyle *newStyle = new TSolidColorStyle(currentColor);
+                commitStyle(newStyle);
+              }
+            }
+          }
+        }
+    }
   } catch (...) {
   }
 }
@@ -661,6 +967,57 @@ void FullColorBrushTool::addPreset(QString name) {
   preset.m_modifierOpacity   = m_modifierOpacity.getValue();
   preset.m_modifierEraser    = m_modifierEraser.getValue();
   preset.m_modifierLockAlpha = m_modifierLockAlpha.getValue();
+  preset.m_assistants        = m_assistants.getValue();
+  
+  // Capture complete style snapshot using the GENERIC approach.
+  // This captures ALL parameters (including MyPaint's 56 params) generically.
+  preset.m_styleInfoVersion = 3;
+  preset.m_hasMyPaint = false;
+  preset.m_hasTexture = false;
+  preset.m_hasStyleSnapshot = false;
+  
+  if (TTool::Application *app = getApplication()) {
+    TColorStyle *style = app->getCurrentLevelStyle();
+    
+    if (style && !dynamic_cast<TSolidColorStyle*>(style)) {
+      preset.m_hasStyleSnapshot = true;
+      preset.m_snapshotStyleTagId = style->getTagId();
+      preset.m_snapshotBrushIdName = style->getBrushIdName();
+      
+      // Extract primary file path
+      if (TMyPaintBrushStyle *mpStyle = dynamic_cast<TMyPaintBrushStyle*>(style)) {
+        std::wstring wpath = mpStyle->getPath().getWideString();
+        preset.m_snapshotFilePath = std::string(wpath.begin(), wpath.end());
+        // Legacy compatibility
+        preset.m_hasMyPaint = true;
+        preset.m_myPaintPath = preset.m_snapshotFilePath;
+      }
+      
+      // GENERIC: Capture ALL numeric parameters of the style
+      int paramCount = style->getParamCount();
+      for (int i = 0; i < paramCount; ++i) {
+        TColorStyle::ParamType ptype = style->getParamType(i);
+        double numValue = 0.0;
+        switch (ptype) {
+          case TColorStyle::BOOL:
+            numValue = style->getParamValue(TColorStyle::bool_tag(), i) ? 1.0 : 0.0;
+            break;
+          case TColorStyle::INT:
+          case TColorStyle::ENUM:
+            numValue = (double)style->getParamValue(TColorStyle::int_tag(), i);
+            break;
+          case TColorStyle::DOUBLE:
+            numValue = style->getParamValue(TColorStyle::double_tag(), i);
+            break;
+          case TColorStyle::FILEPATH:
+            continue; // Handled via m_snapshotFilePath
+          default:
+            continue;
+        }
+        preset.m_snapshotParams.push_back({i, numValue});
+      }
+    }
+  }
 
   // Pass the preset to the manager
   m_presetsManager.addPreset(preset);
@@ -670,6 +1027,7 @@ void FullColorBrushTool::addPreset(QString name) {
 
   // Set the value to the specified one
   m_preset.setValue(preset.m_name);
+  FullcolorBrushPreset = m_preset.getValueAsString();
 }
 
 //------------------------------------------------------------------
@@ -683,6 +1041,23 @@ void FullColorBrushTool::removePreset() {
 
   // No parameter change, and set the preset value to custom
   m_preset.setValue(CUSTOM_WSTR);
+  FullcolorBrushPreset = m_preset.getValueAsString();
+}
+
+//------------------------------------------------------------------
+
+void FullColorBrushTool::loadLastBrush() {
+  m_thickness.setValue(
+      TIntPairProperty::Value(FullcolorBrushMinSize, FullcolorBrushMaxSize));
+  m_pressure.setValue(FullcolorPressureSensitivity ? 1 : 0);
+  m_opacity.setValue(
+      TDoublePairProperty::Value(FullcolorMinOpacity, FullcolorMaxOpacity));
+  m_hardness.setValue(FullcolorBrushHardness);
+  m_modifierSize.setValue(FullcolorModifierSize);
+  m_modifierOpacity.setValue(FullcolorModifierOpacity);
+  m_modifierEraser.setValue(FullcolorModifierEraser ? true : false);
+  m_modifierLockAlpha.setValue(FullcolorModifierLockAlpha ? true : false);
+  m_assistants.setValue(FullcolorAssistants ? true : false);
 }
 
 //------------------------------------------------------------------
@@ -713,13 +1088,7 @@ void FullColorBrushTool::updateCurrentStyle() {
     m_minCursorThick = std::max(m_thickness.getValue().first, 1);
     m_maxCursorThick =
         std::max(m_thickness.getValue().second, m_minCursorThick);
-    if (!m_enabledPressure) {
-      double minRadiusLog = log(0.5 * m_minCursorThick);
-      double maxRadiusLog = log(0.5 * m_maxCursorThick);
-      double avgRadiusLog = 0.5 * (minRadiusLog + maxRadiusLog);
-      double avgRadius    = exp(avgRadiusLog);
-      m_minCursorThick = m_maxCursorThick = (int)round(2.0 * avgRadius);
-    }
+    if (!m_enabledPressure) m_minCursorThick = m_maxCursorThick;
   }
 
   // if this function is called from onEnter(), the clipping rect will not be
@@ -733,14 +1102,6 @@ void FullColorBrushTool::updateCurrentStyle() {
         m_brushPos + TPointD(m_maxCursorThick + 2, m_maxCursorThick + 2));
     invalidate(rect);
   }
-}
-
-//------------------------------------------------------------------
-
-double FullColorBrushTool::restartBrushTimer() {
-  double dtime = m_brushTimer.nsecsElapsed() * 1e-9;
-  m_brushTimer.restart();
-  return dtime;
 }
 
 //------------------------------------------------------------------
@@ -833,6 +1194,10 @@ void FullColorBrushTool::applyClassicToonzBrushSettings(
                                  MYPAINT_BRUSH_INPUT_PRESSURE, 1, 1.0,
                                  maxOpacity - minOpacity);
   }
+
+  if (m_modifierLockAlpha.getValue()) {
+    mypaintBrush.setBaseValue(MYPAINT_BRUSH_SETTING_LOCK_ALPHA, 1.0);
+  }
 }
 
 void FullColorBrushTool::applyToonzBrushSettings(mypaint::Brush &mypaintBrush) {
@@ -881,7 +1246,11 @@ void FullColorBrushTool::applyToonzBrushSettings(mypaint::Brush &mypaintBrush) {
 //==========================================================================================================
 
 FullColorBrushToolNotifier::FullColorBrushToolNotifier(FullColorBrushTool *tool)
-    : m_tool(tool) {
+    : m_tool(tool) {}
+
+//------------------------------------------------------------
+
+void FullColorBrushToolNotifier::onActivate() {
   if (TTool::Application *app = m_tool->getApplication()) {
     if (TXshLevelHandle *levelHandle = app->getCurrentLevel()) {
       bool ret = connect(levelHandle, SIGNAL(xshCanvasSizeChanged()), this,
@@ -889,12 +1258,33 @@ FullColorBrushToolNotifier::FullColorBrushToolNotifier(FullColorBrushTool *tool)
       assert(ret);
     }
     if (TPaletteHandle *paletteHandle = app->getCurrentPalette()) {
-      bool ret;
-      ret = connect(paletteHandle, SIGNAL(colorStyleChanged(bool)), this,
-                    SLOT(onColorStyleChanged()));
+      bool ret = connect(paletteHandle, SIGNAL(colorStyleChanged(bool)), this,
+                         SLOT(onColorStyleChanged()));
+      ret = ret && connect(paletteHandle, SIGNAL(colorStyleSwitched()), this,
+                           SLOT(onColorStyleChanged()));
+      ret = ret && connect(paletteHandle, SIGNAL(paletteSwitched()), this,
+                           SLOT(onColorStyleChanged()));
       assert(ret);
-      ret = connect(paletteHandle, SIGNAL(colorStyleSwitched()), this,
-                    SLOT(onColorStyleChanged()));
+    }
+  }
+}
+
+//------------------------------------------------------------
+
+void FullColorBrushToolNotifier::onDeactivate() {
+  if (TTool::Application *app = m_tool->getApplication()) {
+    if (TXshLevelHandle *levelHandle = app->getCurrentLevel()) {
+      bool ret = disconnect(levelHandle, SIGNAL(xshCanvasSizeChanged()), this,
+                            SLOT(onCanvasSizeChanged()));
+      assert(ret);
+    }
+    if (TPaletteHandle *paletteHandle = app->getCurrentPalette()) {
+      bool ret = disconnect(paletteHandle, SIGNAL(colorStyleChanged(bool)),
+                            this, SLOT(onColorStyleChanged()));
+      ret = ret && disconnect(paletteHandle, SIGNAL(colorStyleSwitched()), this,
+                              SLOT(onColorStyleChanged()));
+      ret = ret && disconnect(paletteHandle, SIGNAL(paletteSwitched()), this,
+                              SLOT(onColorStyleChanged()));
       assert(ret);
     }
   }

@@ -186,11 +186,14 @@ void SpectrumBar::paintEvent(QPaintEvent *e) {
 }
 
 //-----------------------------------------------------------------------------
-/*! Manage mouse press event. Search exsisting key near click position, if
+/*! Manage mouse press event. Search existing key near click position, if
                 there is set it as current key; otherwise add a new key in click
    position.
 */
 void SpectrumBar::mousePressEvent(QMouseEvent *e) {
+  if (e->button() != Qt::LeftButton) return;
+  m_pressPosition = e->pos();
+  m_dragging      = false;
   QPoint pos = e->pos();
   int x      = pos.x();
 
@@ -215,7 +218,14 @@ void SpectrumBar::mousePressEvent(QMouseEvent *e) {
 /*! Manage mouse move event. If y position value greater than widget height
                 erase current key; otherwise move current key position.
 */
+bool SpectrumBar::isDragEvent(const QMouseEvent *event) const {
+  return (event->buttons() & Qt::LeftButton) &&
+         (m_dragging || event->pos() != m_pressPosition);
+}
+
 void SpectrumBar::mouseMoveEvent(QMouseEvent *e) {
+  if (!isDragEvent(e)) return;
+  m_dragging = true;
   QPoint pos = e->pos();
   int x      = pos.x();
   int y      = pos.y();
@@ -245,12 +255,16 @@ void SpectrumBar::mouseMoveEvent(QMouseEvent *e) {
 //-----------------------------------------------------------------------------
 
 void SpectrumBar::mouseReleaseEvent(QMouseEvent *e) {
+  if (e->button() != Qt::LeftButton || !m_dragging) return;
+  m_dragging = false;
   if (m_currentKeyIndex == -1) return;
   QPoint pos = e->pos();
   int x      = pos.x();
   int y      = pos.y();
-  if (x < m_x0 || x > width() - m_x0 - 1) return;
-  if (y > height()) return;
+  if (x < m_x0 || x > width() - m_x0 - 1 || y > height()) {
+    emit currentPosChanged(false);
+    return;
+  }
 
   setCurrentPos(x, false);
 }
@@ -329,7 +343,7 @@ SpectrumField::SpectrumField(QWidget *parent, TPixel32 color)
   setFixedHeight(60);
 
   QVBoxLayout *layout = new QVBoxLayout();
-  layout->setMargin(m_margin);
+  layout->setContentsMargins(m_margin, m_margin, m_margin, m_margin);
   layout->setSpacing(m_spacing);
 
   m_spectrumbar = new SpectrumBar(this, color);

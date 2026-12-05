@@ -42,7 +42,7 @@ class DVAPI TSpectrumParam final : public TParam {
 
 public:
   TSpectrumParam();
-  TSpectrumParam(int keyCount, TSpectrum::ColorKey keys[]);
+  TSpectrumParam(std::vector<TSpectrum::ColorKey> const &keys);
   TSpectrumParam(const TSpectrumParam &);
   ~TSpectrumParam();
 
@@ -54,6 +54,7 @@ public:
 
   TSpectrum getValue(double frame) const;
   TSpectrum64 getValue64(double frame) const;
+  TSpectrumF getValueF(double frame) const;
   void setValue(double frame, const TSpectrum &value, bool undoing = false);
   void setDefaultValue(const TSpectrum &value);
 
@@ -61,6 +62,11 @@ public:
 
   TDoubleParamP getPosition(int index) const;
   TPixelParamP getColor(int index) const;
+
+  // Reattach retained stop parameters when restoring structural undo history.
+  // The parameters are shared, not cloned; observers receive one ramp change.
+  void setKeyParams(
+      const std::vector<std::pair<TDoubleParamP, TPixelParamP>> &keys);
 
   void setValue(double frame, int index, double s, const TPixel32 &color,
                 bool undoing = false);
@@ -102,9 +108,9 @@ class DVAPI TSpectrumParamP final
     : public TDerivedSmartPointerT<TSpectrumParam, TParam> {
 public:
   TSpectrumParamP() {}
-  TSpectrumParamP(int keyCount, TSpectrum::ColorKey keys[])
+  TSpectrumParamP(std::vector<TSpectrum::ColorKey> const &keys)
       : TDerivedSmartPointerT<TSpectrumParam, TParam>(
-            new TSpectrumParam(keyCount, keys)) {}
+            new TSpectrumParam(keys)) {}
   TSpectrumParamP(TSpectrumParam *p)
       : TDerivedSmartPointerT<TSpectrumParam, TParam>(p) {}
   TSpectrumParamP(const TParamP &p)

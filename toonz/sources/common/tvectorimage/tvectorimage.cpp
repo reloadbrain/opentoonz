@@ -1,22 +1,26 @@
 
 
 #include "tcurves.h"
-//#include "tpalette.h"
+// #include "tpalette.h"
 #include "tvectorimage.h"
 #include "tvectorimageP.h"
 #include "tstroke.h"
-//#include "tgl.h"
+// #include "tgl.h"
 #include "tvectorrenderdata.h"
 #include "tmathutil.h"
-//#include "tdebugmessage.h"
+// #include "tdebugmessage.h"
 #include "tofflinegl.h"
-//#include "tcolorstyles.h"
+// #include "tcolorstyles.h"
 #include "tpaletteutil.h"
 #include "tthreadmessage.h"
 #include "tsimplecolorstyles.h"
 #include "tcomputeregions.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <QSet>
 
 //=============================================================================
 typedef TVectorImage::IntersectionBranch IntersectionBranch;
@@ -147,7 +151,7 @@ int TVectorImage::addStrokeToGroup(TStroke *stroke, int strokeIndex) {
 
 //-----------------------------------------------------------------------------
 
-int TVectorImage::addStroke(TStroke *stroke, bool discardPoints) {
+int TVectorImage::addStroke(TStroke *stroke, bool discardPoints, bool underAll) {
   if (discardPoints) {
     TRectD bBox = stroke->getBBox();
     if (bBox.x0 == bBox.x1 && bBox.y0 == bBox.y1)  // empty stroke: discard
@@ -158,9 +162,19 @@ int TVectorImage::addStroke(TStroke *stroke, bool discardPoints) {
     int i;
     for (i = m_imp->m_strokes.size() - 1; i >= 0; i--)
       if (m_imp->m_insideGroup.isParentOf(m_imp->m_strokes[i]->m_groupId)) {
-        m_imp->insertStrokeAt(
-            new VIStroke(stroke, m_imp->m_strokes[i]->m_groupId), i + 1);
-        return i + 1;
+        if (underAll) {
+          int j = 0;
+          for (j = i - 1; j >= 0 && m_imp->m_insideGroup.isParentOf(
+                                        m_imp->m_strokes[j]->m_groupId);
+               j--);
+          m_imp->insertStrokeAt(
+              new VIStroke(stroke, m_imp->m_strokes[j + 1]->m_groupId), j + 1);
+          return j + 1;
+        } else {
+          m_imp->insertStrokeAt(
+              new VIStroke(stroke, m_imp->m_strokes[i]->m_groupId), i + 1);
+          return i + 1;
+        }
       }
   }
 
@@ -170,10 +184,59 @@ int TVectorImage::addStroke(TStroke *stroke, bool discardPoints) {
     gid = TGroupId(this, true);
   else
     gid = m_imp->m_strokes.back()->m_groupId;
+  
+  if (underAll) {
+    m_imp->insertStrokeAt(new VIStroke(stroke, gid), 0);
+    m_imp->m_areValidRegions = false;
+    return 0;
+  } else {
+    m_imp->m_areValidRegions = false;
+    m_imp->m_strokes.push_back(new VIStroke(stroke, gid));
+    return m_imp->m_strokes.size() - 1;
+  }
+}
 
-  m_imp->m_strokes.push_back(new VIStroke(stroke, gid));
+int TVectorImage::addStrokeBelow(TStroke *stroke, const QSet<int> &aboveStyles,
+                                 bool discardPoints) {
+  if (aboveStyles.isEmpty())
+    return addStroke(stroke, discardPoints);
+  if (discardPoints) {
+    TRectD bBox = stroke->getBBox();
+    if (bBox.x0 == bBox.x1 && bBox.y0 == bBox.y1)  // empty stroke: discard
+      return -1;
+  }
+
+  if (m_imp->m_insideGroup != TGroupId()) {
+    int i;
+    for (i = m_imp->m_strokes.size() - 1; i >= 0; i--)
+      if (m_imp->m_insideGroup.isParentOf(m_imp->m_strokes[i]->m_groupId)) {
+        int j = 0;
+        for (j = i - 1;
+             j >= 0 &&
+             m_imp->m_insideGroup.isParentOf(m_imp->m_strokes[j]->m_groupId) &&
+             aboveStyles.contains(m_imp->m_strokes[j]->m_s->getStyle());
+             j--);
+        m_imp->insertStrokeAt(
+            new VIStroke(stroke, m_imp->m_strokes[j + 1]->m_groupId), j + 1);
+        return j + 1;
+      }
+  }
+
+  TGroupId gid;
+  if (m_imp->m_strokes.empty() ||
+      m_imp->m_strokes.back()->m_groupId.isGrouped() != 0)
+    gid = TGroupId(this, true);
+  else
+      gid = m_imp->m_strokes.back()->m_groupId;
+
+  int i;
+  for (i = m_imp->m_strokes.size() - 1;
+       i >= 0 && !isStrokeGrouped(i) &&
+       aboveStyles.contains(m_imp->m_strokes[i]->m_s->getStyle());
+       i--);
+  m_imp->insertStrokeAt(new VIStroke(stroke, gid), i + 1);
   m_imp->m_areValidRegions = false;
-  return m_imp->m_strokes.size() - 1;
+  return i + 1;
 }
 
 //-----------------------------------------------------------------------------
@@ -572,16 +635,14 @@ TRectD TVectorImage::getBBox() const {
   TRectD bbox;
 
   for (UINT i = 0; i < strokeCount; ++i) {
-    TRectD r           = m_imp->m_strokes[i]->m_s->getBBox();
+    TStroke *stroke    = m_imp->m_strokes[i]->m_s;
     TColorStyle *style = 0;
-    if (plt) style     = plt->getStyle(m_imp->m_strokes[i]->m_s->getStyle());
-    if (dynamic_cast<TRasterImagePatternStrokeStyle *>(style) ||
-        dynamic_cast<TVectorImagePatternStrokeStyle *>(
-            style))  // con i pattern style, il render a volte taglia sulla bbox
-                     // dello stroke....
-      // aumento la bbox della meta' delle sue dimensioni:pezzaccia.
-      r  = r.enlarge(std::max(r.getLx() * 0.25, r.getLy() * 0.25));
-    bbox = ((i == 0) ? r : bbox + r);
+    if (plt) style = plt->getStyle(m_imp->m_strokes[i]->m_s->getStyle());
+    if (!style) continue;
+    // reimplemented in TRasterImagePatternStrokeStyle,
+    // TVectorImagePatternStrokeStyle and FlowLineStrokeStyle
+    TRectD r = style->getStrokeBBox(stroke);
+    bbox     = ((i == 0) ? r : bbox + r);
   }
 
   return bbox;
@@ -617,14 +678,14 @@ bool TVectorImage::getNearestStroke(const TPointD &p, double &outW,
 
 //-----------------------------------------------------------------------------
 
-#if defined(LINUX) || defined(MACOSX)
+#if defined(LINUX) || defined(FREEBSD) || defined(MACOSX)
 void TVectorImage::render(const TVectorRenderData &rd, TRaster32P &ras) {
   // hardRenderVectorImage(rd,ras,this);
 }
 #endif
 
 //-----------------------------------------------------------------------------
-//#include "timage_io.h"
+// #include "timage_io.h"
 
 TRaster32P TVectorImage::render(bool onlyStrokes) {
   TRect bBox = convert(getBBox());
@@ -681,7 +742,7 @@ int TVectorImage::fillStrokes(const TPointD &p, int styleId) {
   double outW, dist2;
 
   if (getNearestStroke(p, outW, index, dist2, true)) {
-    double thick           = getStroke(index)->getThickPoint(outW).thick * 1.25;
+    double thick = getStroke(index)->getThickPoint(outW).thick * 1.25;
     if (thick < 0.5) thick = 0.5;
 
     if (dist2 > thick * thick) return -1;
@@ -826,8 +887,7 @@ bool TVectorImage::Imp::selectFill(const TRectD &selArea, TStroke *s,
     for (UINT i = 0; i < m_regions.size(); i++) {
       int index, j = 0;
 
-      do
-        index = m_regions[i]->getEdge(j++)->m_index;
+      do index = m_regions[i]->getEdge(j++)->m_index;
       while (index < 0 && j < (int)m_regions[i]->getEdgeCount());
       // if index<0, means that the region is purely of autoclose strokes!
       if (m_insideGroup != TGroupId() && index >= 0 &&
@@ -936,18 +996,50 @@ void transferColors(const std::list<TEdge *> &oldList,
   if (newList.empty() || oldList.empty()) return;
 
   std::list<TEdge *>::const_iterator it;
-// unused variable
-#if 0 
-list<TEdge*>::const_iterator it1;
-#endif
   double totLength;
   if (isStrokeChanged) totLength = newList.front()->m_s->getLength();
+
+  std::vector<TEdge *> oldEdges(oldList.begin(), oldList.end());
+  int oldCount = (int)oldEdges.size();
+
+  // The extents of the old edges, as fractions of their stroke's length, are
+  // computed once instead of for every new edge.
+  std::vector<std::pair<double, double>> oldExtents(oldCount);
+  std::vector<bool> hasOldExtent(oldCount, false);
+  auto oldExtent = [&](int k) -> const std::pair<double, double> & {
+    if (!hasOldExtent[k]) {
+      const TEdge *e = oldEdges[k];
+      double w0 = std::min(e->m_w0, e->m_w1), w1 = std::max(e->m_w0, e->m_w1);
+      if (isStrokeChanged) {
+        double totLength1 = e->m_s->getLength();
+        oldExtents[k]     = {e->m_s->getLength(w0) / totLength1,
+                             e->m_s->getLength(w1) / totLength1};
+      } else
+        oldExtents[k] = {w0, w1};
+      hasOldExtent[k] = true;
+    }
+    return oldExtents[k];
+  };
+
+  // An old edge gives a new one its color only if their extents overlap. With
+  // many old edges, those of each direction are sorted by extent to find the
+  // overlapping ones, which are then tested in their order in oldList.
+  bool useIndex = oldCount > 16;
+  if (isStrokeChanged)
+    for (const TEdge *e : oldEdges)
+      if (!e->m_s) useIndex = false;
+
+  struct Index {
+    bool m_built = false;
+    std::vector<int> m_edges;         // sorted by extent start
+    std::vector<double> m_starts;     // their extent starts
+    std::vector<double> m_maxEnds;    // max extent end up to each one
+    std::vector<int> m_alwaysTested;  // edges with NaN extents
+  } indexes[2];                       // [reversed]
+  std::vector<int> candidates;
+
   for (it = newList.begin(); it != newList.end(); ++it) {
     int newStyle = -1;  // ErrorStyle;
-// unused variable
-#if 0 
-  int styleId = (*it)->m_styleId;
-#endif
     if (!overwriteColor && (*it)->m_styleId != 0) continue;
     bool reversed;
     double deltaMax = 0.005;
@@ -970,38 +1062,61 @@ list<TEdge*>::const_iterator it1;
         l0 = (*it)->m_w0;
         l1 = (*it)->m_w1;
       }
-      // w0 = (*it)->m_w0;
-      // w1 = (*it)->m_w1;
     }
 
-    std::list<TEdge *>::const_iterator it1 = oldList.begin();
-    for (; it1 != oldList.end(); ++it1) {
-// unused variable
-#if 0
-      TEdge*e = *it1;
-#endif
-      if (/*(*it1)->m_styleId==0 ||*/
-          (reversed && (*it1)->m_w0 < (*it1)->m_w1) ||
-          (!reversed && (*it1)->m_w0 > (*it1)->m_w1))
-        continue;
-      double _l0, _l1;
-      if (isStrokeChanged) {
-        double totLength1 = (*it1)->m_s->getLength();
-
-        _l0 = (*it1)->m_s->getLength(std::min((*it1)->m_w0, (*it1)->m_w1)) /
-              totLength1;
-        _l1 = (*it1)->m_s->getLength(std::max((*it1)->m_w0, (*it1)->m_w1)) /
-              totLength1;
-      } else {
-        _l0 = std::min((*it1)->m_w0, (*it1)->m_w1);
-        _l1 = std::max((*it1)->m_w0, (*it1)->m_w1);
-      }
-      double delta = std::min(l1, _l1) - std::max(l0, _l0);
+    auto isOtherDirection = [&](int k) {
+      const TEdge *e = oldEdges[k];
+      return (reversed && e->m_w0 < e->m_w1) ||
+             (!reversed && e->m_w0 > e->m_w1);
+    };
+    auto test = [&](int k) {
+      const std::pair<double, double> &extent = oldExtent(k);
+      double delta = std::min(l1, extent.second) - std::max(l0, extent.first);
       if (delta > deltaMax) {
         deltaMax = delta;
-        newStyle = (*it1)->m_styleId;
+        newStyle = oldEdges[k]->m_styleId;
       }
+    };
+
+    if (!useIndex) {
+      for (int k = 0; k < oldCount; ++k)
+        if (!isOtherDirection(k)) test(k);
+    } else if (!std::isnan(l0) && !std::isnan(l1)) {  // else no delta > 0
+      Index &index = indexes[reversed];
+      if (!index.m_built) {
+        for (int k = 0; k < oldCount; ++k) {
+          if (isOtherDirection(k)) continue;
+          const std::pair<double, double> &extent = oldExtent(k);
+          if (std::isnan(extent.first) || std::isnan(extent.second))
+            index.m_alwaysTested.push_back(k);
+          else
+            index.m_edges.push_back(k);
+        }
+        std::stable_sort(index.m_edges.begin(), index.m_edges.end(),
+                         [&](int a, int b) {
+                           return oldExtents[a].first < oldExtents[b].first;
+                         });
+        double maxEnd = -std::numeric_limits<double>::infinity();
+        for (int k : index.m_edges) {
+          index.m_starts.push_back(oldExtents[k].first);
+          maxEnd = std::max(maxEnd, oldExtents[k].second);
+          index.m_maxEnds.push_back(maxEnd);
+        }
+        index.m_built = true;
+      }
+
+      // The edges starting before l1 and ending after l0.
+      candidates = index.m_alwaysTested;
+      int n =
+          std::lower_bound(index.m_starts.begin(), index.m_starts.end(), l1) -
+          index.m_starts.begin();
+      for (int i = n - 1; i >= 0 && index.m_maxEnds[i] > l0; --i)
+        if (oldExtents[index.m_edges[i]].second > l0)
+          candidates.push_back(index.m_edges[i]);
+      std::sort(candidates.begin(), candidates.end());
+      for (int k : candidates) test(k);
     }
+
     if (newStyle >= 0)  // !=ErrorStyle)
     {
       if ((*it)->m_r)
@@ -1031,11 +1146,11 @@ bool TVectorImage::Imp::areWholeGroups(const std::vector<int> &indexes) const {
   UINT i, j;
   for (i = 0; i < indexes.size(); i++) {
     if (m_strokes[indexes[i]]->m_isNewForFill) return false;
-    if (!m_strokes[indexes[i]]->m_groupId.isGrouped() != 0) return false;
+    if (!m_strokes[indexes[i]]->m_groupId.isGrouped()) return false;
     for (j = 0; j < m_strokes.size(); j++) {
       int ret = areDifferentGroup(indexes[i], false, j, false);
-      if (ret == -1 ||
-          ret >= 1 && find(indexes.begin(), indexes.end(), j) == indexes.end())
+      if (ret == -1 || (ret >= 1 && find(indexes.begin(), indexes.end(), j) ==
+                                        indexes.end()))
         return false;
     }
   }
@@ -1082,7 +1197,7 @@ void TVectorImage::Imp::notifyChangedStrokes(
 
     std::list<TEdge *>::iterator it = s->m_edgeList.begin();
     for (; it != s->m_edgeList.end(); it++) {
-      TEdge *e                            = new TEdge(**it, false);
+      TEdge *e = new TEdge(**it, false);
       if (!oldStrokeArray.empty()) e->m_s = oldStrokeArray[i];
       oldEdgeListArray[i].push_back(e);  // bisogna allocare nuovo edge,
                                          // perche'la eraseIntersection poi lo
@@ -1092,11 +1207,10 @@ void TVectorImage::Imp::notifyChangedStrokes(
     s->m_edgeList.clear();
   }
 
-  for (i = 0; i < (int)strokeIndexArray.size(); i++) {
-    eraseIntersection(strokeIndexArray[i]);
-    if (!m_notIntersectingStrokes)
+  eraseIntersections(strokeIndexArray);
+  if (!m_notIntersectingStrokes)
+    for (i = 0; i < (int)strokeIndexArray.size(); i++)
       m_strokes[strokeIndexArray[i]]->m_isNewForFill = true;
-  }
 
   computeRegions();  // m_imp->m_strokes, m_imp->m_regions);
 
@@ -1114,7 +1228,7 @@ void TVectorImage::Imp::notifyChangedStrokes(
 
 //-----------------------------------------------------------------------------
 
-void TVectorImage::findRegions(bool fromSwf) {
+void TVectorImage::findRegions() {
   // for (int i=0; i<(int)m_imp->m_strokes.size(); i++)
   //  {
   //  m_imp->eraseIntersection(i);
@@ -1219,8 +1333,8 @@ VIStroke::VIStroke(const VIStroke &s, bool sameId)
 
 //-----------------------------------------------------------------------------
 
-void TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
-                              bool sameStrokeId) {
+int TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
+                             bool sameStrokeId) {
   QMutexLocker sl(m_imp->m_mutex);
 
 #ifdef _DEBUG
@@ -1243,16 +1357,16 @@ void TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
   // mettere comunque un test qui
   if (srcPlt) mergePalette(tarPlt, styleTable, srcPlt, usedStyles);
 
-  mergeImage(img, affine, styleTable, sameStrokeId);
+  return mergeImage(img, affine, styleTable, sameStrokeId);
 }
 
 //-----------------------------------------------------------------------------
 
-void TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
-                              const std::map<int, int> &styleTable,
-                              bool sameStrokeId) {
+int TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
+                             const std::map<int, int> &styleTable,
+                             bool sameStrokeId) {
   int imageSize = img->getStrokeCount();
-  if (imageSize == 0) return;
+  if (imageSize == 0) return 0;
   QMutexLocker sl(m_imp->m_mutex);
 
   m_imp->m_computedAlmostOnce |= img->m_imp->m_computedAlmostOnce;
@@ -1268,20 +1382,23 @@ void TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
       TGroupId())  // if is inside a group, new image is put in that group.
   {
     TGroupId groupId;
-    for (i = m_imp->m_strokes.size() - 1; i >= 0; i--)
+    for (i = m_imp->m_strokes.size() - 1; i >= 0; i--) {
       if (m_imp->m_insideGroup.isParentOf(m_imp->m_strokes[i]->m_groupId)) {
         insertAt = i + 1;
         groupId  = m_imp->m_strokes[i]->m_groupId;
         break;
       }
-    if (insertAt != 0)
-      for (i = 0; i < (int)img->m_imp->m_strokes.size(); i++)
-        if (!img->m_imp->m_strokes[i]->m_groupId.isGrouped())
+    }
+    if (insertAt != 0) {
+      for (i = 0; i < (int)img->m_imp->m_strokes.size(); i++) {
+        if (!img->m_imp->m_strokes[i]->m_groupId.isGrouped()) {
           img->m_imp->m_strokes[i]->m_groupId = groupId;
-        else
+        } else {
           img->m_imp->m_strokes[i]->m_groupId =
               TGroupId(groupId, img->m_imp->m_strokes[i]->m_groupId);
-
+        }
+      }
+    }
   }
 
   // si fondono l'ultimo gruppo ghost della vecchia a e il primo della nuova
@@ -1348,6 +1465,8 @@ void TVectorImage::mergeImage(const TVectorImageP &img, const TAffine &affine,
 #ifdef _DEBUG
   checkIntersections();
 #endif
+
+  return insertAt;
 }
 
 //-----------------------------------------------------------------------------
@@ -1939,7 +2058,7 @@ assert(m_strokes[strokeIndex-wSize+1]->m_edgeList.empty());*/
 //-----------------------------------------------------------------------------
 
 static void computeEdgeList(TStroke *newS, const std::list<TEdge *> &edgeList1,
-                            bool join1AtBegin,
+                            bool join1AtBegin, bool stroke1isFlipped,
                             const std::list<TEdge *> &edgeList2,
                             bool join2AtBegin, std::list<TEdge *> &edgeList) {
   std::list<TEdge *>::const_iterator it;
@@ -1947,11 +2066,17 @@ static void computeEdgeList(TStroke *newS, const std::list<TEdge *> &edgeList1,
   if (!edgeList1.empty()) {
     TStroke *s1    = edgeList1.front()->m_s;
     double length1 = s1->getLength();
-    ;
+
+    double offset = newS->getLength(newS->getW(s1->getPoint(0.0)));
 
     for (it = edgeList1.begin(); it != edgeList1.end(); ++it) {
       double l0 = s1->getLength((*it)->m_w0), l1 = s1->getLength((*it)->m_w1);
-      if (join1AtBegin) l0 = length1 - l0, l1 = length1 - l1;
+      if (join1AtBegin) {
+        if (stroke1isFlipped)
+          l0 = length1 - l0, l1 = length1 - l1;
+        else
+          l0 = offset + l0, l1 = offset + l1;
+      }
 
       TEdge *e         = new TEdge();
       e->m_toBeDeleted = true;
@@ -1987,7 +2112,7 @@ static void computeEdgeList(TStroke *newS, const std::list<TEdge *> &edgeList1,
 //-----------------------------------------------------------------------------
 #ifdef _DEBUG
 
-//#include "tpalette.h"
+// #include "tpalette.h"
 #include "tcolorstyles.h"
 
 void printEdges(std::ofstream &os, char *str, TPalette *plt,
@@ -2023,12 +2148,12 @@ void TVectorImage::Imp::printStrokes(std::ofstream &os) {
 
 //-----------------------------------------------------------------------------
 
-TStroke *TVectorImage::removeEndpoints(int strokeIndex) {
-  return m_imp->removeEndpoints(strokeIndex);
+TStroke *TVectorImage::removeEndpoints(int strokeIndex, double *offset) {
+  return m_imp->removeEndpoints(strokeIndex, offset);
 }
 
-void TVectorImage::restoreEndpoints(int index, TStroke *oldStroke) {
-  m_imp->restoreEndpoints(index, oldStroke);
+void TVectorImage::restoreEndpoints(int index, TStroke *oldStroke, double offset) {
+  m_imp->restoreEndpoints(index, oldStroke, offset);
 }
 
 //-----------------------------------------------------------------------------
@@ -2067,15 +2192,16 @@ VIStroke *TVectorImage::Imp::extendStrokeSmoothly(int index,
   }
 
   std::vector<TThickPoint> points(cpCount);
-  for (int i  = 0; i < cpCount - 1; i++)
+  for (int i = 0; i < cpCount - 1; i++)
     points[i] = stroke->getControlPoint((cpIndex == 0) ? cpCount - i - 1 : i);
   points[cpCount - 1] = pos;
+  if (cpIndex == 0) std::reverse(points.begin(), points.end());
 
   TStroke *newStroke = new TStroke(points);
   newStroke->setStyle(styleId);
   newStroke->outlineOptions() = stroke->outlineOptions();
   std::list<TEdge *> oldEdgeList, emptyList;
-  computeEdgeList(newStroke, m_strokes[index]->m_edgeList, cpIndex == 0,
+  computeEdgeList(newStroke, m_strokes[index]->m_edgeList, cpIndex == 0, false,
                   emptyList, 0, oldEdgeList);
 
   std::vector<int> toBeDeleted;
@@ -2107,6 +2233,7 @@ VIStroke *TVectorImage::Imp::extendStroke(int index, const TThickPoint &p,
   TThickPoint tp(p, points[count - 1].thick);
   points[count++] = 0.5 * (stroke->getControlPoint(cpIndex) + tp);
   points[count++] = tp;
+  if (cpIndex == 0) std::reverse(points.begin(), points.end());
 
   TStroke *newStroke = new TStroke(points);
   newStroke->setStyle(stroke->getStyle());
@@ -2116,7 +2243,7 @@ VIStroke *TVectorImage::Imp::extendStroke(int index, const TThickPoint &p,
 
   if (m_computedAlmostOnce)
     computeEdgeList(newStroke, m_strokes[index]->m_edgeList, cpIndex == 0,
-                    emptyList, false, oldEdgeList);
+                    false, emptyList, false, oldEdgeList);
 
   std::vector<int> toBeDeleted;
   toBeDeleted.push_back(index);
@@ -2149,22 +2276,32 @@ VIStroke *TVectorImage::Imp::joinStroke(int index1, int index2, int cpIndex1,
   int cpCount2 = stroke2->getControlPointCount();
   int styleId  = stroke1->getStyle();
 
-  int count = 0;
-  std::vector<TThickPoint> points(cpCount1 +
-                                  ((index1 != index2) ? cpCount2 : 1) + 1);
+  // check if the both ends are at the same position
+  bool isSamePos = isAlmostZero(tdistance2(stroke1->getControlPoint(cpIndex1),
+                                           stroke2->getControlPoint(cpIndex2)));
+  // connecting the ends in the same shape at the same position
+  // means just making the shape self-looped
+  if (isSamePos && index1 == index2) {
+    stroke1->setSelfLoop();
+    return m_strokes[index1];
+  }
+
+  std::vector<TThickPoint> points;
   int i, incr = (cpIndex1 == 0) ? -1 : 1;
-  for (i = ((cpIndex1 == 0) ? cpCount1 - 1 : 0); i != cpIndex1 + incr;
-       i += incr)
-    points[count++] = stroke1->getControlPoint(i);
-  points[count++]   = 0.5 * (stroke1->getControlPoint(cpIndex1) +
-                           stroke2->getControlPoint(cpIndex2));
+  int start = ((cpIndex1 == 0) ? cpCount1 - 1 : 0);
+  int end   = (isSamePos) ? cpIndex1 : cpIndex1 + incr;
+  for (i = start; i != end; i += incr)
+    points.push_back(stroke1->getControlPoint(i));
+  points.push_back(0.5 * (stroke1->getControlPoint(cpIndex1) +
+                          stroke2->getControlPoint(cpIndex2)));
   if (index1 != index2) {
-    incr = (cpIndex2 == 0) ? 1 : -1;
-    for (i = cpIndex2; i != ((cpIndex2 == 0) ? cpCount2 - 1 : 0) + incr;
-         i += incr)
-      points[count++] = stroke2->getControlPoint(i);
+    incr  = (cpIndex2 == 0) ? 1 : -1;
+    start = (isSamePos) ? cpIndex2 + incr : cpIndex2;
+    end   = ((cpIndex2 == 0) ? cpCount2 - 1 : 0) + incr;
+    for (i = start; i != end; i += incr)
+      points.push_back(stroke2->getControlPoint(i));
   } else
-    points[count++] = stroke2->getControlPoint(cpIndex2);
+    points.push_back(stroke2->getControlPoint(cpIndex2));
 
   TStroke *newStroke = new TStroke(points);
   newStroke->setStyle(styleId);
@@ -2174,7 +2311,7 @@ VIStroke *TVectorImage::Imp::joinStroke(int index1, int index2, int cpIndex1,
   std::list<TEdge *> oldEdgeList, emptyList;
 
   computeEdgeList(
-      newStroke, m_strokes[index1]->m_edgeList, cpIndex1 == 0,
+      newStroke, m_strokes[index1]->m_edgeList, cpIndex1 == 0, cpIndex1 == 0,
       (index1 != index2) ? m_strokes[index2]->m_edgeList : emptyList,
       cpIndex2 == 0, oldEdgeList);
 
@@ -2214,12 +2351,12 @@ VIStroke *TVectorImage::Imp::joinStrokeSmoothly(int index1, int index2,
   double len1 = q1->getLength();
   assert(len1 >= 0);
   if (len1 <= 0) len1 = 0;
-  double w1           = exp(-len1 * 0.01);
+  double w1 = exp(-len1 * 0.01);
 
   double len2 = q2->getLength();
   assert(len2 >= 0);
   if (len2 <= 0) len2 = 0;
-  double w2           = exp(-len2 * 0.01);
+  double w2 = exp(-len2 * 0.01);
 
   TThickPoint extreme1 = cpIndex1 == 0 ? q1->getThickP0() : q1->getThickP2();
   TThickPoint extreme2 = cpIndex2 == 0 ? q2->getThickP0() : q2->getThickP2();
@@ -2260,7 +2397,7 @@ VIStroke *TVectorImage::Imp::joinStrokeSmoothly(int index1, int index2,
   if (stroke1 == stroke2) {
     std::list<TEdge *> oldEdgeList, emptyList;
     computeEdgeList(stroke1, m_strokes[index1]->m_edgeList, cpIndex1 == 0,
-                    emptyList, false, oldEdgeList);
+                    cpIndex1 == 0, emptyList, false, oldEdgeList);
     eraseIntersection(index1);
     m_strokes[index1]->m_isNewForFill = true;
     stroke1->setSelfLoop();
@@ -2304,7 +2441,8 @@ VIStroke *TVectorImage::Imp::joinStrokeSmoothly(int index1, int index2,
   // m_imp->m_strokes[index2]->m_edgeList);
 
   computeEdgeList(newStroke, m_strokes[index1]->m_edgeList, cpIndex1 == 0,
-                  m_strokes[index2]->m_edgeList, cpIndex2 == 0, oldEdgeList);
+                  cpIndex1 == 0, m_strokes[index2]->m_edgeList, cpIndex2 == 0,
+                  oldEdgeList);
   // printEdges(os, "****edgelist", getPalette(), oldEdgeList);
 
   std::vector<int> toBeDeleted;
@@ -2571,7 +2709,7 @@ int TVectorImage::areDifferentGroup(UINT index1, bool isRegion1, UINT index2,
 
 //-------------------------------------------------------------------
 /*this method is tricky.
-it is not allow to have not-adiacent strokes  of same group.
+it is not allow to have not-adjacent strokes  of same group.
 but it can happen when you group  some already-grouped strokes creating
 sub-groups.
 
@@ -2589,7 +2727,7 @@ after grouping became:
 2
 not allowed!
 
-this method moves strokes, so that  adiacent strokes have same group.
+this method moves strokes, so that adjacent strokes have same group.
 so after calling rearrangeMultiGroup the vi became:
 2
 2
@@ -2807,25 +2945,25 @@ bool TVectorImage::Imp::canMoveStrokes(int strokeIndex, int count,
 
   std::vector<TGroupId> groupsAfterMoving(m_strokes.size());
   if (strokeIndex < moveBefore) {
-    for (i                   = 0; i < strokeIndex; i++)
+    for (i = 0; i < strokeIndex; i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
 
-    for (i                   = strokeIndex + count; i < moveBefore; i++)
+    for (i = strokeIndex + count; i < moveBefore; i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
 
-    for (i                   = strokeIndex; i < strokeIndex + count; i++)
+    for (i = strokeIndex; i < strokeIndex + count; i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
 
-    for (i                   = moveBefore; i < (int)m_strokes.size(); i++)
+    for (i = moveBefore; i < (int)m_strokes.size(); i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
   } else {
-    for (i                   = 0; i < moveBefore; i++)
+    for (i = 0; i < moveBefore; i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
 
-    for (i                   = strokeIndex; i < strokeIndex + count; i++)
+    for (i = strokeIndex; i < strokeIndex + count; i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
 
-    for (i                   = moveBefore; i < strokeIndex; i++)
+    for (i = moveBefore; i < strokeIndex; i++)
       groupsAfterMoving[j++] = m_strokes[i]->m_groupId;
 
     for (i = strokeIndex + count; i < (int)m_strokes.size(); i++)
@@ -2894,8 +3032,8 @@ void TVectorImage::Imp::regroupGhosts(std::vector<int> &changedStrokes) {
       while (i < m_strokes.size() &&
              ((currGroupId.isGrouped(false) != 0 &&
                m_strokes[i]->m_groupId == currGroupId) ||
-              currGroupId.isGrouped(true) != 0 &&
-                  m_strokes[i]->m_groupId.isGrouped(true) != 0)) {
+              (currGroupId.isGrouped(true) != 0 &&
+               m_strokes[i]->m_groupId.isGrouped(true) != 0))) {
         if (m_strokes[i]->m_groupId != currGroupId) {
           m_strokes[i]->m_groupId = currGroupId;
           changedStrokes.push_back(i);
@@ -2948,7 +3086,7 @@ bool containsNoSubregion(const TRegion *r, const TPointD &p) {
   } else
     return false;
 }
-};
+};  // namespace
 
 //------------------------------------------------------
 

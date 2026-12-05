@@ -15,6 +15,10 @@
 // Qt includes
 #include <QDialog>
 
+// TnzQt includes
+#include "toonzqt/dvdialog.h"
+#include "toonzqt/imageutils.h"
+
 // boost includes
 #include <boost/optional.hpp>
 
@@ -31,11 +35,10 @@ class TXshSoundLevel;
 class ToonzScene;
 class TCamera;
 class TPropertyGroup;
+class TXsheet;
 
-namespace DVGui {
-class ProgressDialog;
-}
-
+using namespace DVGui;
+using namespace ImageUtils;
 //====================================================
 
 /*! \file       iocommand.h
@@ -84,6 +87,9 @@ struct LoadResourceArguments {
   {
     TFilePath m_path;  //!< Path of the resource to be loaded.
 
+    // reuse TFrameIds retrieved by FileBrowser
+    std::vector<TFrameId> m_frameIdSet;
+
     boost::optional<LevelOptions>
         m_options;  //!< User-defined properties to be applied as a level.
 
@@ -94,17 +100,27 @@ struct LoadResourceArguments {
 
   enum ImportPolicy  //!  Policy adopted for resources external to current
                      //!  scene.
-  { ASK_USER,        //!< User is prompted for a resolution.
-    IMPORT,          //!< Resources are copied to scene folders (\a overwrites).
-    LOAD,            //!< Resources are loaded from their original paths.
+  {
+    ASK_USER,  //!< User is prompted for a resolution.
+    IMPORT,    //!< Resources are copied to scene folders (\a overwrites).
+    LOAD,      //!< Resources are loaded from their original paths.
+  };
+
+  enum class RenamePolicy {
+    ASK_USER,
+    RENAME,
+    NEVER,
+  };
+
+  enum class ConvertPolicy {
+    ASK_USER,
+    CONVERT,
+    NEVER,
   };
 
 public:
   std::vector<ResourceData>
       resourceDatas;  //!< [\p In/Out]  Data identifying a single resource.
-
-  // reuse TFrameIds retrieved by FileBrowser
-  std::vector<std::vector<TFrameId>> frameIdsSet;
 
   TFilePath castFolder;  //!< [\p In]      Cast panel folder where the resources
                          //! will be inserted.
@@ -120,27 +136,30 @@ public:
 
   ImportPolicy importPolicy;  //!< [\p In]      Policy adopted for resources
                               //! external to current scene.
+  RenamePolicy renamePolicy;
+  ConvertPolicy convertPolicy;  // Convert Raster to TLV
+
   bool expose;  //!< [\p In]      Whether resources must be exposed in the
                 //! xsheet.
 
   std::vector<TXshLevel *> loadedLevels;  //!< [\p Out]     Levels loaded by
                                           //! resource loading procedures.
+
+  TFrameId xFrom, xTo;
+  std::wstring levelName;
+  int step, inc, frameCount;
+  bool doesFileActuallyExist;
+
+  enum CacheRasterBehavior {
+    ON_DEMAND = 0,  // image data will be loaded when needed
+    ALL_ICONS,      // icon data of all frames will be cached at the begininng
+    ALL_ICONS_AND_IMAGES  // both icon and image data of all frames will be
+                          // cached at the begininng
+  } cachingBehavior;
   //! Multiple
   //!               levels \a may be loaded for a single resource data.
 public:
-  /*-
-   * Resourceは常にLoadするように変更（ファイルをプロジェクトフォルダにコピー（=Import）したい場合は、ユーザが手動で行う）
-   * -*/
-  LoadResourceArguments()
-      : row0(-1)
-      , col0(-1)
-      , row1(-1)
-      , col1(-1)
-      , importPolicy(static_cast<ImportPolicy>(
-            Preferences::instance()->getDefaultImportPolicy()))
-      , expose(Preferences::instance()->isAutoExposeEnabled()) {}
-
-  LoadResourceArguments(const TFilePath &fp,
+  LoadResourceArguments(const TFilePath &fp   = TFilePath(),
                         const TFilePath &cast = TFilePath())
       : castFolder(cast)
       , row0(-1)
@@ -149,17 +168,65 @@ public:
       , col1(-1)
       , importPolicy(static_cast<ImportPolicy>(
             Preferences::instance()->getDefaultImportPolicy()))
-      , expose(Preferences::instance()->isAutoExposeEnabled()) {
-    resourceDatas.push_back(fp);
+      , renamePolicy(static_cast<RenamePolicy>(
+            Preferences::instance()->getDefaultRenamePolicy()))
+      , convertPolicy(static_cast<ConvertPolicy>(
+            Preferences::instance()->getDefaultConvertPolicy()))
+      , expose(Preferences::instance()->isAutoExposeEnabled())
+      , xFrom(-1)
+      , xTo(-1)
+      , levelName(L"")
+      , step(-1)
+      , inc(-1)
+      , frameCount(-1)
+      , doesFileActuallyExist(true)
+      , cachingBehavior(ON_DEMAND) {
+    if (!fp.isEmpty()) resourceDatas.push_back(fp);
   }
 };
 
 //------------------------------------------------------------------------
 
-class ConvertingPopup final : public QDialog {
+class ConvertingPopup final : public ProgressDialog {
+private:
+  FrameTaskNotifier *m_notifier = nullptr;
+  TFilePath m_path;
+
 public:
-  ConvertingPopup(QWidget *parent, QString fileName);
-  ~ConvertingPopup();
+  ConvertingPopup(QWidget *parent, TFilePath fp)
+      : ProgressDialog(QString(QObject::tr("Converting %1 to tlv format...")
+                                   .arg(fp.getQString())),
+                       "Cancel", 0, 1, parent)
+      , m_path(fp) {};
+  ConvertingPopup(QWidget *parent, QString str)
+      : ProgressDialog(str, "Cancel", 0, 1, parent) {}
+  ~ConvertingPopup() {
+    if (m_notifier) delete m_notifier;
+  };
+  void setPath(TFilePath filePath) {
+    ProgressDialog::setLabelText(QObject::tr("Converting %1 to tlv format...")
+                                     .arg(filePath.getQString()));
+  };
+  FrameTaskNotifier *getNotifier() {
+    if (m_notifier) delete m_notifier;
+    m_notifier = new FrameTaskNotifier();
+    m_notifier->setParent(this);
+
+    connect(m_notifier, &FrameTaskNotifier::frameCompleted, this,
+            [this](int f) { setValue(f); });
+
+    connect(m_notifier, &FrameTaskNotifier::levelCompleted, this,
+            [this](const TFilePath &fp) {
+              m_path = fp;
+            });
+
+    connect(m_notifier, &FrameTaskNotifier::error, this,
+            [this]() { setLabelText(tr("Error occurred.")); });
+
+    return m_notifier;
+  }
+
+  TFilePath getResultPath() { return m_path; };
 };
 
 //------------------------------------------------------------------------
@@ -177,17 +244,17 @@ bool loadSubScene(const TFilePath &scenePath);
 enum SaveSceneFlags {
   SILENTLY_OVERWRITE = 0x1,
   SAVE_SUBXSHEET     = 0x2,
+  AUTO_SAVE          = 0x4
 };
 
 // ritorna true sse la scena e' stata salvata
 // se fp esiste gia': se (flags&SILENTLY_OVERWRITE) != 0 sovrascrive
 // silenziosamente, altrimenti
 // chiede il permesso all'utente
-// se l'xsheet corrente non e' l'xsheet principale: se (flags&SAVE_SUBXSHEET) ==
-// 0 salva comunque
-// tutta la scena, altrimenti solo il sottoxsheet
+// se l'xsheet corrente non e' l'xsheet principale: se (flags&SAVE_SUBXSHEET)
+// == 0 salva comunque tutta la scena, altrimenti solo il sottoxsheet
 bool saveScene(const TFilePath &fp, int flags);
-bool saveScene();
+bool saveScene(int flags = 0);
 
 bool saveLevel(const TFilePath &fp);
 bool saveLevel();
@@ -195,9 +262,9 @@ bool saveLevel();
 bool saveLevel(const TFilePath &fp, TXshSimpleLevel *sl, bool overwrite);
 bool saveLevel(TXshSimpleLevel *sl);
 
-bool saveAll();
+bool saveAll(int flags = 0);
 
-void saveNonSceneFiles();
+bool saveNonSceneFiles(int flags = 0);
 
 bool saveSound(const TFilePath &fp, TXshSoundLevel *sc, bool overwrite);
 bool saveSound(TXshSoundLevel *sc);
@@ -205,34 +272,32 @@ bool saveSound(TXshSoundLevel *sc);
 /*! \note     Will fallback to loadResourceFolders() in case all
               argument paths are folders.                                 */
 
-enum CacheTlvBehavior {
-  ON_DEMAND = 0,  // image data will be loaded when needed
-  ALL_ICONS,      // icon data of all frames will be cached at the begininng
-  ALL_ICONS_AND_IMAGES  // both icon and image data of all frames will be cached
-                        // at the begininng
-};
-
 int loadResources(
     LoadResourceArguments &args,  //!< Resources to be loaded.
     bool updateRecentFiles =
         true,  //!< Whether Toonz's <I>Recent Files</I> list must be updated.
     LoadResourceArguments::ScopedBlock *sb =
-        0,  //!< Load block. May be nonzero in order to extend block data
-            //!  access and finalization.
-            //!< Loads a group of resources by path.
-            //!  \return  The actually loaded levels count.
-    int xFrom = -1,
-    int xTo = -1, std::wstring levelName = L"", int step = -1, int inc = -1,
-    int frameCount = -1, bool doesFileActuallyExist = true,
-    CacheTlvBehavior cachingBehavior = ON_DEMAND);
+        0  //!< Load block. May be nonzero in order to extend block data
+           //!  access and finalization.
+           //!< Loads a group of resources by path.
+           //!  \return  The actually loaded levels count.
+);
 
 int loadResourceFolders(
     LoadResourceArguments &args,  //!< Resource folders to be loaded.
     LoadResourceArguments::ScopedBlock *sb =
         0  //!< Load block. May be nonzero in order to extend block data
            //!  access and finalization.
-    );     //!< Loads the specified folders in current xsheet.
+);         //!< Loads the specified folders in current xsheet.
            //!  \return  The actually loaded levels count.
+
+void renameResources(std::vector<LoadResourceArguments::ResourceData> &rds,
+                     bool askUser = true);
+
+void convertNAARaster2TLV(std::vector<LoadResourceArguments::ResourceData> &rds,
+                          bool askUser = true, double dpi = 0,
+                          bool appendPalette = true);
+
 bool exposeLevel(TXshSimpleLevel *sl, int row, int col, bool insert = false,
                  bool overWrite = false);
 bool exposeLevel(TXshSimpleLevel *sl, int row, int col,
@@ -241,8 +306,8 @@ bool exposeLevel(TXshSimpleLevel *sl, int row, int col,
 
 // se e' necessario salvare la scena chiede il permesso all'utente
 // (save,discard,cancel).
-// Ritorna false se l'utente ha risposto Cancel o se il salvataggio della scena
-// e' fallito per qualche motivo
+// Ritorna false se l'utente ha risposto Cancel o se il salvataggio della
+// scena e' fallito per qualche motivo
 bool saveSceneIfNeeded(QString msg);
 
 //! Create and expose column with comment in \b commentList.
@@ -256,8 +321,9 @@ bool importLipSync(TFilePath levelPath, QList<TFrameId> frameList,
 // cast.
 // if the cast contains the level specified with $scenefolder alias,
 // open a warning popup notifying that such level will lose link.
-bool takeCareSceneFolderItemsOnSaveSceneAs(ToonzScene *scene,
-                                           const TFilePath &newPath);
+bool takeCareSceneFolderItemsOnSaveSceneAs(
+    ToonzScene *scene, const TFilePath &newPath, TXsheet *subxsh,
+    QHash<TXshLevel *, TFilePath> &orgLevelPaths);
 
 }  // namespace IoCmd
 

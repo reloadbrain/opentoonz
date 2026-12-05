@@ -6,6 +6,7 @@
 // TnzQt includes
 #include "toonzqt/dvdialog.h"
 #include "toonzqt/selection.h"
+#include "saveloadqsettings.h"
 
 // Qt includes
 #include <QScrollArea>
@@ -21,6 +22,7 @@ class TFilmstripSelection;
 class FilmstripFrameHeadGadget;
 class TXshSimpleLevel;
 class QComboBox;
+class QTimer;
 class InbetweenDialog;
 class TXshLevel;
 class SceneViewer;
@@ -41,12 +43,14 @@ class FilmstripFrames final : public QFrame, public TSelection::View {
   Q_OBJECT
 
 public:
-#if QT_VERSION >= 0x050500
-  FilmstripFrames(QScrollArea *parent = 0, Qt::WindowFlags flags = 0);
-#else
-  FilmstripFrames(QScrollArea *parent = 0, Qt::WFlags flags = 0);
-#endif
+  FilmstripFrames(QScrollArea *parent   = 0,
+                  Qt::WindowFlags flags = Qt::WindowFlags());
   ~FilmstripFrames();
+
+  bool m_isVertical           = true;
+  bool m_showNavigator        = true;
+  bool m_showComboBox         = true;
+  bool m_responsiveThumbnails = true;
 
   void setBGColor(const QColor &color) { m_bgColor = color; }
   QColor getBGColor() const { return m_bgColor; }
@@ -61,9 +65,15 @@ public:
   QSize getIconSize() const { return m_iconSize; }
   int getFrameLabelWidth() const { return m_frameLabelWidth; }
 
+  bool isOutOfBounds(int n) const;
+
   // convert mouse coordinate y to a frame index and vice versa
   int y2index(int y) const;
   int index2y(int index) const;
+
+  // convert mouse coordinate x to a frame index and vice versa
+  int x2index(int x) const;
+  int index2x(int index) const;
 
   // returns the frame id of the provided index if index >= 0
   // otherwise returns TFrameId()
@@ -75,6 +85,9 @@ public:
   // returns the height of all frames plus a blank one
   int getFramesHeight() const;
 
+  // returns the width of all frames plus a blank one
+  int getFramesWidth() const;
+
   // aggiorna le dimensioni del QWidget in base al numero di fotogrammi del
   // livello
   // la dimensione verticale e' sempre >= minimumHeight. Questo permette di
@@ -83,6 +96,7 @@ public:
   // se minimumHeight == -1 viene utilizzato
   // visibleRegion().boundingRect().bottom()
   void updateContentHeight(int minimumHeight = -1);
+  void updateContentWidth(int minimumHeight = -1);
 
   // makes sure that the indexed frame is visible (scrolling if necessary)
   void showFrame(int index);
@@ -92,7 +106,7 @@ public:
   // lo scroll e' illimitato verso il basso. aggiorna contentHeight
   void scroll(int dy);
 
-  // overriden from TSelection::View
+  // overridden from TSelection::View
   void onSelectionChanged() override { update(); }
 
   enum SelectionMode {
@@ -105,7 +119,21 @@ public:
   };
   void select(int index, SelectionMode mode = SIMPLE_SELECT);
 
-  int getOneFrameHeight();
+  int getOneFrameHeight() const;
+  int getOneFrameWidth() const;
+  void setOrientation(bool isVertical);
+  void setNavigator(bool showNavigator);
+  void setComboBox(bool showComboBox);
+  void setResponsiveThumbnails(bool responsive);
+  bool isResponsiveThumbnails() const { return m_responsiveThumbnails; }
+  void updateIconLayout();
+
+signals:
+  void orientationToggledSignal(bool);
+  void comboBoxToggledSignal();
+  void navigatorToggledSignal();
+  void responsiveThumbnailsToggledSignal(bool responsive);
+  void levelSelectedSignal(int);
 
 protected:
   void showEvent(QShowEvent *) override;
@@ -131,11 +159,10 @@ protected:
   void stopAutoPanning();
   void timerEvent(QTimerEvent *) override;
   TFrameId getCurrentFrameId();
-  void getViewer();
   void contextMenuEvent(QContextMenuEvent *event) override;
 
   void startDragDrop();
-
+  void createSelectLevelMenu(QMenu *menu);
   void inbetween();
 
   void execNavigatorPan(const QPoint &point);
@@ -145,6 +172,14 @@ protected slots:
   void onLevelChanged();
   void onLevelSwitched(TXshLevel *);
   void onFrameSwitched();
+  void getViewer();
+  void orientationToggled(bool);
+  void comboBoxToggled(bool);
+  void navigatorToggled(bool);
+  void responsiveThumbnailsToggled(bool);
+  void levelSelected(int);
+  void onViewerAboutToBeDestroyed();
+  void commitResponsiveRenderSize();
 
 private:
   // QSS Properties
@@ -166,7 +201,6 @@ private:
   FilmstripFrameHeadGadget *m_frameHeadGadget;
   InbetweenDialog *m_inbetweenDialog;
   SceneViewer *m_viewer;
-  bool m_isGhibli              = false;
   bool m_justStartedSelection  = false;
   int m_indexForResetSelection = -1;
   bool m_allowResetSelection   = false;
@@ -175,8 +209,17 @@ private:
 
   QPoint m_pos;  //!< Last mouse position.
 
-  const QSize m_iconSize;
+  QSize m_prefIconSize;
+  QSize m_iconSize;
+  QSize m_renderIconSize;
   const int m_frameLabelWidth;
+
+  QTimer *m_responsiveRenderTimer = nullptr;
+
+  void updateContentConstraints();
+  void scheduleResponsiveRenderCommit();
+  static QSize quantizeResponsiveRenderSize(const QSize &layout,
+                                            const QSize &pref, bool vertical);
 
   std::pair<int, int> m_selectingRange;
 
@@ -197,7 +240,7 @@ private:
 // Filmstrip
 //-----------------------------------------------------------------------------
 
-class Filmstrip final : public QWidget {
+class Filmstrip final : public QWidget, public SaveLoadQSettings {
   Q_OBJECT
 
   FilmstripFrames *m_frames;
@@ -207,16 +250,21 @@ class Filmstrip final : public QWidget {
 
   std::vector<TXshSimpleLevel *> m_levels;
   std::map<TXshSimpleLevel *, TFrameId> m_workingFrames;
+  bool m_isVertical           = true;
+  bool m_showNavigator        = true;
+  bool m_showComboBox         = true;
+  bool m_responsiveThumbnails = true;
 
 public:
-#if QT_VERSION >= 0x050500
-  Filmstrip(QWidget *parent = 0, Qt::WindowFlags flags = 0);
-#else
-  Filmstrip(QWidget *parent = 0, Qt::WFlags flags = 0);
-#endif
+  Filmstrip(QWidget *parent = 0, Qt::WindowFlags flags = Qt::WindowFlags());
   ~Filmstrip();
 
+  // SaveLoadQSettings
+  virtual void save(QSettings &settings) const override;
+  virtual void load(QSettings &settings) override;
+
 protected:
+  void setOrientation(bool isVertical);
   void showEvent(QShowEvent *) override;
   void hideEvent(QHideEvent *) override;
   void resizeEvent(QResizeEvent *) override;
@@ -238,6 +286,10 @@ public slots:
   void onChooseLevelComboChanged(int index);
 
   void onFrameSwitched();
+  void orientationToggled(bool);
+  void comboBoxToggled();
+  void navigatorToggled();
+  void responsiveThumbnailsToggled(bool responsive);
 
 private:
   void updateWindowTitle();

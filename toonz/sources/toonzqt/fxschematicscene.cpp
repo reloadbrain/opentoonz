@@ -21,7 +21,6 @@
 #include "toonz/tcolumnfx.h"
 #include "toonz/txshpalettecolumn.h"
 #include "toonz/txshzeraryfxcolumn.h"
-#include "toonz/fxcommand.h"
 #include "toonz/txsheethandle.h"
 #include "toonz/tfxhandle.h"
 #include "toonz/tscenehandle.h"
@@ -44,6 +43,9 @@
 #include <QMenu>
 #include <QApplication>
 #include <QGraphicsSceneContextMenuEvent>
+#include <QGraphicsSceneDragDropEvent>
+#include <QMimeData>
+#include <QStack>
 
 TEnv::IntVar IconifyFxSchematicNodes("IconifyFxSchematicNodes", 0);
 
@@ -160,6 +162,20 @@ QList<TFxP> getRoots(const QList<TFxP> &fxs, TFxSet *terminals) {
     if (isRoot) roots.append(fx);
   }
   return roots;
+}
+
+bool resizingNodes = false;
+bool updatingScene = false;
+
+bool nodePosDefined(const TFx *fx1, const TFx *fx2) {
+  bool isPosDefined[2] = {
+      fx1->getAttributes()->getDagNodePos() != TConst::nowhere,
+      fx2->getAttributes()->getDagNodePos() != TConst::nowhere};
+
+  if (isPosDefined[0] == isPosDefined[1])
+    return fx1->getIdentifier() < fx2->getIdentifier();
+  else
+    return isPosDefined[0];
 }
 
 }  // namespace
@@ -308,7 +324,10 @@ FxSchematicScene::FxSchematicScene(QWidget *parent)
     , m_currentFxNode(0)
     , m_gridDimension(eSmall)
     , m_isNormalIconView(!IconifyFxSchematicNodes)
-    , m_viewer() {
+    , m_viewer()
+    , m_dragDropAction(DragDropAction::None)
+    , m_litLink(0)
+    , m_litNode(0) {
   m_viewer = (SchematicViewer *)parent;
 
   m_selection = new FxSelection();
@@ -353,10 +372,13 @@ void FxSchematicScene::setApplication(TApplication *app) {
 //------------------------------------------------------------------
 
 void FxSchematicScene::updateScene() {
+  if (updatingScene) return;
+  updatingScene = true;
   if (!views().empty()) m_disconnectionLinks.clearAll();
   m_connectionLinks.clearAll();
   m_selectionOldPos.clear();
 
+  clearDropHighlights();
   clearSelection();
   clearAllItems();
 
@@ -421,6 +443,7 @@ void FxSchematicScene::updateScene() {
   }
 
   // Add normalFx
+  QList<TFx *> fxsToBePlaced;
   for (i = 0; i < fxSet->getFxCount(); i++) {
     TFx *fx         = fxSet->getFx(i);
     TMacroFx *macro = dynamic_cast<TMacroFx *>(fx);
@@ -440,9 +463,34 @@ void FxSchematicScene::updateScene() {
       }
       continue;
     }
+    fxsToBePlaced.append(fx);
+  }
+
+  // sorting fxs so that fxs with specified positions are placed first
+  std::sort(fxsToBePlaced.begin(), fxsToBePlaced.end(), nodePosDefined);
+
+  for (auto fx : fxsToBePlaced) {
     SchematicNode *node = addFxSchematicNode(fx);
     if (fx->getAttributes()->isGrouped())
       editedGroup[fx->getAttributes()->getEditingGroupId()].append(node);
+    TMacroFx *macro = dynamic_cast<TMacroFx *>(fx);
+    // If adding an unedited macro and nodes are not yet set, let's position the
+    // internal nodes now
+    if (macro) {
+      double minY           = macro->getAttributes()->getDagNodePos().y;
+      double maxX           = macro->getAttributes()->getDagNodePos().x;
+      double y              = minY;
+      double x              = maxX;
+      std::vector<TFxP> fxs = macro->getFxs();
+      for (int j = 0; j < (int)fxs.size(); j++) {
+        TFx *macroFx = fxs[j].getPointer();
+        if (macroFx && !m_placedFxs.contains(macroFx)) {
+          placeNodeAndParents(macroFx, x, maxX, minY);
+          y -= (m_gridDimension == eLarge ? 100 : 50);
+          minY = std::min(y, minY);
+        }
+      }
+    }
   }
 
   // grouped node
@@ -460,6 +508,7 @@ void FxSchematicScene::updateScene() {
   updateEditedMacros(editedMacro);
   updateLink();
   m_nodesToPlace.clear();
+  updatingScene = false;
 }
 
 //------------------------------------------------------------------
@@ -468,7 +517,7 @@ void FxSchematicScene::updateEditedGroups(
     const QMap<int, QList<SchematicNode *>> &editedGroup) {
   QMap<int, QList<SchematicNode *>>::const_iterator it;
   for (it = editedGroup.begin(); it != editedGroup.end(); it++) {
-    int zValue = 2;
+    int zValue                                            = 2;
     QMap<int, QList<SchematicNode *>>::const_iterator it2 = editedGroup.begin();
     while (it2 != editedGroup.end()) {
       FxSchematicNode *placedFxNode =
@@ -528,6 +577,9 @@ FxSchematicNode *FxSchematicScene::addFxSchematicNode(TFx *fx) {
 
   connect(node, SIGNAL(fxNodeDoubleClicked()), this,
           SLOT(onFxNodeDoubleClicked()));
+
+  connect(node, SIGNAL(nodeChangedSize()), this, SLOT(onNodeChangedSize()));
+
   if (fx->getAttributes()->getDagNodePos() == TConst::nowhere) {
     node->resize(m_gridDimension == 0);
     placeNode(node);
@@ -553,6 +605,8 @@ FxSchematicNode *FxSchematicScene::addGroupedFxSchematicNode(
           SLOT(onSwitchCurrentFx(TFx *)));
   connect(node, SIGNAL(currentColumnChanged(int)), this,
           SLOT(onCurrentColumnChanged(int)));
+  connect(node, SIGNAL(fxNodeDoubleClicked()), this,
+          SLOT(onFxNodeDoubleClicked()));
   m_groupedTable[groupId] = node;
   return node;
 }
@@ -599,7 +653,7 @@ void FxSchematicScene::updatePosition(FxSchematicNode *node,
 
 //------------------------------------------------------------------
 /*! create node depends on the fx type
-*/
+ */
 FxSchematicNode *FxSchematicScene::createFxSchematicNode(TFx *fx) {
   if (TLevelColumnFx *lcFx = dynamic_cast<TLevelColumnFx *>(fx))
     return new FxSchematicColumnNode(this, lcFx);
@@ -611,13 +665,16 @@ FxSchematicNode *FxSchematicScene::createFxSchematicNode(TFx *fx) {
     return new FxSchematicXSheetNode(this, xfx);
   else if (TOutputFx *ofx = dynamic_cast<TOutputFx *>(fx))
     return new FxSchematicOutputNode(this, ofx);
+  else if (fx && fx->getFxType().find("nothingFx") !=
+                     std::string::npos)  // pass-through node
+    return new FxSchematicPassThroughNode(this, fx);
   else
     return new FxSchematicNormalFxNode(this, fx);
 }
 
 //------------------------------------------------------------------
 /*! place nodes of which positions are not specified manually
-*/
+ */
 void FxSchematicScene::placeNode(FxSchematicNode *node) {
   if (!node) return;
   int step        = m_gridDimension == eLarge ? 100 : 50;
@@ -682,9 +739,51 @@ void FxSchematicScene::placeNode(FxSchematicNode *node) {
     node->getFx()->getAttributes()->setDagNodePos(TPointD(pos.x(), pos.y()));
     node->setPos(pos);
     return;
-  } else if (node->isA(eMacroFx) || node->isA(eNormalFx) ||
-             node->isA(eNormalLayerBlendingFx) || node->isA(eNormalMatteFx) ||
-             node->isA(eNormalImageAdjustFx)) {
+  } else if (node->isA(eMacroFx)) {
+    double minX = TConst::nowhere.x, minY = TConst::nowhere.y, maxY;
+    QPointF pos;
+    TMacroFx *macroFx     = dynamic_cast<TMacroFx *>(node->getFx());
+    std::vector<TFxP> fxs = macroFx->getFxs();
+    int k;
+    for (k = 0; k < (int)fxs.size(); k++) {
+      TFx *fx = fxs[k].getPointer();
+      if (fx->getAttributes()->getDagNodePos() == TConst::nowhere) continue;
+      if (QPointF(minX, minY) ==
+          QPointF(TConst::nowhere.x, TConst::nowhere.y)) {
+        minX = fx->getAttributes()->getDagNodePos().x;
+        minY = maxY = fx->getAttributes()->getDagNodePos().y;
+        continue;
+      }
+      minX = std::min(fx->getAttributes()->getDagNodePos().x, minX);
+      minY = std::min(fx->getAttributes()->getDagNodePos().y, minY);
+      maxY = std::max(fx->getAttributes()->getDagNodePos().y, maxY);
+    }
+    if (QPointF(minX, minY) == QPointF(TConst::nowhere.x, TConst::nowhere.y)) {
+      TFx *inputFx = node->getFx()->getInputPort(0)->getFx();
+      if (inputFx &&
+          inputFx->getAttributes()->getDagNodePos() != TConst::nowhere) {
+        TPointD dagPos =
+            inputFx->getAttributes()->getDagNodePos() + TPointD(150, 0);
+        pos = QPointF(dagPos.x, dagPos.y);
+      } else
+        pos = sceneRect().center();
+      nodeRect.moveTopLeft(pos);
+      while (!isAnEmptyZone(nodeRect)) nodeRect.translate(0, -step);
+      pos = nodeRect.topLeft();
+    } else {
+      pos.setX(minX);
+      pos.setY((maxY + minY) / 2);
+    }
+    node->getFx()->getAttributes()->setDagNodePos(TPointD(pos.x(), pos.y()));
+    node->setPos(QPointF(pos));
+    if (m_nodesToPlace.contains(node->getFx())) {
+      QList<FxSchematicNode *> nodes = m_nodesToPlace[node->getFx()];
+      int i;
+      for (i = 0; i < nodes.size(); i++) placeNode(nodes[i]);
+    }
+    return;
+  } else if (node->isA(eNormalFx) || node->isA(eNormalLayerBlendingFx) ||
+             node->isA(eNormalMatteFx) || node->isA(eNormalImageAdjustFx)) {
     // I'm placing an effect or a macro
     TFx *inputFx = node->getFx()->getInputPort(0)->getFx();
     QPointF pos;
@@ -694,7 +793,9 @@ void FxSchematicScene::placeNode(FxSchematicNode *node) {
             inputFx->getAttributes()->getDagNodePos() + TPointD(150, 0);
         pos = QPointF(dagPos.x, dagPos.y);
         nodeRect.moveTopLeft(pos);
-        while (!isAnEmptyZone(nodeRect)) nodeRect.translate(0, -step);
+
+        while (!isAnEmptyZone_withParentFx(nodeRect, inputFx))
+          nodeRect.translate(0, -step);
         pos = nodeRect.topLeft();
       } else {
         m_nodesToPlace[inputFx].append(node);
@@ -803,7 +904,7 @@ void FxSchematicScene::updateLink() {
       }
 
       TZeraryColumnFx *zfx = dynamic_cast<TZeraryColumnFx *>(fx);
-      if (zfx) fx          = zfx->getZeraryFx();
+      if (zfx) fx = zfx->getZeraryFx();
       if (fx) {
         int j;
         for (j = 0; j < fx->getInputPortCount(); j++) {
@@ -938,7 +1039,6 @@ QPointF FxSchematicScene::nearestPoint(const QPointF &point) {
     rect.adjust(-0.1, -0.1, 0.1, 0.1);
     itemList = items(rect);
   }
-#if QT_VERSION >= 0x050000
   /*
   FIXME: QTransform() のデフォルトは Qt4.8 の itemAt() と比べて equivant
   だろうか？
@@ -950,15 +1050,6 @@ QPointF FxSchematicScene::nearestPoint(const QPointF &point) {
   item = itemAt(rect.topLeft(), QTransform());
   if (item) return rect.topLeft();
   item = itemAt(rect.topRight(), QTransform());
-#else
-  QGraphicsItem *item = itemAt(rect.bottomLeft());
-  if (item) return rect.bottomLeft();
-  item = itemAt(rect.bottomRight());
-  if (item) return rect.bottomRight();
-  item = itemAt(rect.topLeft());
-  if (item) return rect.topLeft();
-  item = itemAt(rect.topRight());
-#endif
   if (item) return rect.topRight();
   return QPointF();
 }
@@ -1118,6 +1209,40 @@ void FxSchematicScene::reorderScene() {
 
   TXsheet *xsh = m_xshHandle->getXsheet();
   int i        = 0;
+
+  FxDag *fxDag  = xsh->getFxDag();
+  TFxSet *fxSet = fxDag->getInternalFxs();
+
+  //  Let's reset every position to nowhere first
+  fxDag->getXsheetFx()->getAttributes()->setDagNodePos(TConst::nowhere);
+
+  for (i = 0; i < fxDag->getOutputFxCount(); i++) {
+    TOutputFx *fx = fxDag->getOutputFx(i);
+    if (!fx) continue;
+    fx->getAttributes()->setDagNodePos(TConst::nowhere);
+  }
+
+  for (i = 0; i < xsh->getColumnCount(); i++) {
+    TXshColumn *column = xsh->getColumn(i);
+    TFx *fx            = column->getFx();
+    if (!fx) continue;
+    fx->getAttributes()->setDagNodePos(TConst::nowhere);
+  }
+
+  for (i = 0; i < fxSet->getFxCount(); i++) {
+    TFx *fx = fxSet->getFx(i);
+    fx->getAttributes()->setDagNodePos(TConst::nowhere);
+    TMacroFx *macro = dynamic_cast<TMacroFx *>(fx);
+    if (macro && macro->isEditing()) {
+      std::vector<TFxP> fxs = macro->getFxs();
+      int j;
+      for (j = 0; j < (int)fxs.size(); j++) {
+        fxs[j]->getAttributes()->setDagNodePos(TConst::nowhere);
+      }
+    }
+  }
+
+  // Let's start placing them now
   for (i = 0; i < xsh->getColumnCount(); i++) {
     TXshColumn *column = xsh->getColumn(i);
     TFx *fx            = column->getFx();
@@ -1160,15 +1285,16 @@ void FxSchematicScene::reorderScene() {
 
   double middleY = (sceneCenter.y() + minY + step) * 0.5;
   placeNodeAndParents(xsh->getFxDag()->getXsheetFx(), maxX, maxX, middleY);
+  y -= step;
+  minY = std::min(y, minY);
 
-  FxDag *fxDag  = xsh->getFxDag();
-  TFxSet *fxSet = fxDag->getInternalFxs();
   for (i = 0; i < fxSet->getFxCount(); i++) {
     TFx *fx = fxSet->getFx(i);
     if (m_placedFxs.contains(fx)) continue;
 
-    fx->getAttributes()->setDagNodePos(TPointD(sceneCenter.x() + 120, minY));
-    minY -= step;
+    placeNodeAndParents(fx, (sceneCenter.x() + 120), maxX, minY);
+    y -= step;
+    minY = std::min(y, minY);
   }
   updateScene();
 }
@@ -1182,7 +1308,8 @@ void FxSchematicScene::removeRetroLinks(TFx *fx, double &maxX) {
     if (!inFx) continue;
     TPointD inFxPos = inFx->getAttributes()->getDagNodePos();
     TPointD fxPos   = fx->getAttributes()->getDagNodePos();
-    if (fxPos.x <= inFxPos.x) {
+    if (inFxPos != TConst::nowhere && fxPos != TConst::nowhere &&
+        fxPos.x <= inFxPos.x) {
       while (fxPos.x <= inFxPos.x) fxPos.x += 150;
       maxX = std::max(fxPos.x + 150, maxX);
       fx->getAttributes()->setDagNodePos(fxPos);
@@ -1214,8 +1341,23 @@ void FxSchematicScene::placeNodeAndParents(TFx *fx, double x, double &maxX,
       }
     }
   }
-  double y = minY;
-  fx->getAttributes()->setDagNodePos(TPointD(x, y));
+  double y        = minY;
+  TMacroFx *macro = dynamic_cast<TMacroFx *>(fx);
+  if (macro) {
+    int tmpY              = y;
+    std::vector<TFxP> fxs = macro->getFxs();
+    for (int j = 0; j < (int)fxs.size(); j++) {
+      TFx *macroFx = fxs[j].getPointer();
+      if (macroFx && !m_placedFxs.contains(macroFx)) {
+        placeNodeAndParents(macroFx, x, maxX, minY);
+        y -= step;
+        minY = std::min(y, minY);
+      }
+    }
+    tmpY = (minY + tmpY + step) * 0.5;
+    fx->getAttributes()->setDagNodePos(TPointD(x, tmpY));
+  } else
+    fx->getAttributes()->setDagNodePos(TPointD(x, y));
   if (fx->getOutputConnectionCount() == 0) minY -= step;
   x += 120;
   maxX = std::max(maxX, x);
@@ -1237,26 +1379,28 @@ void FxSchematicScene::placeNodeAndParents(TFx *fx, double x, double &maxX,
 //------------------------------------------------------------------
 
 void FxSchematicScene::onDisconnectFromXSheet() {
-  std::list<TFxP, std::allocator<TFxP>> list =
-      m_selection->getFxs().toStdList();
+  std::list<TFxP, std::allocator<TFxP>> list(m_selection->getFxs().begin(),
+                                             m_selection->getFxs().end());
   TFxCommand::disconnectNodesFromXsheet(list, m_xshHandle);
 }
 
 //------------------------------------------------------------------
 
 void FxSchematicScene::onConnectToXSheet() {
-  std::list<TFxP, std::allocator<TFxP>> list =
-      m_selection->getFxs().toStdList();
+  std::list<TFxP, std::allocator<TFxP>> list(m_selection->getFxs().begin(),
+                                             m_selection->getFxs().end());
   TFxCommand::connectNodesToXsheet(list, m_xshHandle);
 }
 
 //------------------------------------------------------------------
 
 void FxSchematicScene::onDeleteFx() {
-  std::list<TFxP, std::allocator<TFxP>> fxList =
-      m_selection->getFxs().toStdList();
-  std::list<TFxCommand::Link> linkList = m_selection->getLinks().toStdList();
-  std::list<int> columnIndexList = m_selection->getColumnIndexes().toStdList();
+  std::list<TFxP, std::allocator<TFxP>> fxList(m_selection->getFxs().begin(),
+                                               m_selection->getFxs().end());
+  std::list<TFxCommand::Link> linkList(m_selection->getLinks().begin(),
+                                       m_selection->getLinks().end());
+  std::list<int> columnIndexList(m_selection->getColumnIndexes().begin(),
+                                 m_selection->getColumnIndexes().end());
   TFxCommand::deleteSelection(fxList, linkList, columnIndexList, m_xshHandle,
                               m_fxHandle);
 }
@@ -1294,7 +1438,8 @@ void FxSchematicScene::onUnlinkFx() {
 //------------------------------------------------------------------
 
 void FxSchematicScene::onMacroFx() {
-  TFxCommand::makeMacroFx(m_selection->getFxs().toVector().toStdVector(),
+  TFxCommand::makeMacroFx(std::vector<TFxP>(m_selection->getFxs().begin(),
+                                            m_selection->getFxs().end()),
                           m_app);
 }
 
@@ -1322,12 +1467,6 @@ void FxSchematicScene::onSavePresetFx() {
 
 //------------------------------------------------------------------
 
-void FxSchematicScene::onRemoveOutput() {
-  TFxCommand::removeOutputFx(m_fxHandle->getFx(), m_xshHandle, m_fxHandle);
-}
-
-//------------------------------------------------------------------
-
 void FxSchematicScene::onActivateOutput() {
   TFxCommand::makeOutputFxCurrent(m_fxHandle->getFx(), m_xshHandle);
 }
@@ -1348,29 +1487,31 @@ void FxSchematicScene::onUncacheFx() { setEnableCache(false); }
 
 void FxSchematicScene::setEnableCache(bool toggle) {
   QList<TFxP> selectedFxs = m_selection->getFxs();
-  int i;
-  for (i = 0; i < selectedFxs.size(); i++) {
+  for (int i = 0; i < selectedFxs.size(); i++) {
     TFx *fx               = selectedFxs[i].getPointer();
     TZeraryColumnFx *zcfx = dynamic_cast<TZeraryColumnFx *>(fx);
-    if (zcfx) fx          = zcfx->getZeraryFx();
-    TFxAttributes *attr   = fx->getAttributes();
-    if (!attr->isGrouped() || attr->isGroupEditing())
-      if (toggle)
+    if (zcfx) fx = zcfx->getZeraryFx();
+    TFxAttributes *attr = fx->getAttributes();
+    if (!attr->isGrouped() || attr->isGroupEditing()) {
+      if (toggle) {
         TPassiveCacheManager::instance()->enableCache(fx);
-      else
+      } else {
         TPassiveCacheManager::instance()->disableCache(fx);
-    else {
+      }
+    } else {
       QMap<int, FxGroupNode *>::iterator it;
       for (it = m_groupedTable.begin(); it != m_groupedTable.end(); it++) {
         FxGroupNode *group = it.value();
         QList<TFxP> roots  = group->getRootFxs();
-        int j;
-        for (j = 0; j < roots.size(); j++)
-          if (fx == roots[j].getPointer())
-            if (toggle)
+        for (int j = 0; j < roots.size(); j++) {
+          if (fx == roots[j].getPointer()) {
+            if (toggle) {
               TPassiveCacheManager::instance()->enableCache(fx);
-            else
+            } else {
               TPassiveCacheManager::instance()->disableCache(fx);
+            }
+          }
+        }
         group->update();
       }
     }
@@ -1464,16 +1605,12 @@ TFx *FxSchematicScene::getCurrentFx() { return m_fxHandle->getFx(); }
 
 void FxSchematicScene::mousePressEvent(QGraphicsSceneMouseEvent *me) {
   QList<QGraphicsItem *> items = selectedItems();
-#if QT_VERSION >= 0x050000
-  QGraphicsItem *item = itemAt(me->scenePos(), QTransform());
-#else
-  QGraphicsItem *item     = itemAt(me->scenePos());
-#endif
-  FxSchematicPort *port = dynamic_cast<FxSchematicPort *>(item);
-  FxSchematicLink *link = dynamic_cast<FxSchematicLink *>(item);
+  QGraphicsItem *item          = itemAt(me->scenePos(), QTransform());
+  FxSchematicPort *port        = dynamic_cast<FxSchematicPort *>(item);
+  FxSchematicLink *link        = dynamic_cast<FxSchematicLink *>(item);
   SchematicScene::mousePressEvent(me);
   onSelectionChanged();
-  if (me->button() == Qt::MidButton) {
+  if (me->button() == Qt::MiddleButton) {
     int i;
     for (i = 0; i < items.size(); i++) items[i]->setSelected(true);
   }
@@ -1483,7 +1620,7 @@ void FxSchematicScene::mousePressEvent(QGraphicsSceneMouseEvent *me) {
   not.
   */
   if (selectedItems().isEmpty()) {
-    if (me->button() != Qt::MidButton && !item) m_fxHandle->setFx(0, false);
+    if (me->button() != Qt::MiddleButton && !item) m_fxHandle->setFx(0, false);
     return;
   }
   m_isConnected = false;
@@ -1520,12 +1657,8 @@ void FxSchematicScene::mouseMoveEvent(QGraphicsSceneMouseEvent *me) {
     simulateDisconnectSelection(true);
     m_connectionLinks.showBridgeLinks();
 
-#if QT_VERSION >= 0x050000
     SchematicLink *link =
         dynamic_cast<SchematicLink *>(itemAt(m_lastPos, QTransform()));
-#else
-    SchematicLink *link   = dynamic_cast<SchematicLink *>(itemAt(m_lastPos));
-#endif
     if (link && (link->getEndPort() && link->getStartPort())) {
       TFxCommand::Link fxLink = m_selection->getBoundingFxs(link);
       if (fxLink == TFxCommand::Link()) return;
@@ -1588,18 +1721,20 @@ void FxSchematicScene::mouseReleaseEvent(QGraphicsSceneMouseEvent *me) {
             if (port == outputNode->getInputPort(i)) break;
 
           TFxCommand::Link fxLink;
-          fxLink.m_outputFx                               = outputNode->getFx();
-          fxLink.m_inputFx                                = inputNode->getFx();
+          fxLink.m_outputFx = outputNode->getFx();
+          fxLink.m_inputFx  = inputNode->getFx();
           if (!outputNode->isA(eXSheetFx)) fxLink.m_index = i;
 
-          TFxCommand::connectFxs(fxLink, m_selection->getFxs().toStdList(),
+          TFxCommand::connectFxs(fxLink,
+                                 std::list<TFxP>(m_selection->getFxs().begin(),
+                                                 m_selection->getFxs().end()),
                                  m_xshHandle, m_selectionOldPos);
         }
       }
     } else if (m_disconnectionLinks.size() > 0) {
-      QList<TFxP> fxs = m_selection->getFxs();
-      TFxCommand::disconnectFxs(fxs.toStdList(), m_xshHandle,
-                                m_selectionOldPos);
+      TFxCommand::disconnectFxs(std::list<TFxP>(m_selection->getFxs().begin(),
+                                                m_selection->getFxs().end()),
+                                m_xshHandle, m_selectionOldPos);
       m_selectionOldPos.clear();
     }
   }
@@ -1628,6 +1763,154 @@ bool FxSchematicScene::event(QEvent *e) {
     m_altPressed = altPressed;
   }
   return ret;
+}
+
+//------------------------------------------------------------------
+
+void FxSchematicScene::clearDropHighlights() {
+  m_dragDropAction = DragDropAction::None;
+  m_dropFxs.clear();
+  m_dropLinks.clear();
+  if (m_litLink) {
+    m_litLink->setDropHighlighted(false);
+    m_litLink->update();
+    m_litLink = 0;
+  }
+  if (m_litNode) {
+    m_litNode->setDropHighlighted(false);
+    m_litNode->update();
+    m_litNode = 0;
+  }
+}
+
+//------------------------------------------------------------------
+
+void FxSchematicScene::dragEnterEvent(QGraphicsSceneDragDropEvent *e) {
+  clearDropHighlights();
+  m_dragFx              = TFxP();
+  const FxsData *fxData = dynamic_cast<const FxsData *>(e->mimeData());
+  if (!fxData || !m_app || !(e->possibleActions() & Qt::CopyAction)) {
+    e->ignore();
+    return;
+  }
+
+  QList<TFxP> fxs;
+  QMap<TFx *, int> columnSizes;
+  QList<TXshColumnP> columns;
+  fxData->getFxs(fxs, columnSizes, columns);
+  if (fxs.size() != 1 || !columns.isEmpty()) {
+    e->ignore();
+    return;
+  }
+  m_dragFx = fxs.front();
+  e->setDropAction(Qt::CopyAction);
+  e->accept();
+}
+
+//------------------------------------------------------------------
+
+void FxSchematicScene::dragMoveEvent(QGraphicsSceneDragDropEvent *e) {
+  clearDropHighlights();
+  if (!m_dragFx || !dynamic_cast<const FxsData *>(e->mimeData())) {
+    e->ignore();
+    return;
+  }
+
+  TXsheet *xsh    = m_xshHandle->getXsheet();
+  auto editableFx = [xsh](TFx *fx) {
+    return fx &&
+           (dynamic_cast<TColumnFx *>(fx) || dynamic_cast<TXsheetFx *>(fx) ||
+            dynamic_cast<TOutputFx *>(fx) ||
+            xsh->getFxDag()->getInternalFxs()->containsFx(fx));
+  };
+
+  QGraphicsItem *item   = itemAt(e->scenePos(), QTransform());
+  FxSchematicLink *link = dynamic_cast<FxSchematicLink *>(item);
+  if (!item) {
+    m_dragDropAction = DragDropAction::Add;
+  } else if (link) {
+    if (link->isLineShaped() || m_dragFx->getInputPortCount() == 0) {
+      e->ignore();
+      return;
+    }
+    // Collapsed groups can represent several different connections.
+    if (!link->getStartPort() || !link->getEndPort() ||
+        dynamic_cast<FxGroupNode *>(link->getStartPort()->getNode()) ||
+        dynamic_cast<FxGroupNode *>(link->getEndPort()->getNode())) {
+      e->ignore();
+      return;
+    }
+    TFxCommand::Link bounds = m_selection->getBoundingFxs(link);
+    if (!editableFx(bounds.m_inputFx.getPointer()) ||
+        !editableFx(bounds.m_outputFx.getPointer())) {
+      e->ignore();
+      return;
+    }
+    m_dropLinks.append(bounds);
+    m_dragDropAction = DragDropAction::Insert;
+    link->setDropHighlighted(true);
+    link->update();
+    m_litLink = link;
+  } else {
+    FxSchematicNode *node = nullptr;
+    for (; item && !node; item = item->parentItem())
+      node = dynamic_cast<FxSchematicNode *>(item);
+    TFx *fx = node ? node->getFx() : nullptr;
+    if (!editableFx(fx) || dynamic_cast<FxGroupNode *>(node) ||
+        dynamic_cast<TXsheetFx *>(fx) || dynamic_cast<TOutputFx *>(fx) ||
+        (dynamic_cast<TColumnFx *>(fx) &&
+         !dynamic_cast<TZeraryColumnFx *>(fx))) {
+      e->ignore();
+      return;
+    }
+    m_dropFxs.append(fx);
+    m_dragDropAction = DragDropAction::Replace;
+    node->setDropHighlighted(true);
+    node->update();
+    m_litNode = node;
+  }
+
+  e->setDropAction(Qt::CopyAction);
+  e->accept();
+}
+
+//------------------------------------------------------------------
+
+void FxSchematicScene::dropEvent(QGraphicsSceneDragDropEvent *e) {
+  // Resolve the final position, including after a schematic rebuild.
+  dragMoveEvent(e);
+  TFxP dropFx                         = m_dragFx;
+  const DragDropAction action         = m_dragDropAction;
+  const QList<TFxP> fxs               = m_dropFxs;
+  const QList<TFxCommand::Link> links = m_dropLinks;
+  // Commands notify the scene synchronously and delete its graphics items.
+  clearDropHighlights();
+  m_dragFx = TFxP();
+  if (action == DragDropAction::None) return;
+
+  if (action == DragDropAction::Replace) {
+    TFxCommand::replaceFx(dropFx.getPointer(), fxs, m_xshHandle, m_fxHandle);
+  } else {
+    dropFx->getAttributes()->setDagNodePos(
+        TPointD(e->scenePos().x(), e->scenePos().y()));
+    const int col = m_columnHandle->getColumnIndex();
+    const int row = m_frameHandle->getFrameIndex();
+    if (action == DragDropAction::Insert)
+      TFxCommand::insertFx(dropFx.getPointer(), fxs, links, m_app, col, row);
+    else
+      TFxCommand::addFx(dropFx.getPointer(), QList<TFxP>(), m_app, col, row,
+                        false);
+  }
+  e->setDropAction(Qt::CopyAction);
+  e->accept();
+}
+
+//------------------------------------------------------------------
+
+void FxSchematicScene::dragLeaveEvent(QGraphicsSceneDragDropEvent *e) {
+  clearDropHighlights();
+  m_dragFx = TFxP();
+  e->accept();
 }
 
 //------------------------------------------------------------------
@@ -1667,12 +1950,8 @@ void FxSchematicScene::onAltModifierChanged(bool altPressed) {
     if (m_disconnectionLinks.size() == 0 && m_linkUnlinkSimulation)
       simulateDisconnectSelection(altPressed);
     if (m_connectionLinks.size() == 0 && m_linkUnlinkSimulation) {
-#if QT_VERSION >= 0x050000
       SchematicLink *link =
           dynamic_cast<SchematicLink *>(itemAt(m_lastPos, QTransform()));
-#else
-      SchematicLink *link = dynamic_cast<SchematicLink *>(itemAt(m_lastPos));
-#endif
       if (link && (!link->getEndPort() || !link->getStartPort())) return;
       simulateInsertSelection(link, altPressed && !!link);
     }
@@ -1710,35 +1989,54 @@ void FxSchematicScene::onEditGroup() {
 
 //------------------------------------------------------------------
 
-void FxSchematicScene::highlightLinks(FxSchematicNode *node, bool value) {
-  int i, portCount = node->getInputPortCount();
-  // SchematicLink* ghostLink = m_supportLinks.getDisconnectionLink(eGhost);
-  for (i = 0; i < portCount; i++) {
-    FxSchematicPort *port = node->getInputPort(i);
-    int j, linkCount = port->getLinkCount();
-    for (j = 0; j < linkCount; j++) {
-      SchematicLink *link = port->getLink(j);
-      if (!link) continue;
-      if (m_disconnectionLinks.isABridgeLink(link)) continue;
-      link->setHighlighted(value);
-      link->update();
-      m_highlightedLinks.push_back(link);
+void FxSchematicScene::highlightLinks(FxSchematicNode *node, bool value,
+                                      SearchDirection direction) {
+  int i;
+  if (direction == Both || direction == Input) {
+    int portCount = node->getInputPortCount();
+    // SchematicLink* ghostLink = m_supportLinks.getDisconnectionLink(eGhost);
+    for (i = 0; i < portCount; i++) {
+      FxSchematicPort *port = node->getInputPort(i);
+      int j, linkCount = port->getLinkCount();
+      for (j = 0; j < linkCount; j++) {
+        SchematicLink *link = port->getLink(j);
+        if (!link) continue;
+        if (m_disconnectionLinks.isABridgeLink(link)) continue;
+        link->setHighlighted(value);
+        link->update();
+        m_highlightedLinks.push_back(link);
+
+        if (FxSchematicPassThroughNode *ptNode =
+                dynamic_cast<FxSchematicPassThroughNode *>(
+                    link->getOtherNode(node)))
+          highlightLinks(ptNode, value, Input);
+      }
     }
   }
 
-  FxSchematicPort *port = node->getOutputPort();
-  if (port) {
-    int linkCount = port->getLinkCount();
-    for (i = 0; i < linkCount; i++) {
-      SchematicLink *link = port->getLink(i);
-      if (!link) continue;
-      if (m_disconnectionLinks.isABridgeLink(link)) continue;
-      link->setHighlighted(value);
-      link->update();
-      m_highlightedLinks.push_back(link);
+  if (direction == Both || direction == Output) {
+    FxSchematicPort *port = node->getOutputPort();
+    if (port) {
+      int linkCount = port->getLinkCount();
+      for (i = 0; i < linkCount; i++) {
+        SchematicLink *link = port->getLink(i);
+        if (!link) continue;
+        if (m_disconnectionLinks.isABridgeLink(link)) continue;
+        link->setHighlighted(value);
+        link->update();
+        m_highlightedLinks.push_back(link);
+
+        if (FxSchematicPassThroughNode *ptNode =
+                dynamic_cast<FxSchematicPassThroughNode *>(
+                    link->getOtherNode(node)))
+          highlightLinks(ptNode, value, Output);
+      }
     }
   }
-  port = node->getLinkPort();
+
+  if (direction != Both) return;
+
+  FxSchematicPort *port = node->getLinkPort();
   if (port) {
     SchematicLink *link = port->getLink(0);
     if (link && !m_disconnectionLinks.isABridgeLink(link)) {
@@ -1758,7 +2056,7 @@ void FxSchematicScene::simulateDisconnectSelection(bool disconnect) {
     if (selectedFxs.isEmpty()) return;
     QMap<TFx *, bool> visitedFxs;
     int i;
-    for (i                                    = 0; i < selectedFxs.size(); i++)
+    for (i = 0; i < selectedFxs.size(); i++)
       visitedFxs[selectedFxs[i].getPointer()] = false;
 
     TFx *inputFx = 0, *outputFx = 0;
@@ -1813,61 +2111,62 @@ void FxSchematicScene::simulateDisconnectSelection(bool disconnect) {
 
 void FxSchematicScene::simulateInsertSelection(SchematicLink *link,
                                                bool connect) {
-  if (!link || !connect) {
-    m_connectionLinks.showBridgeLinks();
-    m_connectionLinks.hideInputLinks();
-    m_connectionLinks.hideOutputLinks();
-    m_connectionLinks.removeBridgeLinks();
-    m_connectionLinks.removeInputLinks(true);
-    m_connectionLinks.removeOutputLinks(true);
-  } else {
-    if (m_disconnectionLinks.isABridgeLink(link) || m_selection->isEmpty())
-      return;
+  // first, remove all connected links
+  m_connectionLinks.showBridgeLinks();
+  m_connectionLinks.hideInputLinks();
+  m_connectionLinks.hideOutputLinks();
+  m_connectionLinks.removeBridgeLinks();
+  m_connectionLinks.removeInputLinks(true);
+  m_connectionLinks.removeOutputLinks(true);
+  if (!link || !connect) return;
 
-    m_connectionLinks.addBridgeLink(link);
-    m_connectionLinks.hideBridgeLinks();
+  if (m_disconnectionLinks.isABridgeLink(link) || m_selection->isEmpty())
+    return;
 
-    SchematicPort *inputPort = 0, *outputPort = 0;
-    if (link) {
-      if (link->getStartPort()->getType() == eFxInputPort) {
-        inputPort  = link->getStartPort();
-        outputPort = link->getEndPort();
-      } else {
-        inputPort  = link->getEndPort();
-        outputPort = link->getStartPort();
-      }
+  m_connectionLinks.addBridgeLink(link);
+  m_connectionLinks.hideBridgeLinks();
+
+  SchematicPort *inputPort = 0, *outputPort = 0;
+  if (link) {
+    if (link->getStartPort()->getType() == eFxInputPort) {
+      inputPort  = link->getStartPort();
+      outputPort = link->getEndPort();
+    } else {
+      inputPort  = link->getEndPort();
+      outputPort = link->getStartPort();
     }
-
-    QMap<TFx *, bool> visitedFxs;
-    QList<TFxP> selectedFxs = m_selection->getFxs();
-    if (selectedFxs.isEmpty()) return;
-    int i;
-    for (i                                    = 0; i < selectedFxs.size(); i++)
-      visitedFxs[selectedFxs[i].getPointer()] = false;
-
-    TFx *inputFx = 0, *outputFx = 0;
-    findBoundariesFxs(inputFx, outputFx, visitedFxs);
-    FxSchematicNode *inputNode  = m_table[inputFx];
-    FxSchematicNode *outputNode = m_table[outputFx];
-    assert(inputNode && outputNode);
-
-    if (inputNode->getInputPortCount() > 0) {
-      SchematicPort *inputNodePort = inputNode->getInputPort(0);
-      if (inputNodePort && outputPort)
-        m_connectionLinks.addInputLink(inputNodePort->makeLink(outputPort));
-    }
-
-    SchematicPort *outputNodePort = outputNode->getOutputPort();
-    if (outputNodePort && inputPort)
-      m_connectionLinks.addOutputLink(inputPort->makeLink(outputNodePort));
-
-    m_connectionLinks.showInputLinks();
-    m_connectionLinks.showOutputLinks();
   }
+
+  QMap<TFx *, bool> visitedFxs;
+  QList<TFxP> selectedFxs = m_selection->getFxs();
+  if (selectedFxs.isEmpty()) return;
+  int i;
+  for (i = 0; i < selectedFxs.size(); i++)
+    visitedFxs[selectedFxs[i].getPointer()] = false;
+
+  TFx *inputFx = 0, *outputFx = 0;
+  findBoundariesFxs(inputFx, outputFx, visitedFxs);
+  FxSchematicNode *inputNode  = m_table[inputFx];
+  FxSchematicNode *outputNode = m_table[outputFx];
+  assert(inputNode && outputNode);
+
+  if (inputNode->getInputPortCount() > 0) {
+    SchematicPort *inputNodePort = inputNode->getInputPort(0);
+    if (inputNodePort && outputPort)
+      m_connectionLinks.addInputLink(inputNodePort->makeLink(outputPort));
+  }
+
+  SchematicPort *outputNodePort = outputNode->getOutputPort();
+  if (outputNodePort && inputPort)
+    m_connectionLinks.addOutputLink(inputPort->makeLink(outputNodePort));
+
+  m_connectionLinks.showInputLinks();
+  m_connectionLinks.showOutputLinks();
 }
+
 //------------------------------------------------------------
 /*! in order to select nods after pasting the copied fx nodes from FxSelection
-*/
+ */
 void FxSchematicScene::selectNodes(QList<TFxP> &fxs) {
   clearSelection();
   for (int i = 0; i < (int)fxs.size(); i++) {
@@ -1896,11 +2195,7 @@ void FxSchematicScene::updateNestedGroupEditors(FxSchematicNode *node,
       if (rect.isEmpty())
         rect = app;
       else
-#if QT_VERSION >= 0x050000
         rect = rect.united(app);
-#else
-        rect              = rect.unite(app);
-#endif
     }
   }
   QMap<TMacroFx *, FxSchematicMacroEditor *>::iterator it;
@@ -1910,22 +2205,14 @@ void FxSchematicScene::updateNestedGroupEditors(FxSchematicNode *node,
       if (rect.isEmpty())
         rect = app;
       else
-#if QT_VERSION >= 0x050000
         rect = rect.united(app);
-#else
-        rect              = rect.unite(app);
-#endif
     }
   }
   node->setPos(newPos);
   for (i = 0; i < groupIdStack.size(); i++) {
     if (!m_groupEditorTable.contains(groupIdStack[i])) continue;
-#if QT_VERSION >= 0x050000
     rect =
         rect.united(m_groupEditorTable[groupIdStack[i]]->sceneBoundingRect());
-#else
-    rect                  = rect.unite(m_groupEditorTable[groupIdStack[i]]->sceneBoundingRect());
-#endif
     QRectF app = m_groupEditorTable[groupIdStack[i]]->boundingSceneRect();
     if (m_groupEditorTable[groupIdStack[i]]->scenePos() != app.topLeft())
       m_groupEditorTable[groupIdStack[i]]->setPos(app.topLeft());
@@ -1934,12 +2221,8 @@ void FxSchematicScene::updateNestedGroupEditors(FxSchematicNode *node,
     FxSchematicMacroEditor *editor = it.value();
     if (editor->contains(node)) {
       QRectF app = editor->sceneBoundingRect();
-#if QT_VERSION >= 0x050000
-      rect = rect.united(app);
-#else
-      rect                = rect.unite(app);
-#endif
-      app = editor->boundingSceneRect();
+      rect       = rect.united(app);
+      app        = editor->boundingSceneRect();
       if (editor->scenePos() != app.topLeft()) editor->setPos(app.topLeft());
     }
   }
@@ -1964,6 +2247,8 @@ void FxSchematicScene::closeInnerMacroEditor(int groupId) {
 //------------------------------------------------------------------
 
 void FxSchematicScene::resizeNodes(bool maximizedNode) {
+  resizingNodes = true;
+
   // resize nodes
   m_gridDimension = maximizedNode ? eLarge : eSmall;
   m_xshHandle->getXsheet()->getFxDag()->setDagGridDimension(m_gridDimension);
@@ -1990,13 +2275,103 @@ void FxSchematicScene::resizeNodes(bool maximizedNode) {
     it3.value()->resizeNodes(maximizedNode);
   }
   updateScene();
+
+  resizingNodes = false;
 }
 
 //------------------------------------------------------------------
 
 void FxSchematicScene::updatePositionOnResize(TFx *fx, bool maximizedNode) {
   TPointD oldPos = fx->getAttributes()->getDagNodePos();
+  if (oldPos == TConst::nowhere) return;
   double oldPosY = oldPos.y - 25000;
   double newPosY = maximizedNode ? oldPosY * 2 : oldPosY * 0.5;
   fx->getAttributes()->setDagNodePos(TPointD(oldPos.x, newPosY + 25000));
+}
+
+//------------------------------------------------------------------
+
+void FxSchematicScene::onNodeChangedSize() {
+  if (resizingNodes) return;
+  updateScene();
+}
+
+//------------------------------------------------------------------
+
+bool FxSchematicScene::isAnEmptyZone_withParentFx(const QRectF &rect,
+                                                  const TFx *parent) {
+  QList<QGraphicsItem *> allItems = items();
+  for (auto const level : allItems) {
+    SchematicNode *node = dynamic_cast<SchematicNode *>(level);
+    if (!node) continue;
+    FxSchematicNode *fxNode = dynamic_cast<FxSchematicNode *>(node);
+    if (fxNode && fxNode->isA(eXSheetFx)) continue;
+    // check only the fxs sharing the same parent
+    if (!fxNode) continue;
+    TFx *fx = fxNode->getFx();
+    if (TZeraryColumnFx *zfx = dynamic_cast<TZeraryColumnFx *>(fx))
+      fx = zfx->getZeraryFx();
+    if (!fx || fx == parent) continue;
+    for (int p = 0; p < fx->getInputPortCount(); p++) {
+      if (parent == fx->getInputPort(p)->getFx()) {
+        if (node->boundingRect().translated(node->scenePos()).intersects(rect))
+          return false;
+        else
+          break;
+      }
+    }
+  }
+  return true;
+}
+
+//------------------------------------------------------------------
+// update snap targets on click node
+void FxSchematicScene::updateSnapTarget(QGraphicsItem *item) {
+  clearSnapTargets();
+  FxSchematicNode *node = dynamic_cast<FxSchematicNode *>(item);
+  if (!node) return;
+
+  // find input connections
+  int portCount = node->getInputPortCount();
+  for (int i = 0; i < portCount; i++) {
+    FxSchematicPort *port = node->getInputPort(i);
+    int j, linkCount = port->getLinkCount();
+    for (j = 0; j < linkCount; j++) {
+      SchematicLink *link = port->getLink(j);
+      if (!link) continue;
+      if (m_disconnectionLinks.isABridgeLink(link)) continue;
+      SchematicNode *otherNode = link->getOtherNode(node);
+      if (otherNode && !otherNode->isSelected()) {
+        QPointF targetPos =
+            otherNode->scenePos() + QPointF(otherNode->boundingRect().width() +
+                                                SchematicScene::snapHSpacing,
+                                            0);
+
+        addSnapTarget(targetPos, node->boundingRect(),
+                      link->getOtherPort(port)->getLinkEndPoint(),
+                      port->getLinkEndPoint() - node->scenePos());
+      }
+    }
+  }
+
+  // find output connections
+  FxSchematicPort *port = node->getOutputPort();
+  if (port) {
+    int linkCount = port->getLinkCount();
+    for (int i = 0; i < linkCount; i++) {
+      SchematicLink *link = port->getLink(i);
+      if (!link) continue;
+      if (m_disconnectionLinks.isABridgeLink(link)) continue;
+      SchematicNode *otherNode = link->getOtherNode(node);
+      if (otherNode && !otherNode->isSelected()) {
+        QPointF targetPos =
+            otherNode->scenePos() -
+            QPointF(node->boundingRect().width() + SchematicScene::snapHSpacing,
+                    0);
+        addSnapTarget(targetPos, node->boundingRect(),
+                      link->getOtherPort(port)->getLinkEndPoint(),
+                      port->getLinkEndPoint() - node->scenePos());
+      }
+    }
+  }
 }

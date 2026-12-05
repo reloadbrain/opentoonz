@@ -1,4 +1,8 @@
 
+#include <cstring>
+#include <limits>
+#include <QStringList>
+#include <QDir>
 
 // TnzCore includes
 #include "tsystem.h"
@@ -13,10 +17,11 @@
 #include "tstrokeprop.h"
 #include "ttessellator.h"
 #include "tcolorfunctions.h"
-#include "tflash.h"
 #include "tofflinegl.h"
 #include "drawutil.h"
 #include "trop.h"
+#include "tropcm.h"
+#include "ttoonzimage.h"
 #include "tstencilcontrol.h"
 #include "tpalette.h"
 #include "tpixelutils.h"
@@ -27,6 +32,7 @@
 #include "tregion.h"
 
 #include "tsimplecolorstyles.h"
+#include "trailscale.h"
 
 #ifndef _WIN32
 #define CALLBACK
@@ -91,8 +97,250 @@ TRaster32P makeTexture(const TRaster32P &ras) {
 
 //-----------------------------------------------------------------------------
 
+double maximumPatternThickness(const TStroke *stroke) {
+  double thickness = 0.0;
+  for (int i = 0; i < stroke->getControlPointCount(); ++i)
+    thickness = (std::max)(thickness, stroke->getControlPoint(i).thick);
+  return thickness;
+}
+
+int findPatternSourceFrameIndex(const TLevelP &level, int frame) {
+  if (!level || frame <= 0) return -1;
+  const TFrameId fid(frame);
+  int index = 0;
+  for (auto it = level->begin(); it != level->end(); ++it, ++index) {
+    if (it->first == fid) return it->second ? index : -1;
+  }
+  return -1;
+}
+
+TLevel::Iterator getPatternFrameIterator(const TLevelP &level,
+                                         const TStroke *stroke);
+void advancePatternFrameIterator(TLevel::Iterator &it, const TLevelP &level,
+                                 int step);
+
+class OutlineBuilder {
+private:
+  double width;
+  int stage;
+  double stages[3][3];
+  double px, py, pz;
+  double ax, ay;
+
+  inline void next_stage(const double &x, const double &y, const double &z) {
+    stages[stage][0] = x;
+    stages[stage][1] = y;
+    stages[stage][2] = z;
+    ++stage;
+  }
+
+public:
+  std::vector<double> vertices;
+
+  explicit OutlineBuilder(double width, int count = 0)
+      : width(width), stage(0), px(), py(), pz(), ax(), ay() {
+    memset(stages, 0, sizeof(stages));
+    vertices.reserve(12 * (count + 2));
+  }
+
+  void add(double x, double y, double z = 0.0) {
+    const double maxl = 4.0;
+
+    if (stage == 0)
+      next_stage(x, y, z);
+    else {
+      double bx = x - px;
+      double by = y - py;
+      double lb = sqrt(bx * bx + by * by);
+      if (lb < 1e-9) return;
+      bx = width * bx / lb;
+      by = width * by / lb;
+
+      if (stage == 1)
+        next_stage(x, y, z);
+      else {
+        if (stage == 2) next_stage(x, y, z);
+        double l = fabs(ax + bx) > 1e-9   ? -(ay - by) / (ax + bx)
+                   : fabs(ay + by) > 1e-9 ? (ax - bx) / (ay + by)
+                                          : 0.0;
+        if (fabs(l) > maxl || fabs(l) < 1.0 || l > 0.0) {
+          vertices.resize(vertices.size() + 12);
+          double *p = &vertices.back() - 11;
+          p[0]      = px;
+          p[1]      = py;
+          p[2]      = pz;
+          p[3]      = px + ay;
+          p[4]      = py - ax;
+          p[5]      = pz;
+          p[6]      = px;
+          p[7]      = py;
+          p[8]      = pz;
+          p[9]      = px + by;
+          p[10]     = py - bx;
+          p[11]     = pz;
+        } else {
+          vertices.resize(vertices.size() + 6);
+          double *p = &vertices.back() - 5;
+          p[0]      = px;
+          p[1]      = py;
+          p[2]      = pz;
+          p[3]      = px - l * bx + by;
+          p[4]      = py - l * by - bx;
+          p[5]      = pz;
+        }
+      }
+
+      ax = bx;
+      ay = by;
+    }
+
+    px = x;
+    py = y;
+    pz = z;
+  }
+
+  void finish() {
+    for (int i = 0; i < stage; ++i)
+      add(stages[i][0], stages[i][1], stages[i][2]);
+    stage = 0;
+  }
+
+  double get_width() const { return width; }
+
+  void restart(double width) {
+    this->width = width;
+    stage       = 0;
+    vertices.clear();
+  }
+
+  void invert() { restart(-width); }
+};
+
+void vector4_div(double *v) {
+  double k = fabs(v[3]) > 1e-9 ? 1.0 / v[3] : 0.0;
+  v[0] *= k, v[1] *= k, v[2] *= k;
+  v[3] = 1.0;
+}
+
+void matrix4_x_vector4(double *dv, const double *m, const double *v) {
+  dv[0] = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3];
+  dv[1] = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3];
+  dv[2] = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3];
+  dv[3] = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3];
+}
+
+void matrix4_x_matrix4(double *dm, const double *ma, const double *mb) {
+  matrix4_x_vector4(dm + 0, ma, mb + 0);
+  matrix4_x_vector4(dm + 4, ma, mb + 4);
+  matrix4_x_vector4(dm + 8, ma, mb + 8);
+  matrix4_x_vector4(dm + 12, ma, mb + 12);
+}
+
+class AntialiasingOutlinePainter : public OutlineBuilder {
+private:
+  double matrix[16];
+  double projection_matrix[16];
+  double modelview_matrix[16];
+  double anti_viewport_matrix[16];
+
+public:
+  explicit AntialiasingOutlinePainter(int count = 0) : OutlineBuilder(1.0, 0) {
+    memset(matrix, 0, sizeof(matrix));
+    memset(projection_matrix, 0, sizeof(projection_matrix));
+    memset(modelview_matrix, 0, sizeof(modelview_matrix));
+    memset(anti_viewport_matrix, 0, sizeof(anti_viewport_matrix));
+
+    // read transformations
+    double viewport[4] = {};
+    glGetDoublev(GL_VIEWPORT, viewport);
+    glGetDoublev(GL_PROJECTION_MATRIX, projection_matrix);
+    glGetDoublev(GL_MODELVIEW_MATRIX, modelview_matrix);
+
+    double viewport_matrix[16] = {};
+    viewport_matrix[0]         = 0.5 * viewport[2];
+    viewport_matrix[5]         = 0.5 * viewport[3];
+    viewport_matrix[10]        = 1.0;
+    viewport_matrix[12]        = 0.5 * viewport[2];
+    viewport_matrix[13]        = 0.5 * viewport[3];
+    viewport_matrix[15]        = 1.0;
+
+    anti_viewport_matrix[0]  = 2.0 / viewport[2];
+    anti_viewport_matrix[5]  = 2.0 / viewport[3];
+    anti_viewport_matrix[10] = 1.0;
+    anti_viewport_matrix[12] = -1.0;
+    anti_viewport_matrix[13] = -1.0;
+    anti_viewport_matrix[15] = 1.0;
+
+    {
+      double tmp[16] = {};
+      matrix4_x_matrix4(tmp, projection_matrix, modelview_matrix);
+      matrix4_x_matrix4(matrix, viewport_matrix, tmp);
+    }
+  }
+
+  void add(double x, double y, double z = 0.0) {
+    double dest[4], src[4] = {x, y, z, 1.0};
+    matrix4_x_vector4(dest, matrix, src);
+    vector4_div(dest);
+    OutlineBuilder::add(dest[0], dest[1], dest[2]);
+  }
+
+  void finish() {
+    OutlineBuilder::finish();
+    if (vertices.empty()) return;
+    int count = (int)vertices.size() / 6;
+
+    // prepare colors
+    float color[8] = {};
+    glGetFloatv(GL_CURRENT_COLOR, color);
+    memcpy(color + 4, color, 3 * sizeof(float));
+    std::vector<float> colors(8 * count);
+    for (float *c = &colors[0], *ce = &colors.back(); c < ce; c += 8)
+      memcpy(c, color, sizeof(color));
+
+    // draw
+    glMatrixMode(GL_MODELVIEW);
+    glLoadMatrixd(anti_viewport_matrix);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+
+    glVertexPointer(3, GL_DOUBLE, 0, &vertices.front());
+    glColorPointer(4, GL_FLOAT, 0, &colors.front());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 2 * count);
+
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glLoadMatrixd(projection_matrix);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadMatrixd(modelview_matrix);
+
+    glColor4fv(color);
+    restart(get_width());
+  }
+};
+
 void drawAntialiasedOutline(const std::vector<TOutlinePoint> &_v,
                             const TStroke *stroke) {
+  if (_v.empty()) return;
+
+  const TOutlinePoint *begin = &_v.front(), *end = &_v.back();
+  assert(_v.size() % 2 == 0);
+
+  AntialiasingOutlinePainter outline(_v.size());
+  for (const TOutlinePoint *i = begin; i < end; i += 2) outline.add(i->x, i->y);
+  for (const TOutlinePoint *i = end; i > begin; i -= 2) outline.add(i->x, i->y);
+  outline.finish();
+
+  outline.invert();
+  for (const TOutlinePoint *i = begin; i < end; i += 2) outline.add(i->x, i->y);
+  for (const TOutlinePoint *i = end; i > begin; i -= 2) outline.add(i->x, i->y);
+  outline.finish();
+}
+
+void drawAliasedOutline(const std::vector<TOutlinePoint> &_v,
+                        const TStroke *stroke) {
   static const int stride = 2 * sizeof(TOutlinePoint);
 
   glEnableClientState(GL_VERTEX_ARRAY);
@@ -165,14 +413,14 @@ public:
   };
   //----------------------------------------------
 
-  struct KeyLess final : public std::binary_function<Key, Key, bool> {
+  struct KeyLess final {
     bool operator()(const Key &d1, const Key &d2) const {
-      return d1.m_glContext < d2.m_glContext ||
-             (d1.m_glContext == d2.m_glContext &&
-              (d1.m_fid < d2.m_fid ||
-               d1.m_fid == d2.m_fid && d1.m_name < d2.m_name));
+        return d1.m_glContext < d2.m_glContext ||
+               (d1.m_glContext == d2.m_glContext &&
+                (d1.m_fid < d2.m_fid ||
+                 d1.m_fid == d2.m_fid && d1.m_name < d2.m_name));
     }
-  };
+};
 
   //----------------------------------------------
 
@@ -186,8 +434,8 @@ private:
   void recordList(GLuint listId, TVectorImage *image,
                   const TVectorRenderData &rd) {
     QMutexLocker sl(&m_mutex);
-    TRectD bbox       = image->getBBox();
-    double ry         = bbox.getLy() * 0.5;
+    TRectD bbox = image->getBBox();
+    double ry   = bbox.getLy() * 0.5;
     if (ry < 1e-5) ry = 1e-5;
     TAffine identity;
     TRect rect;
@@ -402,20 +650,12 @@ void TSolidColorStyle::drawRegion(const TColorFunction *cf,
 
 //-----------------------------------------------------------------------------
 
-void TSolidColorStyle::drawRegion(TFlash &flash, const TRegion *r) const {
-  flash.setFillColor(getMainColor());
-  flash.setLineColor(TPixel::Transparent);
-  flash.setThickness(0);
-  flash.drawRegion(*r);
-}
-
-//-----------------------------------------------------------------------------
-
 //=============================================================================
 
-void TSolidColorStyle::drawStroke(const TColorFunction *cf,
-                                  TStrokeOutline *outline,
-                                  const TStroke *stroke) const {
+void TSolidColorStyle::doDrawStroke(const TColorFunction *cf,
+                                    TStrokeOutline *outline,
+                                    const TStroke *stroke,
+                                    bool antialias) const {
   struct locals {
     static inline void fillOutlinedStroke(const std::vector<TOutlinePoint> &v) {
       static const int stride = sizeof(TOutlinePoint);
@@ -427,7 +667,7 @@ void TSolidColorStyle::drawStroke(const TColorFunction *cf,
   };  // locals
 
   TPixel32 color = m_color;
-  if (cf) color  = (*cf)(color);
+  if (cf) color = (*cf)(color);
 
   if (color.m == 0) return;
 
@@ -459,12 +699,20 @@ stencil->endMask();
       locals::fillOutlinedStroke(v);
       stencil->endMask();
       stencil->enableMask(TStencilControl::SHOW_OUTSIDE);
-      drawAntialiasedOutline(v, stroke);
+
+      if (antialias)
+        drawAntialiasedOutline(v, stroke);
+      else
+        drawAliasedOutline(v, stroke);
+
       stencil->disableMask();
 
     } else {
       // outline with antialiasing
-      drawAntialiasedOutline(v, stroke);
+      if (antialias)
+        drawAntialiasedOutline(v, stroke);
+      else
+        drawAliasedOutline(v, stroke);
 
       // center line
       locals::fillOutlinedStroke(v);
@@ -503,13 +751,20 @@ QString TSolidColorStyle::getDescription() const { return "SolidColorStyle"; }
 
 //-----------------------------------------------------------------------------
 
-int TSolidColorStyle::getTagId() const { return 3; }
+std::string TSolidColorStyle::getBrushIdName() const {
+  return "SolidColorStyle";
+}
 
 //-----------------------------------------------------------------------------
 
-void TSolidColorStyle::setFill(TFlash &flash) const {
-  flash.setFillColor(getMainColor());
+std::size_t TSolidColorStyle::staticBrushIdHash() {
+  static std::size_t bidHash = TColorStyle::generateHash("SolidColorStyle");
+  return bidHash;
 }
+
+//-----------------------------------------------------------------------------
+
+int TSolidColorStyle::getTagId() const { return 3; }
 
 //-----------------------------------------------------------------------------
 
@@ -539,17 +794,6 @@ TColorStyle *TCenterLineStrokeStyle::clone() const {
   return new TCenterLineStrokeStyle(*this);
 }
 
-//-----------------------------------------------------------------------------
-
-void TCenterLineStrokeStyle::drawStroke(TFlash &flash, const TStroke *s) const {
-  if (m_width == 0) return;
-
-  flash.setThickness(m_width);
-  flash.setLineColor(getAverageColor());
-  flash.drawCenterline(s, true);
-  flash.setThickness(0);
-}
-
 //------------------------------------------------------------------------------------
 
 void TCenterLineStrokeStyle::drawStroke(const TColorFunction *cf,
@@ -561,7 +805,7 @@ void TCenterLineStrokeStyle::drawStroke(const TColorFunction *cf,
   int i, n = stroke->getChunkCount();
   if (n == 0) return;
   TPixel32 color = m_color;
-  if (cf) color  = (*cf)(m_color);
+  if (cf) color = (*cf)(m_color);
   if (color.m == 0) return;
   tglColor(color);
   double pixelSize = sqrt(tglGetPixelSize2());
@@ -685,6 +929,12 @@ QString TCenterLineStrokeStyle::getDescription() const {
 
 //-----------------------------------------------------------------------------
 
+std::string TCenterLineStrokeStyle::getBrushIdName() const {
+  return "CenterLineStrokeStyle";
+}
+
+//-----------------------------------------------------------------------------
+
 int TCenterLineStrokeStyle::getTagId() const { return 2; }
 
 //-----------------------------------------------------------------------------
@@ -766,6 +1016,77 @@ TColorStyle *TRasterImagePatternStrokeStyle::clone() const {
 
 //-----------------------------------------------------------------------------
 
+TColorStyle &TRasterImagePatternStrokeStyle::copy(const TColorStyle &other) {
+  const auto *trail =
+      dynamic_cast<const TRasterImagePatternStrokeStyle *>(&other);
+  assert(trail);
+  if (!trail) return *this;
+  TColorStyle::copy(other);
+  m_trailCycle       = trail->m_trailCycle;
+  m_trailFrameOffset = trail->m_trailFrameOffset;
+  return *this;
+}
+
+//-----------------------------------------------------------------------------
+
+void TRasterImagePatternStrokeStyle::getParamRange(int index,
+                                                   QStringList &items) const {
+  assert(index == TrailStyles::cycleParam);
+  items << QCoreApplication::translate("TRasterImagePatternStrokeStyle", "Off")
+        << QCoreApplication::translate("TRasterImagePatternStrokeStyle",
+                                       "Forward")
+        << QCoreApplication::translate("TRasterImagePatternStrokeStyle",
+                                       "Backward")
+        << QCoreApplication::translate("TRasterImagePatternStrokeStyle",
+                                       "Repeat");
+}
+
+//-----------------------------------------------------------------------------
+
+int TRasterImagePatternStrokeStyle::getParamValue(TColorStyle::int_tag,
+                                                  int index) const {
+  assert(index == TrailStyles::cycleParam ||
+         index == TrailStyles::frameOffsetParam);
+  return index == TrailStyles::frameOffsetParam ? m_trailFrameOffset
+                                                : int(m_trailCycle);
+}
+
+//-----------------------------------------------------------------------------
+
+void TRasterImagePatternStrokeStyle::setParamValue(int index, int value) {
+  if (index == TrailStyles::cycleParam)
+    m_trailCycle = TrailCycle::modeFromValue(value);
+  else if (index == TrailStyles::frameOffsetParam)
+    setTrailFrameOffset(value);
+  else
+    setParamValue(index, double(value));
+}
+
+//-----------------------------------------------------------------------------
+
+TColorStyle *TRasterImagePatternStrokeStyle::clone(
+    std::string brushIdName) const {
+  TRasterImagePatternStrokeStyle *style =
+      new TRasterImagePatternStrokeStyle(*this);
+  std::string patternName = getBrushIdNameParam(brushIdName);
+  if (patternName != "") style->loadLevel(patternName);
+  return style;
+}
+
+//-----------------------------------------------------------------------------
+
+QString TRasterImagePatternStrokeStyle::getDescription() const {
+  return "TRasterImagePatternStrokeStyle";
+}
+
+//-----------------------------------------------------------------------------
+
+std::string TRasterImagePatternStrokeStyle::getBrushIdName() const {
+  return "RasterImagePatternStrokeStyle:" + m_name;
+}
+
+//-----------------------------------------------------------------------------
+
 void TRasterImagePatternStrokeStyle::makeIcon(const TDimension &size) {
   if (!m_level) loadLevel(m_name);
   m_icon                   = TRaster32P();
@@ -804,13 +1125,41 @@ void TRasterImagePatternStrokeStyle::makeIcon(const TDimension &size) {
 
 //-----------------------------------------------------------------------------
 
-int TRasterImagePatternStrokeStyle::getParamCount() const { return 2; }
+void TRasterImagePatternStrokeStyle::setTrailSizeMultiplier(double multiplier) {
+  multiplier = TrailScale::normalized(multiplier);
+  if (m_trailSizeMultiplier == multiplier) return;
+  m_trailSizeMultiplier = multiplier;
+  updateVersionNumber();  // Rebuild cached placements and update drawing
+                          // bounds.
+  invalidateIcon();
+}
+
+//-----------------------------------------------------------------------------
+
+int TRasterImagePatternStrokeStyle::getTrailStartFrameIndex() const {
+  return findPatternSourceFrameIndex(m_level, m_trailFrameOffset);
+}
+
+//-----------------------------------------------------------------------------
+
+void TRasterImagePatternStrokeStyle::getParamRange(int index, int &min,
+                                                   int &max) const {
+  assert(index == TrailStyles::frameOffsetParam);
+  min = 0;
+  max = (std::numeric_limits<int>::max)();
+}
+
+//-----------------------------------------------------------------------------
+
+int TRasterImagePatternStrokeStyle::getParamCount() const { return 5; }
 
 //-----------------------------------------------------------------------------
 
 TColorStyle::ParamType TRasterImagePatternStrokeStyle::getParamType(
     int index) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::cycleParam) return TColorStyle::ENUM;
+  if (index == TrailStyles::frameOffsetParam) return TColorStyle::INT;
   return TColorStyle::DOUBLE;
 }
 
@@ -818,6 +1167,15 @@ TColorStyle::ParamType TRasterImagePatternStrokeStyle::getParamType(
 
 QString TRasterImagePatternStrokeStyle::getParamNames(int index) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam)
+    return QCoreApplication::translate("TRasterImagePatternStrokeStyle",
+                                       "Size Multiplier");
+  if (index == TrailStyles::cycleParam)
+    return QCoreApplication::translate("TRasterImagePatternStrokeStyle",
+                                       "Trail Cycle");
+  if (index == TrailStyles::frameOffsetParam)
+    return QCoreApplication::translate("TRasterImagePatternStrokeStyle",
+                                       "Frame Offset");
   return (index == 0) ? QCoreApplication::translate(
                             "TRasterImagePatternStrokeStyle", "Distance")
                       : QCoreApplication::translate(
@@ -829,6 +1187,11 @@ QString TRasterImagePatternStrokeStyle::getParamNames(int index) const {
 void TRasterImagePatternStrokeStyle::getParamRange(int index, double &min,
                                                    double &max) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam) {
+    min = TrailScale::minimum;
+    max = TrailScale::maximum;
+    return;
+  }
 
   if (index == 0) {
     min = -50;
@@ -844,6 +1207,7 @@ void TRasterImagePatternStrokeStyle::getParamRange(int index, double &min,
 double TRasterImagePatternStrokeStyle::getParamValue(TColorStyle::double_tag,
                                                      int index) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam) return m_trailSizeMultiplier;
   return (index == 0) ? m_space : m_rotation;
 }
 
@@ -851,6 +1215,10 @@ double TRasterImagePatternStrokeStyle::getParamValue(TColorStyle::double_tag,
 
 void TRasterImagePatternStrokeStyle::setParamValue(int index, double value) {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam) {
+    setTrailSizeMultiplier(value);
+    return;
+  }
 
   if (index == 0) {
     if (m_space != value) {
@@ -867,9 +1235,94 @@ void TRasterImagePatternStrokeStyle::setParamValue(int index, double value) {
 
 //-----------------------------------------------------------------------------
 
-//
-// carico il pattern 'patternName' dalla directory dei custom styles
-//
+QString TrailStyles::sourceFilters() {
+  return QStringLiteral(
+      "*.pli *.tlv *.png *.tif *.tiff *.tga *.sgi *.rgb "
+      "*.pct *.pic *.pict *.exr *.bmp *.jpg *.jpeg *.nol");
+}
+
+//-----------------------------------------------------------------------------
+
+TFilePath TrailStyles::findSource(const TFilePath &root,
+                                  const std::string &name) {
+  // Keep the historical basename identity and ordering, but do not let a
+  // palette sidecar, backup, or directory shadow an actual image source.
+  TFilePathSet paths;
+  TSystem::readDirectory(paths, root, true, true);
+  const QStringList filters = sourceFilters().split(' ');
+  for (const TFilePath &path : paths) {
+    if (path.getName() == name &&
+        QDir::match(filters, QString::fromStdWString(path.getLevelNameW())))
+      return path;
+  }
+  return TFilePath();
+}
+
+//-----------------------------------------------------------------------------
+
+TRaster32P TrailStyles::rasterSource(const TImageP &image,
+                                     TPalette *levelPalette, int sourceFrame) {
+  if (TRasterImageP ri = image) {
+    TRasterP input = ri->getRaster();
+    if (!input) return TRaster32P();
+    if (TRaster32P rgba = input) return rgba;  // Leave existing RGBA untouched.
+    if (TRasterGR16P gray = input) {
+      // The generic converter has no GR16 -> RGBA path.
+      TRaster32P rgba(input->getSize());
+      gray->lock();
+      rgba->lock();
+      for (int y = 0; y < gray->getLy(); ++y) {
+        const TPixelGR16 *source = gray->pixels(y);
+        TPixel32 *target         = rgba->pixels(y);
+        for (int x = 0; x < gray->getLx(); ++x) {
+          const int value = (int(source[x].value) + 128) / 257;
+          target[x]       = TPixel32(value, value, value, 255);
+        }
+      }
+      rgba->setLinear(input->isLinear());
+      rgba->unlock();
+      gray->unlock();
+      return rgba;
+    }
+    if (!TRaster64P(input) && !TRasterFP(input) && !TRasterGR8P(input))
+      return TRaster32P();
+    TRaster32P rgba(input->getSize());
+    TRop::convert(rgba, input);
+    return rgba;
+  }
+
+  TToonzImageP ti = image;
+  if (!ti || !ti->getRaster()) return TRaster32P();
+  TPaletteP palette = ti->getPalette() ? ti->getPalette() : levelPalette;
+  if (!palette || palette->getStyleCount() == 0) return TRaster32P();
+  if (sourceFrame >= 0 && palette->isAnimated()) {
+    palette = palette->clone();
+    palette->setFrame(sourceFrame);  // Never scrub the caller's palette.
+  }
+
+  TRasterCM32P input = ti->getRaster();
+  const int count    = palette->getStyleCount();
+  // A damaged/mismatched sidecar must not index past the conversion tables.
+  input->lock();
+  for (int y = 0; y < input->getLy(); ++y) {
+    const TPixelCM32 *row = input->pixels(y);
+    for (int x = 0; x < input->getLx(); ++x) {
+      if ((row[x].getTone() < TPixelCM32::getMaxTone() &&
+           row[x].getInk() >= count) ||
+          (row[x].getTone() > 0 && row[x].getPaint() >= count)) {
+        input->unlock();
+        return TRaster32P();
+      }
+    }
+  }
+  input->unlock();
+  TRaster32P rgba(input->getSize());
+  TRop::convert(rgba, input, palette);
+  return rgba;
+}
+
+//-----------------------------------------------------------------------------
+
 void TRasterImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
   struct locals {
     static TAffine getAffine(const TDimension &srcSize,
@@ -886,6 +1339,7 @@ void TRasterImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
 
   // button l'eventuale livello
   m_level = TLevelP();
+  m_toonzRasterSource = false;
 
   // aggiorno il nome
   m_name = patternName;
@@ -893,23 +1347,15 @@ void TRasterImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
   // getRootDir() e' nulla se non si e' chiamata la setRoot(..)
   assert(!getRootDir().isEmpty());
 
-  // leggo tutti i livelli contenuti
-  TFilePathSet fps;
-  TSystem::readDirectory(fps, getRootDir());
-
-  // prendo il primo livello il cui nome sia patternName
-  // (puo' essere un pli, ma anche un png, ecc.)
-  TFilePath fp;
-  TFilePathSet::iterator fpIt;
-  for (fpIt = fps.begin(); fpIt != fps.end(); ++fpIt) {
-    if (fpIt->getName() == patternName) {
-      fp = *fpIt;
-      break;
-    }
-  }
+  const TFilePath fp = TrailStyles::findSource(getRootDir(), patternName);
 
   // se non ho trovato nulla esco
   if (fp == TFilePath() || !TSystem::doesExistFileOrLevel(fp)) return;
+  // The TLV reader synthesizes fallback colors when its TPL is missing. Do not
+  // bake those diagnostic colors into a Trail or silently guess a palette.
+  if (fp.getType() == "tlv" &&
+      !TFileStatus(fp.withNoFrame().withType("tpl")).doesExist())
+    return;
 
   // Leggo i frames del livello e ne ricavo delle textures
   // che memorizzo in m_level come TRasterImage
@@ -920,14 +1366,15 @@ void TRasterImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
 
   for (frameIt = level->begin(); frameIt != level->end(); ++frameIt) {
     TImageP img = lr->getFrameReader(frameIt->first)->load();
-    if (TRasterImageP ri = img) {
-      // se il frame e' raster...
-      TRaster32P ras = ri->getRaster();
+    if (TRasterImageP(img) || TToonzImageP(img)) {
+      TRaster32P ras = TrailStyles::rasterSource(
+          img, level->getPalette(), frameIt->first.getNumber() - 1);
       if (!ras) continue;
       // aggiusta le dimensioni
       ras = makeTexture(ras);
       if (!ras) continue;
       m_level->setFrame(frameIt->first, new TRasterImage(ras));
+      m_toonzRasterSource = bool(TToonzImageP(img));
     } else if (TVectorImageP vi = img) {
       // se il frame e' vettoriale
       // lo rasterizzo creando una texture 256x256 (N.B. le dimensioni
@@ -985,7 +1432,7 @@ void TRasterImagePatternStrokeStyle::computeTransformations(
     double ang    = rad2degree(atan(v)) + m_rotation;
 
     int ly    = std::max(1.0, images[index].ly);
-    double sc = p.thick / ly;
+    double sc = TrailScale::apply(p.thick / ly, m_trailSizeMultiplier);
     transformations.push_back(TTranslation(p) * TRotation(ang) * TScale(sc));
     double ds = std::max(2.0, sc * images[index].lx * 2 + m_space);
     s += ds;
@@ -1011,7 +1458,10 @@ void TRasterImagePatternStrokeStyle::drawStroke(
   glEnable(GL_TEXTURE_2D);
   glEnable(GL_BLEND);
 
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  // TRop's indexed-color conversion is premultiplied. Apply its alpha once;
+  // retain the legacy blend mode for pre-existing full-color Trail sources.
+  glBlendFunc(m_toonzRasterSource ? GL_ONE : GL_SRC_ALPHA,
+              GL_ONE_MINUS_SRC_ALPHA);
 
   GLuint texId;
   glGenTextures(1, &texId);
@@ -1031,9 +1481,13 @@ void TRasterImagePatternStrokeStyle::drawStroke(
 
   // visto che cambiare texture costa tempo il ciclo esterno e' sulle textures
   // piuttosto che sulle trasformazioni
-  TLevel::Iterator frameIt = m_level->begin();
-  for (int i = 0; i < (int)size && frameIt != m_level->end(); ++i, ++frameIt) {
-    TRasterImageP ri = frameIt->second;
+  TLevel::Iterator frameIt     = getPatternFrameIterator(m_level, stroke);
+  const int frameStep          = stroke->outlineOptions().m_patternFrameStep;
+  const int distinctFrameCount = (frameStep % frameCount == 0) ? 1 : frameCount;
+  for (int i = 0; i < (int)size && i < distinctFrameCount; ++i) {
+    TLevel::Iterator currentFrame = frameIt;
+    advancePatternFrameIterator(frameIt, m_level, frameStep);
+    TRasterImageP ri = currentFrame->second;
     TRasterP ras;
     if (ri) ras = ri->getRaster();
     if (!ras) continue;
@@ -1050,7 +1504,7 @@ void TRasterImagePatternStrokeStyle::drawStroke(
                  texInfo.format,  // pixel data type        // oh, SO much
                  texImage->getRawData());
 
-    for (int j = i; j < (int)size; j += frameCount) {
+    for (int j = i; j < (int)size; j += distinctFrameCount) {
       TAffine aff = rd.m_aff * transformations[j];
       glPushMatrix();
       tglMultMatrix(aff);
@@ -1079,40 +1533,6 @@ void TRasterImagePatternStrokeStyle::drawStroke(
 
   glDisable(GL_TEXTURE_2D);
   glDisable(GL_BLEND);
-}
-
-//---------------------------------------------------------------------------------------------------------------
-
-void TRasterImagePatternStrokeStyle::drawStroke(TFlash &flash,
-                                                const TStroke *stroke) const {
-  flash.drawHangedObjects();
-  if (m_level->getFrameCount() == 0) {
-    // if( rd.m_clippingRect!=TRect() && !
-    // convert(rd.m_aff*stroke->getBBox()).overlaps( rd.m_clippingRect ) )
-    // return;
-    TCenterLineStrokeStyle *appStyle =
-        new TCenterLineStrokeStyle(TPixel32(255, 0, 0, 255), 0x0, 2.0);
-    // flash.pushMatrix();
-    // flash.multMatrix(rd.m_aff);
-    appStyle->drawStroke(flash, stroke);
-    // glPopMatrix();
-    return;
-  }
-
-  std::vector<TAffine> transformations;
-  computeTransformations(transformations, stroke);
-  assert(m_level->begin() != m_level->end());
-  TLevel::Iterator lit = m_level->begin();
-
-  for (UINT i = 0; i < transformations.size(); i++) {
-    TRasterImageP img                = m_level->frame(lit->first);
-    if (++lit == m_level->end()) lit = m_level->begin();
-    assert(img);
-    flash.pushMatrix();
-    flash.multMatrix(transformations[i] * TScale(2.0));
-    flash.buildImage(img.getPointer(), false);
-    flash.popMatrix();
-  }
 }
 
 //-----------------------------------------------------------------------------
@@ -1174,6 +1594,35 @@ void TRasterImagePatternStrokeStyle::getObsoleteTagIds(
   ids.push_back(100);
 }
 
+//-----------------------------------------------------------------------------
+
+TRectD TRasterImagePatternStrokeStyle::getStrokeBBox(
+    const TStroke *stroke) const {
+  TRectD rect = TColorStyle::getStrokeBBox(stroke);
+  double padding = std::max(rect.getLx() * 0.25, rect.getLy() * 0.25);
+  if (!m_level || m_level->getFrameCount() == 0) return rect.enlarge(padding);
+
+  // Legacy raster placement uses the first valid frame's height for every
+  // stamp. The quad uses +/-width and +/-height, including transparent padding.
+  double referenceHeight = 0.0;
+  double sourceRadius    = 0.0;
+  for (auto it = m_level->begin(); it != m_level->end(); ++it) {
+    TRasterImageP image = it->second;
+    if (!image || !image->getRaster()) continue;
+    const TDimension size = image->getRaster()->getSize();
+    if (referenceHeight == 0.0) referenceHeight = (std::max)(1, size.ly);
+    sourceRadius =
+        (std::max)(sourceRadius, TrailScale::radius(size.lx, size.ly, 1.0));
+  }
+  if (referenceHeight > 0.0) {
+    const double scale =
+        TrailScale::apply(maximumPatternThickness(stroke) / referenceHeight,
+                          m_trailSizeMultiplier);
+    padding = (std::max)(padding, sourceRadius * scale);
+  }
+  return rect.enlarge(padding);
+}
+
 //*************************************************************************************
 //    TVectorImagePatternStrokeStyle  implementation
 //*************************************************************************************
@@ -1193,6 +1642,77 @@ TVectorImagePatternStrokeStyle::TVectorImagePatternStrokeStyle(
 
 TColorStyle *TVectorImagePatternStrokeStyle::clone() const {
   return new TVectorImagePatternStrokeStyle(*this);
+}
+
+//-----------------------------------------------------------------------------
+
+TColorStyle &TVectorImagePatternStrokeStyle::copy(const TColorStyle &other) {
+  const auto *trail =
+      dynamic_cast<const TVectorImagePatternStrokeStyle *>(&other);
+  assert(trail);
+  if (!trail) return *this;
+  TColorStyle::copy(other);
+  m_trailCycle       = trail->m_trailCycle;
+  m_trailFrameOffset = trail->m_trailFrameOffset;
+  return *this;
+}
+
+//-----------------------------------------------------------------------------
+
+void TVectorImagePatternStrokeStyle::getParamRange(int index,
+                                                   QStringList &items) const {
+  assert(index == TrailStyles::cycleParam);
+  items << QCoreApplication::translate("TVectorImagePatternStrokeStyle", "Off")
+        << QCoreApplication::translate("TVectorImagePatternStrokeStyle",
+                                       "Forward")
+        << QCoreApplication::translate("TVectorImagePatternStrokeStyle",
+                                       "Backward")
+        << QCoreApplication::translate("TVectorImagePatternStrokeStyle",
+                                       "Repeat");
+}
+
+//-----------------------------------------------------------------------------
+
+int TVectorImagePatternStrokeStyle::getParamValue(TColorStyle::int_tag,
+                                                  int index) const {
+  assert(index == TrailStyles::cycleParam ||
+         index == TrailStyles::frameOffsetParam);
+  return index == TrailStyles::frameOffsetParam ? m_trailFrameOffset
+                                                : int(m_trailCycle);
+}
+
+//-----------------------------------------------------------------------------
+
+void TVectorImagePatternStrokeStyle::setParamValue(int index, int value) {
+  if (index == TrailStyles::cycleParam)
+    m_trailCycle = TrailCycle::modeFromValue(value);
+  else if (index == TrailStyles::frameOffsetParam)
+    setTrailFrameOffset(value);
+  else
+    setParamValue(index, double(value));
+}
+
+//-----------------------------------------------------------------------------
+
+TColorStyle *TVectorImagePatternStrokeStyle::clone(
+    std::string brushIdName) const {
+  TVectorImagePatternStrokeStyle *style =
+      new TVectorImagePatternStrokeStyle(*this);
+  std::string patternName = getBrushIdNameParam(brushIdName);
+  if (patternName != "") style->loadLevel(patternName);
+  return style;
+}
+
+//-----------------------------------------------------------------------------
+
+QString TVectorImagePatternStrokeStyle::getDescription() const {
+  return "TVectorImagePatternStrokeStyle";
+}
+
+//-----------------------------------------------------------------------------
+
+std::string TVectorImagePatternStrokeStyle::getBrushIdName() const {
+  return "VectorImagePatternStrokeStyle:" + m_name;
 }
 
 //-----------------------------------------------------------------------------
@@ -1248,13 +1768,41 @@ void TVectorImagePatternStrokeStyle::makeIcon(const TDimension &size) {
 
 //-----------------------------------------------------------------------------
 
-int TVectorImagePatternStrokeStyle::getParamCount() const { return 2; }
+void TVectorImagePatternStrokeStyle::setTrailSizeMultiplier(double multiplier) {
+  multiplier = TrailScale::normalized(multiplier);
+  if (m_trailSizeMultiplier == multiplier) return;
+  m_trailSizeMultiplier = multiplier;
+  updateVersionNumber();  // Rebuild cached placements and update drawing
+                          // bounds.
+  invalidateIcon();
+}
+
+//-----------------------------------------------------------------------------
+
+int TVectorImagePatternStrokeStyle::getTrailStartFrameIndex() const {
+  return findPatternSourceFrameIndex(m_level, m_trailFrameOffset);
+}
+
+//-----------------------------------------------------------------------------
+
+void TVectorImagePatternStrokeStyle::getParamRange(int index, int &min,
+                                                   int &max) const {
+  assert(index == TrailStyles::frameOffsetParam);
+  min = 0;
+  max = (std::numeric_limits<int>::max)();
+}
+
+//-----------------------------------------------------------------------------
+
+int TVectorImagePatternStrokeStyle::getParamCount() const { return 5; }
 
 //-----------------------------------------------------------------------------
 
 TColorStyle::ParamType TVectorImagePatternStrokeStyle::getParamType(
     int index) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::cycleParam) return TColorStyle::ENUM;
+  if (index == TrailStyles::frameOffsetParam) return TColorStyle::INT;
   return TColorStyle::DOUBLE;
 }
 
@@ -1262,6 +1810,15 @@ TColorStyle::ParamType TVectorImagePatternStrokeStyle::getParamType(
 
 QString TVectorImagePatternStrokeStyle::getParamNames(int index) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam)
+    return QCoreApplication::translate("TVectorImagePatternStrokeStyle",
+                                       "Size Multiplier");
+  if (index == TrailStyles::cycleParam)
+    return QCoreApplication::translate("TVectorImagePatternStrokeStyle",
+                                       "Trail Cycle");
+  if (index == TrailStyles::frameOffsetParam)
+    return QCoreApplication::translate("TVectorImagePatternStrokeStyle",
+                                       "Frame Offset");
   return (index == 0) ? QCoreApplication::translate(
                             "TVectorImagePatternStrokeStyle", "Distance")
                       : QCoreApplication::translate(
@@ -1273,6 +1830,11 @@ QString TVectorImagePatternStrokeStyle::getParamNames(int index) const {
 void TVectorImagePatternStrokeStyle::getParamRange(int index, double &min,
                                                    double &max) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam) {
+    min = TrailScale::minimum;
+    max = TrailScale::maximum;
+    return;
+  }
 
   if (index == 0) {
     min = -50;
@@ -1288,6 +1850,7 @@ void TVectorImagePatternStrokeStyle::getParamRange(int index, double &min,
 double TVectorImagePatternStrokeStyle::getParamValue(TColorStyle::double_tag,
                                                      int index) const {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam) return m_trailSizeMultiplier;
   return index == 0 ? m_space : m_rotation;
 }
 
@@ -1295,6 +1858,10 @@ double TVectorImagePatternStrokeStyle::getParamValue(TColorStyle::double_tag,
 
 void TVectorImagePatternStrokeStyle::setParamValue(int index, double value) {
   assert(0 <= index && index < getParamCount());
+  if (index == TrailStyles::sizeMultiplierParam) {
+    setTrailSizeMultiplier(value);
+    return;
+  }
 
   if (index == 0) {
     if (m_space != value) {
@@ -1329,6 +1896,50 @@ void TVectorImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
 
 //--------------------------------------------------------------------------------------------------
 
+namespace {
+
+TLevel::Iterator getPatternFrameIterator(const TLevelP &level,
+                                         const TStroke *stroke) {
+  const int frameCount = level->getFrameCount();
+  assert(frameCount > 0);
+
+  int offset = stroke->outlineOptions().m_patternFrameOffset % frameCount;
+  if (offset < 0) offset += frameCount;
+
+  TLevel::Iterator it = level->begin();
+  while (offset-- > 0) {
+    if (++it == level->end()) it = level->begin();
+  }
+  return it;
+}
+
+// A step of zero holds the iterator still: the stroke shows one frame along
+// its whole length, which is how the brush's Repeat cycle mode freezes a
+// stamp.
+void advancePatternFrameIterator(TLevel::Iterator &it, const TLevelP &level,
+                                 int step) {
+  const int frameCount = level->getFrameCount();
+  assert(frameCount > 0);
+
+  step %= frameCount;
+  if (step < 0) step += frameCount;
+  if (step > frameCount / 2) step -= frameCount;
+
+  while (step > 0) {
+    if (++it == level->end()) it = level->begin();
+    --step;
+  }
+  while (step < 0) {
+    if (it == level->begin()) it = level->end();
+    --it;
+    ++step;
+  }
+}
+
+}  // namespace
+
+//--------------------------------------------------------------------------------------------------
+
 void TVectorImagePatternStrokeStyle::computeTransformations(
     std::vector<TAffine> &transformations, const TStroke *stroke) const {
   const int frameCount = m_level->getFrameCount();
@@ -1336,25 +1947,27 @@ void TVectorImagePatternStrokeStyle::computeTransformations(
   transformations.clear();
   const double length = stroke->getLength();
   assert(m_level->begin() != m_level->end());
-  TLevel::Iterator lit = m_level->begin();
+  TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
+  const int frameStep  = stroke->outlineOptions().m_patternFrameStep;
   double s             = 0;
 
   while (s < length) {
-    TFrameId fid                     = lit->first;
-    TVectorImageP img                = m_level->frame(fid);
-    if (++lit == m_level->end()) lit = m_level->begin();
+    TFrameId fid      = lit->first;
+    TVectorImageP img = m_level->frame(fid);
+    advancePatternFrameIterator(lit, m_level, frameStep);
     assert(img);
     if (img->getType() != TImage::VECTOR) return;
-    double t               = stroke->getParameterAtLength(s);
-    TThickPoint p          = stroke->getThickPoint(t);
-    TPointD v              = stroke->getSpeed(t);
-    double ang             = rad2degree(atan(v)) + m_rotation;
-    TRectD bbox            = img->getBBox();
-    TPointD center         = 0.5 * (bbox.getP00() + bbox.getP11());
-    double ry              = bbox.getLy() * 0.5;
+    double t       = stroke->getParameterAtLength(s);
+    TThickPoint p  = stroke->getThickPoint(t);
+    TPointD v      = stroke->getSpeed(t);
+    double ang     = rad2degree(atan(v)) + m_rotation;
+    TRectD bbox    = img->getBBox();
+    TPointD center = 0.5 * (bbox.getP00() + bbox.getP11());
+    double ry      = bbox.getLy() * 0.5;
     if (ry * ry < 1e-5) ry = p.thick;
-    double sc              = p.thick / ry;
-    if (sc < 0.0001) sc    = 0.0001;
+    double sc = p.thick / ry;
+    if (sc < 0.0001) sc = 0.0001;
+    sc = TrailScale::apply(sc, m_trailSizeMultiplier);
     TAffine aff =
         TTranslation(p) * TRotation(ang) * TScale(sc) * TTranslation(-center);
     transformations.push_back(aff);
@@ -1391,12 +2004,16 @@ void TVectorImagePatternStrokeStyle::drawStroke(
     thickSum += stroke->getControlPoint(cp).thick;
     count++;
   }
-  double averageThick = thickSum / (double)count;
+  double averageThick =
+      TrailScale::apply(thickSum / (double)count, m_trailSizeMultiplier);
   glPushMatrix();
   tglMultMatrix(rd.m_aff);
   double pixelSize2 = tglGetPixelSize2();
   glPopMatrix();
-  if (averageThick * averageThick < 4 * pixelSize2) {
+  // A single stamp has no useful line-strip approximation: short carriers
+  // produce zero vertices in that path. Draw the source at its actual size.
+  if (transformations.size() > 1 &&
+      averageThick * averageThick < 4 * pixelSize2) {
     CHECK_GL_ERROR
 
     glPushMatrix();
@@ -1405,7 +2022,7 @@ void TVectorImagePatternStrokeStyle::drawStroke(
 
     tglMultMatrix(rd.m_aff);
 
-    TLevel::Iterator lit = m_level->begin();
+    TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
 
     TFrameId fid      = lit->first;
     TVectorImageP img = m_level->frame(fid);
@@ -1469,13 +2086,14 @@ void TVectorImagePatternStrokeStyle::drawStroke(
   } else {
     //--------------------------------------------
     assert(m_level->begin() != m_level->end());
-    TLevel::Iterator lit = m_level->begin();
+    TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
+    const int frameStep  = stroke->outlineOptions().m_patternFrameStep;
     UINT i, size = transformations.size();
 
     for (i = 0; i < size; i++) {
-      TFrameId fid                     = lit->first;
-      TVectorImageP img                = m_level->frame(fid);
-      if (++lit == m_level->end()) lit = m_level->begin();
+      TFrameId fid      = lit->first;
+      TVectorImageP img = m_level->frame(fid);
+      advancePatternFrameIterator(lit, m_level, frameStep);
       assert(img);
       if (!img) continue;
       if (img->getType() != TImage::VECTOR) return;
@@ -1496,14 +2114,15 @@ void TVectorImagePatternStrokeStyle::drawStroke(
 
       CHECK_GL_ERROR
 #ifdef _WIN32
+      // currently drawing with the display list doesn't work properly
 
-      GLuint listId = DisplayListManager::instance()->getDisplayListId(
-          imgPointer, m_name, fid, rd);
-      if (listId != 0) {
-        CHECK_GL_ERROR
-        glCallList(listId);
-        CHECK_GL_ERROR
-      } else
+      // GLuint listId = DisplayListManager::instance()->getDisplayListId(
+      //    imgPointer, m_name, fid, rd);
+      // if (listId != 0) {
+      //  CHECK_GL_ERROR
+      //  glCallList(listId);
+      //  CHECK_GL_ERROR
+      //} else
 #endif
 
       {
@@ -1520,81 +2139,6 @@ void TVectorImagePatternStrokeStyle::drawStroke(
       }
       glPopMatrix();
     }
-  }
-}
-
-//---------------------------------------------------------------------------------------------------------------
-
-void TVectorImagePatternStrokeStyle::drawStroke(TFlash &flash,
-                                                const TStroke *stroke) const {
-  flash.drawHangedObjects();
-
-  const int frameCount = m_level->getFrameCount();
-  if (frameCount == 0) {
-    // if( rd.m_clippingRect!=TRect() && !
-    // convert(rd.m_aff*stroke->getBBox()).overlaps( rd.m_clippingRect ) )
-    // return;
-    TCenterLineStrokeStyle *appStyle =
-        new TCenterLineStrokeStyle(TPixel32(255, 0, 0, 255), 0x0, 2.0);
-    // flash.pushMatrix();
-    // flash.multMatrix(rd.m_aff);
-    appStyle->drawStroke(flash, stroke);
-    // glPopMatrix();
-    return;
-  }
-  UINT cpCount    = stroke->getControlPointCount();
-  UINT sampleStep = (cpCount < 10) ? 1 : (UINT)((double)cpCount / 10.0);
-
-  double thickSum = 0;
-  UINT count      = 0;
-  for (UINT cp = 0; cp < cpCount; cp += sampleStep) {
-    thickSum += stroke->getControlPoint(cp).thick;
-    count++;
-  }
-  double averageThick = thickSum / (double)count;
-
-  if (averageThick < 2.0) return;
-  const double length = stroke->getLength();
-  assert(m_level->begin() != m_level->end());
-  TLevel::Iterator lit = m_level->begin();
-  double s             = 0;
-
-  while (s < length) {
-    TFrameId fid                     = lit->first;
-    TVectorImageP img                = m_level->frame(fid);
-    if (++lit == m_level->end()) lit = m_level->begin();
-    assert(img);
-    if (img->getType() != TImage::VECTOR) return;
-    double t       = stroke->getParameterAtLength(s);
-    TThickPoint p  = stroke->getThickPoint(t);
-    TPointD v      = stroke->getSpeed(t);
-    double ang     = rad2degree(atan(v)) + m_rotation;
-    TRectD bbox    = img->getBBox();
-    TPointD center = 0.5 * (bbox.getP00() + bbox.getP11());
-    // double rx = bbox.getLx() * 0.5;
-    double ry              = bbox.getLy() * 0.5;
-    if (ry * ry < 1e-5) ry = p.thick;
-    double sc              = p.thick / ry;
-    if (sc < 0.0001) sc    = 0.0001;
-    TAffine aff =
-        TTranslation(p) * TRotation(ang) * TScale(sc) * TTranslation(-center);
-    // TVectorRenderData rd2(rd, rd.m_aff * aff);
-    // c'era un crash se, dopo aver fatto new color, si selezionava un pattern
-    // e si disegnava (stack overflow). Ora r2 prende la palette
-    // dell'immagine caricata
-    TVectorImage *imgPointer = img.getPointer();
-
-    // TVectorRenderData rd2(rd.m_aff * aff,rd.m_clippingRect,
-    //                  img->getPalette(),rd.m_cf,rd.m_antiAliasing);
-
-    flash.pushMatrix();
-    flash.multMatrix(aff);
-    flash.buildImage(imgPointer, false);
-    // flash.draw(imgPointer, 0);
-    flash.popMatrix();
-
-    double ds = std::max(2.0, sc * bbox.getLx() + m_space);
-    s += ds;
   }
 }
 
@@ -1657,6 +2201,32 @@ void TVectorImagePatternStrokeStyle::getObsoleteTagIds(
   // ids.push_back(100);
 }
 
+//-----------------------------------------------------------------------------
+
+TRectD TVectorImagePatternStrokeStyle::getStrokeBBox(
+    const TStroke *stroke) const {
+  TRectD rect = TColorStyle::getStrokeBBox(stroke);
+  double padding = std::max(rect.getLx() * 0.25, rect.getLy() * 0.25);
+  if (!m_level || m_level->getFrameCount() == 0) return rect.enlarge(padding);
+
+  const double thickness = maximumPatternThickness(stroke);
+  for (auto it = m_level->begin(); it != m_level->end(); ++it) {
+    TVectorImageP image = it->second;
+    if (!image) continue;
+    const TRectD source = image->getBBox();
+    if (source.isEmpty()) continue;
+    const double halfHeight = source.getLy() * 0.5;
+    // Match the renderer's nearly-flat source fallback and minimum scale.
+    double scale = halfHeight * halfHeight < 1e-5
+                       ? 1.0
+                       : (std::max)(0.0001, thickness / halfHeight);
+    scale        = TrailScale::apply(scale, m_trailSizeMultiplier);
+    padding      = (std::max)(
+        padding, TrailScale::radius(source.getLx() * 0.5, halfHeight, scale));
+  }
+  return rect.enlarge(padding);
+}
+
 //*************************************************************************************
 //    Style declarations  instances
 //*************************************************************************************
@@ -1667,4 +2237,4 @@ TColorStyle::Declaration s0(new TCenterLineStrokeStyle());
 TColorStyle::Declaration s1(new TSolidColorStyle());
 TColorStyle::Declaration s3(new TRasterImagePatternStrokeStyle());
 TColorStyle::Declaration s4(new TVectorImagePatternStrokeStyle());
-}
+}  // namespace

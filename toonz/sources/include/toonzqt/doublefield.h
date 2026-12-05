@@ -60,6 +60,8 @@ protected:
   void mousePressEvent(QMouseEvent *) override;
   void mouseMoveEvent(QMouseEvent *) override;
   void mouseReleaseEvent(QMouseEvent *) override;
+  // Override the keyPressEvent to allow users to type a comma as a decimal separator.
+  void keyPressEvent(QKeyEvent *event) override;
 
 signals:
   /*! To emit when value change. */
@@ -102,11 +104,20 @@ onSliderChanged(int value),
 class DVAPI DoubleValueField : public QWidget {
   Q_OBJECT
 
+  bool m_isLinearSlider;
+  bool m_hasSliderRange = false;
+
 protected:
   RollerField *m_roller;
   DoubleValueLineEdit *m_lineEdit;
   QSlider *m_slider;
   QWidget *m_spaceWidget;
+
+  void setLinearSlider(bool linear) { m_isLinearSlider = linear; }
+
+private:
+  double pos2value(int x) const;
+  int value2pos(double v) const;
 
 public:
   DoubleValueField(QWidget *parent, DoubleValueLineEdit *lineEdit);
@@ -114,6 +125,11 @@ public:
 
   void getRange(double &minValue, double &maxValue);
   void setRange(double minValue = 0, double maxValue = 0);
+
+  // Limit dragging without changing numeric-entry or roller bounds. Returns
+  // false for invalid bounds. setRange restores the ordinary shared range.
+  bool setSliderRange(double minValue, double maxValue);
+  bool getSliderRange(double &minValue, double &maxValue) const;
 
   void setValue(double value);
   double getValue();
@@ -158,7 +174,7 @@ signals:
   void valueChanged(bool);
 
   /*! This signal is emitted only when users edited the value by hand
-*/
+   */
   void valueEditedByHand();
 };
 

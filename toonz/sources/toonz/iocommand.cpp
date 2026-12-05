@@ -1,4 +1,5 @@
 #include <memory>
+#include <cwctype>
 
 #include "iocommand.h"
 
@@ -19,9 +20,16 @@
 #include "filebrowser.h"
 #include "versioncontrol.h"
 #include "cachefxcommand.h"
+#include "xdtsio.h"
+#include "sxfio.h"
+#include "expressionreferencemanager.h"
+#include "levelcommand.h"
+#include "columncommand.h"
+#include "tstreamexception.h"
 
 // TnzTools includes
 #include "tools/toolhandle.h"
+#include "tools/toolcommandids.h"
 
 // ToonzQt includes
 #include "toonzqt/gutil.h"
@@ -29,8 +37,10 @@
 #include "toonzqt/swatchviewer.h"
 #include "toonzqt/tselectionhandle.h"
 #include "toonzqt/dvdialog.h"
+#include "toonzqt/imageutils.h"
 
 // ToonzLib includes
+#include "toonz/preferences.h"
 #include "toonz/palettecontroller.h"
 #include "toonz/tscenehandle.h"
 #include "toonz/tobjecthandle.h"
@@ -62,6 +72,7 @@
 #include "toonz/imagestyles.h"
 #include "toutputproperties.h"
 #include "toonz/studiopalette.h"
+#include "convert2tlv.h"
 
 // TnzCore includes
 #include "tofflinegl.h"
@@ -77,17 +88,18 @@
 // Qt includes
 #include <QLabel>
 #include <QApplication>
+#include <QByteArray>
 #include <QClipboard>
+#include <QDirIterator>
 
 // boost includes
 #include <boost/optional.hpp>
-#include <boost/algorithm/cxx11/all_of.hpp>
 #include <boost/utility/in_place_factory.hpp>
 
-//#define USE_SQLITE_HDPOOL
+// #define USE_SQLITE_HDPOOL
 
 using namespace DVGui;
-namespace ba = boost::algorithm;
+using namespace ImageUtils;
 
 //-----------------------------------------------------------------------------
 namespace {
@@ -97,6 +109,22 @@ TXshLevel *getLevelByPath(ToonzScene *scene, const TFilePath &actualPath);
 
 // forward declaration
 class RenderingSuspender;
+
+class SaveInProgressGuard {
+  bool m_acquired;
+
+public:
+  SaveInProgressGuard()
+      : m_acquired(!TApp::instance()->isSaveInProgress()) {
+    if (m_acquired) TApp::instance()->setSaveInProgress(true);
+  }
+
+  ~SaveInProgressGuard() {
+    if (m_acquired) TApp::instance()->setSaveInProgress(false);
+  }
+
+  bool acquired() const { return m_acquired; }
+};
 
 //===========================================================================
 // class ResourceImportDialog
@@ -151,6 +179,7 @@ public:
       QString checkBoxLabel =
           QObject::tr("Always do this action.")
               .arg(QString::fromStdWString(path.getWideString()));
+      QString addSeparatorLabel = QObject::tr("Add separator for Frames");
       QStringList buttons;
       buttons << QObject::tr("Import") << QObject::tr("Load")
               << QObject::tr("Cancel");
@@ -166,10 +195,10 @@ public:
         return A_CANCEL;
       }
       if (ret == 1 && checked > 0) {
-        Preferences::instance()->setDefaultImportPolicy(1);
+        Preferences::instance()->setValue(importPolicy, 1);
         TApp::instance()->getCurrentScene()->notifyImportPolicyChanged(1);
       } else if (ret == 2 && checked > 0) {
-        Preferences::instance()->setDefaultImportPolicy(2);
+        Preferences::instance()->setValue(importPolicy, 2);
         TApp::instance()->getCurrentScene()->notifyImportPolicyChanged(2);
       }
       m_importEnabled = (ret == 1);
@@ -190,7 +219,7 @@ public:
   //
   TFilePath process(ToonzScene *scene, ToonzScene *srcScene,
                     TFilePath srcPath) override {
-    TFilePath actualSrcPath     = srcPath;
+    TFilePath actualSrcPath = srcPath;
     if (srcScene) actualSrcPath = srcScene->decodeFilePath(srcPath);
 
     if (!isImportEnabled()) {
@@ -322,9 +351,10 @@ bool beforeCellsInsert(TXsheet *xsh, int row, int &col, int rowCount,
 
   for (i = 0; i < rowCount && xsh->getCell(row + i, col).isEmpty(); i++) {
   }
-  int type = column ? column->getColumnType() : newLevelColumnType;
+  int type = (column && !column->isEmpty()) ? column->getColumnType()
+                                            : newLevelColumnType;
   // If some used cells in range or column type mismatch must insert a column.
-  if (i < rowCount || newLevelColumnType != type) {
+  if (col < 0 || i < rowCount || newLevelColumnType != type) {
     col += 1;
     TApp::instance()->getCurrentColumn()->setColumnIndex(col);
     shiftColumn = true;
@@ -353,6 +383,37 @@ int getLevelType(const TFilePath &actualPath) {
     return PLI_XSHLEVEL;
   } else
     return UNKNOWN_XSHLEVEL;
+}
+
+//===========================================================================
+// removeSameNamedUnusedLevel(scene, actualPath, levelName);
+//---------------------------------------------------------------------------
+
+void removeSameNamedUnusedLevel(ToonzScene *scene, const TFilePath actualPath,
+                                std::wstring levelName) {
+  if (QString::fromStdWString(levelName).isEmpty()) {
+    // if the option is set in the preferences,
+    // remove the scene numbers("c####_") from the file name
+    levelName = scene->getLevelNameWithoutSceneNumber(actualPath.getWideName());
+  }
+
+  TLevelSet *levelSet = scene->getLevelSet();
+  NameModifier nm(levelName);
+  levelName = nm.getNext();
+  while (1) {
+    TXshLevel *existingLevel = levelSet->getLevel(levelName);
+    // if the level name is not used in the cast, nothing to do
+    if (!existingLevel) return;
+    // try if the existing level is unused in the xsheet and remove from the
+    // cast
+    else if (LevelCmd::removeLevelFromCast(existingLevel, scene, false)) {
+      DVGui::info(QObject::tr("Removed unused level %1 from the scene cast. "
+                              "(This behavior can be disabled in Preferences.)")
+                      .arg(QString::fromStdWString(levelName)));
+      return;
+    }
+    levelName = nm.getNext();
+  }
 }
 
 //===========================================================================
@@ -670,6 +731,16 @@ void ChildLevelResourceImporter::process(TXshSimpleLevel *sl) {
     sl->load();
   } catch (...) {
   }
+
+  // Check if the scene saved with the previous version AND the premultiply
+  // option is set to PNG level setting
+  if (m_childScene->getVersionNumber() <
+      VersionNumber(71, 1)) {  // V1.4 = 71.0 , V1.5 = 71.1
+    if (!path.isEmpty() && path.getType() == "png" &&
+        sl->getProperties()->doPremultiply())
+      sl->getProperties()->setDoPremultiply(false);
+  }
+
   sl->release();
 }
 
@@ -740,7 +811,7 @@ void ChildLevelResourceImporter::process(TXshSoundLevel *sl) {
 TXshLevel *loadChildLevel(ToonzScene *parentScene, TFilePath actualPath,
                           int row, int &col,
                           ResourceImportDialog &importStrategy) {
-  TProjectP project = TProjectManager::instance()->loadSceneProject(actualPath);
+  auto project = TProjectManager::instance()->loadSceneProject(actualPath);
 
   // In Tab mode we don't need the project. Otherwise if it is not available
   // we must exit
@@ -749,7 +820,7 @@ TXshLevel *loadChildLevel(ToonzScene *parentScene, TFilePath actualPath,
   // load the subxsheet
   ToonzScene scene;
   scene.loadTnzFile(actualPath);
-  scene.setProject(project.getPointer());
+  scene.setProject(project);
   std::wstring subSceneName = actualPath.getWideName();
 
   // camera settings. get the child camera ...
@@ -848,9 +919,9 @@ TXshLevel *loadLevel(ToonzScene *scene,
                      const IoCmd::LoadResourceArguments::ResourceData &rd,
                      const TFilePath &castFolder, int row0, int &col0, int row1,
                      int &col1, bool expose, std::vector<TFrameId> &fIds,
-                     int xFrom = -1, int xTo = -1, std::wstring levelName = L"",
-                     int step = -1, int inc = -1, int frameCount = -1,
-                     bool doesFileActuallyExist = true) {
+                     TFrameId xFrom = TFrameId(), TFrameId xTo = TFrameId(),
+                     std::wstring levelName = L"", int step = -1, int inc = -1,
+                     int frameCount = -1, bool doesFileActuallyExist = true) {
   TFilePath actualPath = scene->decodeFilePath(rd.m_path);
 
   LoadLevelUndo *undo                  = 0;
@@ -865,6 +936,11 @@ TXshLevel *loadLevel(ToonzScene *scene,
   bool isFirstTime  = !xl;
   std::wstring name = actualPath.getWideName();
 
+  if (isFirstTime && expose &&
+      Preferences::instance()->isAutoRemoveUnusedLevelsEnabled()) {
+    removeSameNamedUnusedLevel(scene, actualPath, levelName);
+  }
+
   IoCmd::ConvertingPopup *convertingPopup = new IoCmd::ConvertingPopup(
       TApp::instance()->getMainWindow(),
       QString::fromStdWString(name) +
@@ -877,7 +953,8 @@ TXshLevel *loadLevel(ToonzScene *scene,
       std::string format = actualPath.getType();
       if (format == "tzp" || format == "tzu") convertingPopup->show();
 
-      if (fIds.size() != 0 && doesFileActuallyExist)
+      // SVGs are treated as PLI. Ignore the fIds lists
+      if (format != "svg" && fIds.size() != 0 && doesFileActuallyExist)
         xl = scene->loadLevel(actualPath, rd.m_options ? &*rd.m_options : 0,
                               levelName, fIds);
       else
@@ -974,12 +1051,15 @@ TXshLevel *loadLevel(ToonzScene *scene,
 // loadResource(scene, path, castFolder, row, col, expose)
 //---------------------------------------------------------------------------
 
-TXshLevel *loadResource(
-    ToonzScene *scene, const IoCmd::LoadResourceArguments::ResourceData &rd,
-    const TFilePath &castFolder, int row0, int &col0, int row1, int &col1,
-    bool expose, std::vector<TFrameId> fIds = std::vector<TFrameId>(),
-    int xFrom = -1, int xTo = -1, std::wstring levelName = L"", int step = -1,
-    int inc = -1, int frameCount = -1, bool doesFileActuallyExist = true) {
+TXshLevel *loadResource(ToonzScene *scene,
+                        const IoCmd::LoadResourceArguments::ResourceData &rd,
+                        const TFilePath &castFolder, int row0, int &col0,
+                        int row1, int &col1, bool expose,
+                        std::vector<TFrameId> fIds = std::vector<TFrameId>(),
+                        TFrameId xFrom = TFrameId(), TFrameId xTo = TFrameId(),
+                        std::wstring levelName = L"", int step = -1,
+                        int inc = -1, int frameCount = -1,
+                        bool doesFileActuallyExist = true) {
   IoCmd::LoadResourceArguments::ResourceData actualRd(rd);
   actualRd.m_path = scene->decodeFilePath(rd.m_path);
 
@@ -1149,28 +1229,7 @@ inline TPaletteP dirtyWhite(const TPaletteP &plt) {
   return out;
 }
 
-//---------------------------------------------------------------------------
 }  // namespace
-//---------------------------------------------------------------------------
-
-// Per ora e' usato solo per i formato "tzp" e "tzu".
-IoCmd::ConvertingPopup::ConvertingPopup(QWidget *parent, QString fileName)
-    : QDialog(parent) {
-  setModal(true);
-  setWindowFlags(Qt::Dialog | Qt::WindowTitleHint);
-  setMinimumSize(70, 50);
-  QVBoxLayout *mainLayout = new QVBoxLayout;
-  mainLayout->setMargin(5);
-  mainLayout->setSpacing(0);
-
-  QLabel *label = new QLabel(QString(
-      QObject::tr("Converting %1 images to tlv format...").arg(fileName)));
-  mainLayout->addWidget(label);
-
-  setLayout(mainLayout);
-}
-
-IoCmd::ConvertingPopup::~ConvertingPopup() {}
 
 //===========================================================================
 // IoCmd::saveSceneIfNeeded(message)
@@ -1203,21 +1262,33 @@ bool IoCmd::saveSceneIfNeeded(QString msg) {
 
   ToonzScene *scene = app->getCurrentScene()->getScene();
   if (scene) {
-    std::vector<QString> dirtyResources;
+    QStringList dirtyResources;
     {
       SceneResources resources(scene, 0);
       resources.getDirtyResources(dirtyResources);
     }
+    if (FullColorPalette::instance()->getDirtyFlag()) {
+      dirtyResources << QStringLiteral("Raster Drawing Palette.tpl");
+      dirtyResources.removeDuplicates();
+    }
 
     if (!dirtyResources.empty()) {
+      // show up to 5 items
+      int extraCount = dirtyResources.count() - 5;
+      if (extraCount > 0) {
+        dirtyResources = dirtyResources.mid(0, 5);
+        dirtyResources.append(
+            QObject::tr("and %1 more item(s).").arg(extraCount));
+      }
+
       QString question;
 
       question = msg + ":" +
                  QObject::tr(" The following file(s) have been modified.\n\n");
-      for (int i = 0; i < dirtyResources.size(); i++) {
-        question += "   " + dirtyResources[i] + "\n";
-      }
-      question += QObject::tr("\nWhat would you like to do? ");
+
+      question += "  " + dirtyResources.join("\n  ");
+
+      question += "\n" + QObject::tr("\nWhat would you like to do? ");
 
       int ret =
           DVGui::MsgBox(question, QObject::tr("Save Changes"),
@@ -1227,7 +1298,7 @@ bool IoCmd::saveSceneIfNeeded(QString msg) {
         return false;
       } else if (ret == 1) {
         // save non scene files
-        IoCmd::saveNonSceneFiles();
+        if (!IoCmd::saveNonSceneFiles()) return false;
       } else if (ret == 2) {
         // do nothing and continue
       }
@@ -1256,6 +1327,13 @@ void IoCmd::newScene() {
   double cameraDpi = 120;  // used to be 64 and 53.33333
 
   if (!saveSceneIfNeeded(QApplication::tr("New Scene"))) return;
+
+  // temporary clear the current level to prevent UI to access deleted level
+  // while switching scenes
+  app->getCurrentLevel()->setLevel(nullptr);
+
+  // An empty raster column can have a palette without a current level.
+  app->getPaletteController()->getCurrentLevelPalette()->setPalette(nullptr);
 
   IconGenerator::instance()->clearRequests();
   IconGenerator::instance()->clearSceneIcons();
@@ -1297,8 +1375,7 @@ void IoCmd::newScene() {
                           ->getCleanupParameters()
                           ->m_cleanupPalette.getPointer();
   PaletteController *paletteController = app->getPaletteController();
-  paletteController->getCurrentCleanupPalette()->setPalette(palette, -1);
-  paletteController->editLevelPalette();
+  paletteController->assignCleanupPalette(palette);
 
   TFilePath scenePath = scene->getScenePath();
   DvDirModel::instance()->refreshFolder(scenePath.getParentDir());
@@ -1311,7 +1388,12 @@ void IoCmd::newScene() {
   ToolHandle *toolH = TApp::instance()->getCurrentTool();
   if (toolH && toolH->getTool()) toolH->getTool()->reset();
 
-  CommandManager::instance()->execute("T_Hand");
+  const QByteArray defaultNewSceneTool =
+      Preferences::instance()->getDefaultNewSceneTool().toLatin1();
+  if (CommandManager::instance()->getAction(defaultNewSceneTool.constData()))
+    CommandManager::instance()->execute(defaultNewSceneTool.constData());
+  else
+    CommandManager::instance()->execute(T_Hand);
 
   CommandManager::instance()->enable(MI_SaveSubxsheetAs, false);
 
@@ -1322,6 +1404,7 @@ void IoCmd::newScene() {
 
   CleanupParameters *cp = scene->getProperties()->getCleanupParameters();
   CleanupParameters::GlobalParameters.assign(cp);
+  // CleanupSettingsModel::onSceneSwitched()
 
   // updateCleanupSettingsPopup();
 
@@ -1331,7 +1414,7 @@ void IoCmd::newScene() {
 
   if (!TApp::instance()->isApplicationStarting())
     QApplication::clipboard()->clear();
-  TSelection::setCurrent(0);
+  TSelection::setCurrent(nullptr);
   TUndoManager::manager()->reset();
 
   bool exist = TSystem::doesExistFileOrLevel(
@@ -1347,22 +1430,33 @@ void IoCmd::newScene() {
 bool IoCmd::saveScene(const TFilePath &path, int flags) {
   bool overwrite     = (flags & SILENTLY_OVERWRITE) != 0;
   bool saveSubxsheet = (flags & SAVE_SUBXSHEET) != 0;
+  bool isAutosave    = (flags & AUTO_SAVE) != 0;
   TApp *app          = TApp::instance();
 
   assert(!path.isEmpty());
-  TFilePath scenePath                      = path;
+  TFilePath scenePath = path;
   if (scenePath.getType() == "") scenePath = scenePath.withType("tnz");
   if (scenePath.getType() != "tnz") {
-    error(
-        QObject::tr("%1 has an invalid file extension.").arg(toQString(path)));
+    if (!isAutosave)
+      error(QObject::tr("%1 has an invalid file extension.")
+                .arg(toQString(path)));
     return false;
   }
   TFileStatus dirStatus(scenePath.getParentDir());
   if (!(dirStatus.doesExist() && dirStatus.isWritable())) {
-    error(QObject::tr("%1 is an invalid path.")
-              .arg(toQString(scenePath.getParentDir())));
+    if (!isAutosave)
+      error(QObject::tr("%1 is an invalid path.")
+                .arg(toQString(scenePath.getParentDir())));
     return false;
   }
+
+  // Autosave must not enter a modal decision state. Broken-expression
+  // references are still reported when the user explicitly saves.
+  if (!isAutosave &&
+      !ExpressionReferenceManager::instance()->askIfParamIsIgnoredOnSave(
+          saveSubxsheet))
+    return false;
+
   if (!overwrite && TFileStatus(scenePath).doesExist()) {
     QString question;
     question = QObject::tr(
@@ -1376,21 +1470,57 @@ bool IoCmd::saveScene(const TFilePath &path, int flags) {
 
   ToonzScene *scene = TApp::instance()->getCurrentScene()->getScene();
 
+  TXsheet *xsheet = 0;
+  if (saveSubxsheet) xsheet = TApp::instance()->getCurrentXsheet()->getXsheet();
+
+  SaveInProgressGuard saveGuard;
+  if (!saveGuard.acquired()) return false;
+
+  // Automatically remove unused levels
+  if (!saveSubxsheet && !isAutosave &&
+      Preferences::instance()->isAutoRemoveUnusedLevelsEnabled()) {
+    if (LevelCmd::removeUnusedLevelsFromCast(false))
+      DVGui::info(
+          QObject::tr("Removed unused levels from the scene cast. (This "
+                      "behavior can be disabled in Preferences.)"));
+  }
+
   // If the scene will be saved in the different folder, check out the scene
   // cast.
   // if the cast contains the level specified with $scenefolder alias,
   // open a warning popup notifying that such level will lose link.
+
+  // in case of saving subxsheet, the current scene will not be switched to the
+  // saved one
+  // so the level paths are needed to be reverted after saving
+  QHash<TXshLevel *, TFilePath> orgLevelPaths;
+  auto revertOrgLevelPaths = [&] {
+    QHash<TXshLevel *, TFilePath>::const_iterator i =
+        orgLevelPaths.constBegin();
+    while (i != orgLevelPaths.constEnd()) {
+      if (TXshSimpleLevel *sil = i.key()->getSimpleLevel())
+        sil->setPath(i.value(), true);
+      else if (TXshPaletteLevel *pal = i.key()->getPaletteLevel())
+        pal->setPath(i.value());
+      else if (TXshSoundLevel *sol = i.key()->getSoundLevel())
+        sol->setPath(i.value());
+      ++i;
+    }
+  };
+
   if (!overwrite) {
-    bool ret = takeCareSceneFolderItemsOnSaveSceneAs(scene, scenePath);
-    if (!ret) return false;
+    bool ret = takeCareSceneFolderItemsOnSaveSceneAs(scene, scenePath, xsheet,
+                                                     orgLevelPaths);
+    if (!ret) {
+      revertOrgLevelPaths();
+      return false;
+    }
   }
 
   TFilePath oldFullPath = scene->decodeFilePath(scene->getScenePath());
   TFilePath newFullPath = scene->decodeFilePath(scenePath);
 
-  QApplication::setOverrideCursor(Qt::WaitCursor);
-  TXsheet *xsheet           = 0;
-  if (saveSubxsheet) xsheet = TApp::instance()->getCurrentXsheet()->getXsheet();
+  if (!isAutosave) QApplication::setOverrideCursor(Qt::WaitCursor);
   if (app->getCurrentScene()->getDirtyFlag())
     scene->getContentHistory(true)->modifiedNow();
 
@@ -1408,26 +1538,46 @@ bool IoCmd::saveScene(const TFilePath &path, int flags) {
 #endif
   }
 
+  // Don't store current cleanup parameters to scene's parameters' cache if
+  // autosave (would save to scene file) .
   CleanupParameters *cp = scene->getProperties()->getCleanupParameters();
-  CleanupParameters oldCP(*cp);
-  cp->assign(&CleanupParameters::GlobalParameters);
-
-  try {
-    scene->save(scenePath, xsheet);
-    TApp::instance()
-        ->getPaletteController()
-        ->getCurrentLevelPalette()
-        ->notifyPaletteChanged();  // non toglieva l'asterisco alla
-                                   // paletta...forse non va qua? vinz
-  } catch (const TSystemException &se) {
-    DVGui::warning(QString::fromStdWString(se.getMessage()));
-  } catch (...) {
-    DVGui::error(QObject::tr("Couldn't save %1").arg(toQString(scenePath)));
+  CleanupParameters keepCP(*cp);
+  if (!isAutosave) {
+    // In case of a .cln file be loaded into GlobalParemeters,
+    // we should also write these info into .tnz (scene file)
+    cp->assign(&CleanupParameters::GlobalParameters, false);
   }
 
-  cp->assign(&oldCP);
+  bool saveSucceeded = true;
+  try {
+    scene->save(scenePath, xsheet, !isAutosave);
+  } catch (const TSystemException &se) {
+    if (!isAutosave)
+      DVGui::warning(QString::fromStdWString(se.getMessage()));
+    saveSucceeded = false;
+  } catch (...) {
+    if (!isAutosave)
+      DVGui::error(QObject::tr("Couldn't save %1").arg(toQString(scenePath)));
+    saveSucceeded = false;
+  }
 
-  if (!overwrite) app->getCurrentScene()->notifyNameSceneChange();
+  if (!isAutosave) {
+    // Restore the cleanup settings without replacing the palette object.
+    // Palette handles keep raw pointers to it, and resetting the cleanup handle
+    // here would also make the cleanup palette current.
+    cp->assign(&keepCP, false);
+  }
+
+  // in case of saving subxsheet, revert the level paths after saving
+  revertOrgLevelPaths();
+
+  if (!saveSucceeded) {
+    if (!isAutosave) QApplication::restoreOverrideCursor();
+    return false;
+  }
+
+  if (!overwrite && !saveSubxsheet)
+    app->getCurrentScene()->notifyNameSceneChange();
   FileBrowser::refreshFolder(scenePath.getParentDir());
   IconGenerator::instance()->invalidate(scenePath);
 
@@ -1440,10 +1590,15 @@ bool IoCmd::saveScene(const TFilePath &path, int flags) {
   app->getCurrentScene()->setDirtyFlag(false);
 
   History::instance()->addItem(scenePath);
-  RecentFiles::instance()->addFilePath(toQString(scenePath),
-                                       RecentFiles::Scene);
+  RecentFiles::instance()->addFilePath(
+      toQString(scenePath), RecentFiles::Scene,
+      QString::fromStdString(app->getCurrentScene()
+                                 ->getScene()
+                                 ->getProject()
+                                 ->getName()
+                                 .getName()));
 
-  QApplication::restoreOverrideCursor();
+  if (!isAutosave) QApplication::restoreOverrideCursor();
 
   bool exist = TSystem::doesExistFileOrLevel(
       scene->decodeFilePath(scene->getScenePath()));
@@ -1457,16 +1612,19 @@ bool IoCmd::saveScene(const TFilePath &path, int flags) {
 // IoCmd::saveScene()
 //---------------------------------------------------------------------------
 
-bool IoCmd::saveScene() {
+bool IoCmd::saveScene(int flags) {
   TSelection *oldSelection =
       TApp::instance()->getCurrentSelection()->getSelection();
   ToonzScene *scene = TApp::instance()->getCurrentScene()->getScene();
   if (scene->isUntitled()) {
+    if (flags & AUTO_SAVE) return false;
+
     static SaveSceneAsPopup *popup = 0;
-    if (!popup) popup              = new SaveSceneAsPopup();
-    int ret                        = popup->exec();
+    if (!popup) popup = new SaveSceneAsPopup();
+    int ret = popup->exec();
     if (ret == QDialog::Accepted) {
       TApp::instance()->getCurrentScene()->setDirtyFlag(false);
+      scene->setTitled();
       return true;
     } else {
       TApp::instance()->getCurrentSelection()->setSelection(oldSelection);
@@ -1475,7 +1633,8 @@ bool IoCmd::saveScene() {
   } else {
     TFilePath fp = scene->getScenePath();
     // salva la scena con il nome fp. se fp esiste gia' lo sovrascrive
-    return saveScene(fp, SILENTLY_OVERWRITE);
+    // NOTE: saveScene already check saveInProgress
+    return saveScene(fp, SILENTLY_OVERWRITE | flags);
   }
 }
 
@@ -1496,7 +1655,11 @@ bool IoCmd::saveLevel(const TFilePath &path) {
   if (realPath.getType() == "")
     realPath = TFilePath(realPath.getWideString() + ::to_wstring(dotts + ext));
 
-  saveLevel(realPath, sl, false);
+  bool ret = saveLevel(realPath, sl, false);
+  if (!ret) {  // save level failed
+    return false;
+  }
+
   RecentFiles::instance()->addFilePath(toQString(realPath), RecentFiles::Level);
 
   TApp::instance()
@@ -1616,43 +1779,84 @@ bool IoCmd::saveLevel(TXshSimpleLevel *sl) {
 // IoCmd::saveAll()
 //---------------------------------------------------------------------------
 
-bool IoCmd::saveAll() {
+bool IoCmd::saveAll(int flags) {
   // try to save as much as possible
   // if anything is wrong, return false
-  bool result = saveScene();
 
-  TApp *app         = TApp::instance();
-  ToonzScene *scene = app->getCurrentScene()->getScene();
-  bool untitled     = scene->isUntitled();
-  SceneResources resources(scene, 0);
-  resources.save(scene->getScenePath());
-  resources.updatePaths();
+  bool isAutosave     = (flags & AUTO_SAVE) != 0;
+  QMainWindow *parent = TApp::instance()->getMainWindow();
+  QLabel *Label       = nullptr;
+  if (!isAutosave) {
+    Label = new QLabel("Saving...", parent);
+    Label->setStyleSheet(
+        "font-size: 20px;"
+        "background-color: black; color: white; "
+        "font-weight: bold; padding: 5px;");
+    Label->adjustSize();
+    QPoint pos = parent->rect().bottomRight();
+    Label->move(pos.x() - Label->width() - 40,
+                pos.y() - Label->height() - 30);
+    Label->show();
+  }
 
-  // for update title bar
-  app->getCurrentLevel()->notifyLevelTitleChange();
-  app->getCurrentPalette()->notifyPaletteTitleChanged();
-  if (untitled) scene->setUntitled();
+  bool sceneSaved     = saveScene(flags);
+  bool resourcesSaved = saveNonSceneFiles(flags);
+  bool result         = sceneSaved && resourcesSaved;
+
+  if (Label) {
+    if (result) {
+      Label->setText("Saved All");
+      Label->setStyleSheet(
+          "font-size: 20px;"
+          "background-color: black; color: green; "
+          "font-weight: bold; padding: 5px;");
+    } else {
+      Label->setText("Save All Failed");
+      Label->setStyleSheet(
+          "font-size: 20px;"
+          "background-color: black; color: red; "
+          "font-weight: bold; padding: 5px;");
+    }
+    Label->adjustSize();
+    QTimer::singleShot(2500, Label, &QLabel::deleteLater);
+  }
   return result;
 }
 
 //===========================================================================
 // IoCmd::saveNonSceneFiles()
 //---------------------------------------------------------------------------
-
-void IoCmd::saveNonSceneFiles() {
+// This command should not change any content in scene!
+bool IoCmd::saveNonSceneFiles(int flags) {
   // try to save non scene files
 
+  bool isAutosave   = (flags & AUTO_SAVE) != 0;
   TApp *app         = TApp::instance();
   ToonzScene *scene = app->getCurrentScene()->getScene();
-  bool untitled     = scene->isUntitled();
   SceneResources resources(scene, 0);
-  resources.save(scene->getScenePath());
-  if (untitled) scene->setUntitled();
-  resources.updatePaths();
+  SaveInProgressGuard saveGuard;
+  if (!saveGuard.acquired()) {
+    app->getCurrentScene()->setDirtyFlag(true);
+    return false;
+  }
+
+  bool result = false;
+  try {
+    result = resources.save(scene->getScenePath(), !isAutosave);
+    if (result) resources.updatePaths();
+    FullColorPalette::instance()->savePalette(scene);
+  } catch (...) {
+    result = false;
+    if (!isAutosave)
+      DVGui::error(QObject::tr("Couldn't save all scene resources."));
+  }
+
+  if (!result) app->getCurrentScene()->setDirtyFlag(true);
 
   // for update title bar
   app->getCurrentLevel()->notifyLevelTitleChange();
   app->getCurrentPalette()->notifyPaletteTitleChanged();
+  return result;
 }
 
 //===========================================================================
@@ -1700,19 +1904,17 @@ bool IoCmd::loadScene(ToonzScene &scene, const TFilePath &scenePath,
   if (!TSystem::doesExistFileOrLevel(scenePath)) return false;
   scene.load(scenePath);
   // import if needed
-  TProjectManager *pm      = TProjectManager::instance();
-  TProjectP currentProject = pm->getCurrentProject();
+  auto currentProject = TProjectManager::instance()->getCurrentProject();
   if (!scene.getProject()) return false;
   if (scene.getProject()->getProjectPath() !=
       currentProject->getProjectPath()) {
     ResourceImportDialog resourceLoader;
     // resourceLoader.setImportEnabled(true);
-    ResourceImporter importer(&scene, currentProject.getPointer(),
-                              resourceLoader);
+    ResourceImporter importer(&scene, currentProject, resourceLoader);
     SceneResources resources(&scene, scene.getXsheet());
     resources.accept(&importer);
     scene.setScenePath(importer.getImportedScenePath());
-    scene.setProject(currentProject.getPointer());
+    scene.setProject(currentProject);
   }
   return true;
 }
@@ -1725,13 +1927,17 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
                       bool checkSaveOldScene) {
   RenderingSuspender suspender;
 
+  // - Check if old Scene saved
   if (checkSaveOldScene)
     if (!saveSceneIfNeeded(QApplication::tr("Load Scene"))) return false;
+
+  // - Check if the scenePath is valid
   assert(!path.isEmpty());
-  TFilePath scenePath                      = path;
-  bool importScene                         = false;
+  TFilePath scenePath = path;
+  bool isXdts         = scenePath.getType() == "xdts";
+  bool isSxf          = scenePath.getType() == "sxf";
   if (scenePath.getType() == "") scenePath = scenePath.withType("tnz");
-  if (scenePath.getType() != "tnz") {
+  if (scenePath.getType() != "tnz" && !isXdts && !isSxf) {
     QString msg;
     msg = QObject::tr("File %1 doesn't look like a TOONZ Scene")
               .arg(QString::fromStdWString(scenePath.getWideString()));
@@ -1740,12 +1946,13 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
   }
   if (!TSystem::doesExistFileOrLevel(scenePath)) return false;
 
+  // - Check if a .tmp file exists
   TFilePath scenePathTemp(scenePath.getWideString() +
                           QString(".tmp").toStdWString());
   if (TSystem::doesExistFileOrLevel(scenePathTemp)) {
     QString question =
         QObject::tr(
-            "A prior save of Scene '%1' was critically interupted. \n\
+            "A prior save of Scene '%1' was critically interrupted. \n\
 \nA partial save file was generated and changes may be manually salvaged from '%2'.\n\
 \nDo you wish to continue loading the last good save or stop and try to salvage the prior save?")
             .arg(QString::fromStdWString(scenePath.getWideString()))
@@ -1759,26 +1966,25 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
       TSystem::removeFileOrLevel(scenePathTemp);
   }
 
-  TProjectManager *pm    = TProjectManager::instance();
-  TProjectP sceneProject = pm->loadSceneProject(scenePath);
+  // - Try find the project of the scene if scenes.xml exist
+  // if the .xml doesn't exist, load scene as standalone scene
+  // belongs to sandbox project
+  TProjectManager *pm = TProjectManager::instance();
+  auto sceneProject   = pm->loadSceneProject(scenePath);
   if (!sceneProject) {
     QString msg;
     msg = QObject::tr(
               "It is not possible to load the scene %1 because it does not "
-              "belong to any project.")
+              "belong to any project.\n"
+              "Please delete scenes.xml if this scene dones't belong to any "
+              "project.")
               .arg(QString::fromStdWString(scenePath.getWideString()));
     DVGui::warning(msg);
   }
   if (sceneProject && !sceneProject->isCurrent()) {
-    QString currentProjectName = QString::fromStdWString(
-        pm->getCurrentProject()->getName().getWideString());
     QString sceneProjectName =
         QString::fromStdWString(sceneProject->getName().getWideString());
 
-    /*QString question = "The Scene '"
-            + QString::fromStdWString(scenePath.getWideString())
-+ "' belongs to project '" + sceneProjectName + "'.\n"
-+ "What do you want to do?";*/
     QString question =
         QObject::tr(
             "The Scene '%1' belongs to project '%2'.\nWhat do you want to do?")
@@ -1793,17 +1999,28 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
       newScene();
       return false;
     }
-    if (ret == 2)
-      pm->setCurrentProjectPath(sceneProject->getProjectPath());
-    else
-      importScene = true;
+    if (ret == 2) pm->setCurrentProjectPath(sceneProject->getProjectPath());
+    // else importScene = true;
+    // Import Scene Later because of difference of currentProject and
+    // sceneProject
   }
+
+  // - Start to load scene
   QApplication::setOverrideCursor(Qt::WaitCursor);
+
+  TApp *app = TApp::instance();
+  // temporary clear the current level to prevent UI to access deleted level
+  // while switching scenes
+  app->getCurrentLevel()->setLevel(nullptr);
+
+  app->getPaletteController()->getCurrentLevelPalette()->setPalette(nullptr);
 
   TUndoManager::manager()->reset();
   IconGenerator::instance()->clearRequests();
   IconGenerator::instance()->clearSceneIcons();
   ImageManager::instance()->clear();
+
+  FullColorPalette::instance()->clear();
 
   CacheFxCommand::instance()->onNewScene();
 
@@ -1818,24 +2035,37 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
   TImageStyle::setCurrentScene(scene);
   printf("%s:%s Progressing:\n", __FILE__, __FUNCTION__);
   try {
-    /*-- プログレス表示を行いながらLoad --*/
-    scene->load(scenePath);
+    if (isXdts)
+      XdtsIo::loadXdtsScene(scene, scenePath);
+    else if (isSxf)
+      SxfIo::loadSxfScene(scene, scenePath);
+    else
+      /*-- プログレス表示を行いながらLoad --*/
+      scene->load(scenePath);
     // import if needed
-    TProjectManager *pm      = TProjectManager::instance();
-    TProjectP currentProject = pm->getCurrentProject();
-    if (!scene->getProject() ||
-        scene->getProject()->getProjectPath() !=
-            currentProject->getProjectPath()) {
+    auto currentProject = TProjectManager::instance()->getCurrentProject();
+    if (!scene->getProject() || scene->getProject()->getProjectPath() !=
+                                    currentProject->getProjectPath()) {
       ResourceImportDialog resourceLoader;
       // resourceLoader.setImportEnabled(true);
-      ResourceImporter importer(scene, currentProject.getPointer(),
-                                resourceLoader);
+      ResourceImporter importer(scene, currentProject, resourceLoader);
       SceneResources resources(scene, scene->getXsheet());
       resources.accept(&importer);
       scene->setScenePath(importer.getImportedScenePath());
-      scene->setProject(currentProject.getPointer());
+      scene->setProject(currentProject);
     }
     VersionControlManager::instance()->setFrameRange(scene->getLevelSet());
+  } catch (TException &e) {
+    printf("%s:%s TException ...:\n", __FILE__, __FUNCTION__);
+
+    QString detailMsg = QString::fromStdWString(e.getMessage());
+
+    QString msg =
+        QObject::tr("There were problems loading the scene %1.\nDetails:\n\n%2")
+            .arg(QString::fromStdWString(scenePath.getWideString()))
+            .arg(detailMsg);
+
+    DVGui::warning(msg);
   } catch (...) {
     printf("%s:%s Exception ...:\n", __FILE__, __FUNCTION__);
     QString msg;
@@ -1846,27 +2076,26 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
     DVGui::warning(msg);
   }
   printf("%s:%s end load:\n", __FILE__, __FUNCTION__);
-  TProject *project = scene->getProject();
+  auto project = scene->getProject();
   if (!project) {
-    project = new TProject();
+    project = std::make_shared<TProject>();
     project->setFolder("project", scenePath);
     scene->setProject(project);
   }
-  TApp *app = TApp::instance();
   app->getCurrentScene()->setScene(scene);
   app->getCurrentScene()->notifyNameSceneChange();
   app->getCurrentFrame()->setFrame(0);
   app->getCurrentColumn()->setColumnIndex(0);
+
   app->getCurrentXsheet()->notifyXsheetSoundChanged();
   app->getCurrentObject()->setIsSpline(false);
 
   Previewer::clearAll();
   PreviewFxManager::instance()->reset();
   // updateCleanupSettingsPopup();
-  /*- CleanupParameterの更新 -*/
+  /*- CleanupParameterの更新 -*/  // CleanupSettingsModel::onSceneSwitched()
   CleanupParameters *cp = scene->getProperties()->getCleanupParameters();
   CleanupParameters::GlobalParameters.assign(cp);
-
   CacheFxCommand::instance()->onSceneLoaded();
 
 #ifdef USE_SQLITE_HDPOOL
@@ -1881,11 +2110,13 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
       scene->getProperties()->getFieldGuideAspectRatio());
   IconGenerator::instance()->invalidateSceneIcon();
   DvDirModel::instance()->refreshFolder(scenePath.getParentDir());
-  TApp::instance()->getCurrentScene()->setDirtyFlag(false);
+  // set dirty for xdts files since converted tnz is not yet saved
+  TApp::instance()->getCurrentScene()->setDirtyFlag(isXdts);
   History::instance()->addItem(scenePath);
   if (updateRecentFile)
-    RecentFiles::instance()->addFilePath(toQString(scenePath),
-                                         RecentFiles::Scene);
+    RecentFiles::instance()->addFilePath(
+        toQString(scenePath), RecentFiles::Scene,
+        QString::fromStdString(scene->getProject()->getName().getName()));
   QApplication::restoreOverrideCursor();
 
   int forbiddenLevelCount = 0;
@@ -1923,9 +2154,9 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
       int ret =
           DVGui::MsgBox(question, turnOffPixelAnswer, resizeSceneAnswer, 0);
       if (ret == 0) {
-      }                     // do nothing
+      }  // do nothing
       else if (ret == 1) {  // Turn off pixels only mode
-        Preferences::instance()->setPixelsOnly(false);
+        Preferences::instance()->setValue(pixelsOnly, false);
         app->getCurrentScene()->notifyPixelUnitSelected(false);
       } else {  // ret = 2 : Resize the scene
         TDimensionD camSize = scene->getCurrentCamera()->getSize();
@@ -1938,7 +2169,47 @@ bool IoCmd::loadScene(const TFilePath &path, bool updateRecentFile,
     }
   }
 
+  // Check if the scene saved with the previous version AND the premultiply
+  // option is set to PNG level setting
+  if (scene->getVersionNumber() <
+      VersionNumber(71, 1)) {  // V1.4 = 71.0 , V1.5 = 71.1
+    QStringList modifiedPNGLevelNames;
+    std::vector<TXshLevel *> levels;
+    scene->getLevelSet()->listLevels(levels);
+    for (auto level : levels) {
+      if (!level || !level->getSimpleLevel()) continue;
+      TFilePath path = level->getPath();
+      if (path.isEmpty() || path.getType() != "png") continue;
+      if (level->getSimpleLevel()->getProperties()->doPremultiply()) {
+        level->getSimpleLevel()->getProperties()->setDoPremultiply(false);
+        modifiedPNGLevelNames.append(QString::fromStdWString(level->getName()));
+      }
+    }
+    if (!modifiedPNGLevelNames.isEmpty()) {
+      DVGui::info(QObject::tr("The Premultiply options in the following levels "
+                              "are disabled, since PNG files are premultiplied "
+                              "on loading in the current version: %1")
+                      .arg(modifiedPNGLevelNames.join(", ")));
+      app->getCurrentScene()->setDirtyFlag(true);
+    }
+  }
+
+  // Check if any column has visibility toggles with different states and the
+  // "unify visibility toggles" option is enabled
+  if (Preferences::instance()->isUnifyColumnVisibilityTogglesEnabled())
+    ColumnCmd::unifyColumnVisibilityToggles();
+
+  // caching raster levels
+  int cacheRasterBehavior =
+      Preferences::instance()->getRasterLevelCachingBehavior();
+  if (cacheRasterBehavior != 0)  // not "On Demand"
+    LevelCmd::loadAllUsedRasterLevelsAndPutInCache(cacheRasterBehavior ==
+                                                   2);  // "All Icons & Images"
+
   printf("%s:%s loadScene() completed :\n", __FILE__, __FUNCTION__);
+
+  // Load current Level's palette
+  app->getPaletteController()->editLevelPalette();
   return true;
 }
 
@@ -1962,11 +2233,9 @@ bool IoCmd::loadScene() {
   static LoadScenePopup *popup = 0;
   if (!popup) {
     popup = new LoadScenePopup();
-    popup->addFilterType("tnz");
   }
   int ret = popup->exec();
   if (ret == QDialog::Accepted) {
-    TApp::instance()->getCurrentScene()->setDirtyFlag(false);
     return true;
   } else {
     TApp::instance()->getCurrentSelection()->setSelection(oldSelection);
@@ -2100,10 +2369,10 @@ static int loadPSDResource(IoCmd::LoadResourceArguments &args,
   int &row1 = args.row1;
   int &col1 = args.col1;
 
-  int count            = 0;
-  TApp *app            = TApp::instance();
-  ToonzScene *scene    = app->getCurrentScene()->getScene();
-  TXsheet *xsh         = scene->getXsheet();
+  int count         = 0;
+  TApp *app         = TApp::instance();
+  ToonzScene *scene = app->getCurrentScene()->getScene();
+  TXsheet *xsh      = scene->getXsheet();
   if (row0 == -1) row0 = app->getCurrentFrame()->getFrameIndex();
   if (col0 == -1) col0 = app->getCurrentColumn()->getColumnIndex();
 
@@ -2117,7 +2386,7 @@ static int loadPSDResource(IoCmd::LoadResourceArguments &args,
     assert(childLevel);
     childXsh = childLevel->getXsheet();
   }
-  int subCol0 = args.col0;
+  int subCol0 = 0;
   loadedPsdLevelIndex.clear();
   // for each layer in psd
   for (int i = 0; i < popup->getPsdLevelCount(); i++) {
@@ -2129,7 +2398,7 @@ static int loadPSDResource(IoCmd::LoadResourceArguments &args,
         count +=
             createSubXSheetFromPSDFolder(args, childXsh, subCol0, i, popup);
       else
-        count += createSubXSheetFromPSDFolder(args, xsh, subCol0, i, popup);
+        count += createSubXSheetFromPSDFolder(args, xsh, col0, i, popup);
     } else {
       TFilePath psdpath = popup->getPsdPath(i);
       TXshLevel *xl     = 0;
@@ -2144,14 +2413,14 @@ static int loadPSDResource(IoCmd::LoadResourceArguments &args,
         // lo importo nell'xsheet
         if (popup->subxsheet() && childXsh) {
           childXsh->exposeLevel(0, subCol0, xl);
+          subCol0++;
+        } else {
+          // move the current column to the right
+          col0++;
+          app->getCurrentColumn()->setColumnIndex(col0);
         }
         args.loadedLevels.push_back(xl);
-        subCol0++;
         count++;
-
-        // move the current column to the right
-        col0++;
-        app->getCurrentColumn()->setColumnIndex(col0);
       }
     }
   }
@@ -2215,10 +2484,7 @@ DVGui::ProgressDialog &LoadScopedBlock::progressDialog() const {
 //=============================================================================
 
 int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
-                         LoadScopedBlock *sb, int xFrom, int xTo,
-                         std::wstring levelName, int step, int inc,
-                         int frameCount, bool doesFileActuallyExist,
-                         CacheTlvBehavior cachingBehavior) {
+                         LoadScopedBlock *sb) {
   struct locals {
     static bool isDir(const LoadResourceArguments::ResourceData &rd) {
       return QFileInfo(rd.m_path.getQString()).isDir();
@@ -2228,8 +2494,8 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
   if (args.resourceDatas.empty()) return 0;
 
   // Redirect to resource folders loading in case they're all dirs
-  if (ba::all_of(args.resourceDatas.begin(), args.resourceDatas.end(),
-                 locals::isDir))
+  if (std::all_of(args.resourceDatas.begin(), args.resourceDatas.end(),
+                  locals::isDir))
     return loadResourceFolders(args, sb);
 
   boost::optional<LoadScopedBlock> sb_;
@@ -2250,7 +2516,7 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
   bool isSoundLevel = false;
 
   // show wait cursor in case of caching all images because it is time consuming
-  if (cachingBehavior == ALL_ICONS_AND_IMAGES)
+  if (args.cachingBehavior == LoadResourceArguments::ALL_ICONS_AND_IMAGES)
     QApplication::setOverrideCursor(Qt::WaitCursor);
 
   // Initialize progress dialog
@@ -2271,23 +2537,32 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
                                   LoadResourceArguments::IMPORT);
   }
 
-  vector<TFilePath> paths;
-  int all = 0;
+  int all = 0;  // Turn on to allow all duplicate
+  std::vector<LoadResourceArguments::ResourceData>
+      rds;  // Resources to be loaded
 
-  // Loop for all the resources to load
-  for (int r = 0; r != rCount; ++r) {
+  // Loop for all the resources to import (Include subScene)
+  for (int r = 0; r < rCount; ++r) {
     if (importDialog.aborted()) break;
 
-    QString origName =
-        args.resourceDatas[r].m_path.withoutParentDir().getQString();
-
     LoadResourceArguments::ResourceData rd(args.resourceDatas[r]);
-    TFilePath &path = rd.m_path;
+    TFilePath path   = rd.m_path;
+    QString origName = path.withoutParentDir().getQString();
 
-    if (!rd.m_path.isLevelName())
+    if (!path.isLevelName())
       path = TFilePath(path.getLevelNameW()).withParentDir(path.getParentDir());
 
-    if (std::find(paths.begin(), paths.end(), path) != paths.end()) {
+    // duplicate check
+    auto isDuplicate =
+        [&path,
+         scene](const IoCmd::LoadResourceArguments::ResourceData &existingRd) {
+          if (!existingRd.m_path.isAbsolute() || !path.isAbsolute())
+            return scene->decodeFilePath(existingRd.m_path) ==
+                   scene->decodeFilePath(path);
+          else
+            return existingRd.m_path == path;
+        };
+    if (std::find_if(rds.begin(), rds.end(), isDuplicate) != rds.end()) {
       if (!all) {
         QString question =
             QObject::tr(
@@ -2313,14 +2588,13 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
       } else if (all == 2)
         continue;
     }
-    paths.push_back(path);
 
     if (progressDialog) {
       if (progressDialog->wasCanceled())
         break;
       else {
         progressDialog->setLabelText(
-            DVGui::ProgressDialog::tr("Loading \"%1\"...")
+            DVGui::ProgressDialog::tr("Importing \"%1\"...")
                 .arg(path.getQString()));
         progressDialog->setValue(r);
 
@@ -2339,8 +2613,7 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
       if (ret == ResourceImportDialog::A_CANCEL) break;
     }
 
-    // for the scene file
-    TXshLevel *xl = 0;
+    // SCENE FILE
     if (isScene) {
       TFilePath oldDstFolder = importDialog.getDstFolder();
       TFilePath dstFolder = (Preferences::instance()->isSubsceneFolderEnabled())
@@ -2352,7 +2625,7 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
 
       // load the scene as subXsheet
       try {
-        xl = loadChildLevel(scene, path, row0, col0, importDialog);
+        auto xl = loadChildLevel(scene, path, row0, col0, importDialog);
         if (dstFolder != TFilePath())
           app->getCurrentScene()->notifyCastFolderAdded(
               scene->getLevelSet()->getDefaultFolder() + dstFolder);
@@ -2373,18 +2646,45 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
 
       continue;
     }
-    // for other level files
+    // LEVEL FILE
     else {
       try {
         path = importDialog.process(scene, 0, path);
-        // path = scene->decodeFilePath(codedPath);
       } catch (std::string msg) {
         error(QString::fromStdString(msg));
         continue;
       }
-
       if (importDialog.aborted()) break;
     }
+
+    rd.m_path = path;
+    rds.push_back(rd);
+  }
+
+  if (args.renamePolicy != LoadResourceArguments::RenamePolicy::NEVER)
+    renameResources(rds);
+  if (args.convertPolicy != LoadResourceArguments::ConvertPolicy::NEVER)
+    convertNAARaster2TLV(rds);
+
+  if (progressDialog) progressDialog->setMaximum(rds.size());
+  // LOAD IMPORTED FILE
+  for (int i = 0; i < rds.size(); ++i) {
+    TXshLevel *xl  = 0;
+    TFilePath path = rds[i].m_path;
+
+    if (progressDialog) {
+      if (progressDialog->wasCanceled())
+        break;
+      else {
+        progressDialog->setLabelText(
+            DVGui::ProgressDialog::tr("Loading \"%1\"...")
+                .arg(path.getQString()));
+        progressDialog->setValue(i);
+
+        QCoreApplication::processEvents();
+      }
+    }
+    // LOAD PSD FILE
     if (path.getType() == "psd") {
       static PsdSettingsPopup *popup = 0;
       if (!popup) {
@@ -2400,60 +2700,50 @@ int IoCmd::loadResources(LoadResourceArguments &args, bool updateRecentFile,
       if (updateRecentFile)
         RecentFiles::instance()->addFilePath(
             toQString(scene->decodeFilePath(path)), RecentFiles::Level);
-    } else {
-      // reuse TFrameIds retrieved by FileBrowser
-      std::vector<TFrameId> fIds;
-      if ((int)args.frameIdsSet.size() > r)  // if there is fIds to be reused
-      {
-        fIds = args.frameIdsSet[r];
+      continue;
+    }
+    // LOAD OTHER FILE
+    try {
+      // reuse TFrameIds retrieved by FileBrowser, m_frameIdSet
+      xl = ::loadResource(scene, rds[i], args.castFolder, row0, col0, row1,
+                          col1, args.expose, rds[i].m_frameIdSet, args.xFrom,
+                          args.xTo, args.levelName, args.step, args.inc,
+                          args.frameCount, args.doesFileActuallyExist);
+      if (updateRecentFile) {
+        RecentFiles::instance()->addFilePath(
+            toQString(scene->decodeFilePath(path)), RecentFiles::Level);
       }
+    } catch (TException &e) {
+      error(QString::fromStdWString(e.getMessage()));
+    }
 
-      try {
-        xl = ::loadResource(scene, rd, args.castFolder, row0, col0, row1, col1,
-                            args.expose,
-#if (__cplusplus > 199711L)
-                            std::move(fIds),
-#else
-                            fIds,
-#endif
-                            xFrom, xTo, levelName, step, inc, frameCount,
-                            doesFileActuallyExist);
-        if (updateRecentFile) {
-          RecentFiles::instance()->addFilePath(
-              toQString(scene->decodeFilePath(path)), RecentFiles::Level);
-        }
-      } catch (TException &e) {
-        error(QString::fromStdWString(e.getMessage()));
-      }
-      // if load success
-      if (xl) {
-        isSoundLevel = isSoundLevel || xl->getType() == SND_XSHLEVEL;
-        // register the loaded level to args
-        args.loadedLevels.push_back(xl);
-        // increment the number of loaded resources
-        ++loadedCount;
+    // if load success
+    if (!xl) continue;
+    isSoundLevel = isSoundLevel || xl->getType() == SND_XSHLEVEL;
+    // register the loaded level to args
+    args.loadedLevels.push_back(xl);
+    // increment the number of loaded resources
+    ++loadedCount;
 
-        // move the current column to right
-        col0++;
-        app->getCurrentColumn()->setColumnIndex(col0);
-
-        // load the image data of all frames to cache at the beginning
-        if (cachingBehavior != ON_DEMAND) {
-          TXshSimpleLevel *simpleLevel = xl->getSimpleLevel();
-          if (simpleLevel && simpleLevel->getType() == TZP_XSHLEVEL) {
-            bool cacheImagesAsWell = (cachingBehavior == ALL_ICONS_AND_IMAGES);
-            simpleLevel->loadAllIconsAndPutInCache(cacheImagesAsWell);
-          }
-        }
+    // load the image data of all frames to cache at the beginning
+    if (args.cachingBehavior != LoadResourceArguments::ON_DEMAND) {
+      TXshSimpleLevel *simpleLevel = xl->getSimpleLevel();
+      if (simpleLevel && (simpleLevel->getType() == TZP_XSHLEVEL ||
+                          simpleLevel->getType() == OVL_XSHLEVEL)) {
+        bool cacheImagesAsWell = (args.cachingBehavior ==
+                                  LoadResourceArguments::ALL_ICONS_AND_IMAGES);
+        simpleLevel->loadAllIconsAndPutInCache(cacheImagesAsWell);
       }
     }
   }
+
+  if (loadedCount) app->getCurrentFrame()->setFrameIndex(row0);
 
   sb->data().m_loadedCount += loadedCount;
   sb->data().m_hasSoundLevel = sb->data().m_hasSoundLevel || isSoundLevel;
 
   // revert the cursor
-  if (cachingBehavior == ALL_ICONS_AND_IMAGES)
+  if (args.cachingBehavior == LoadResourceArguments::ALL_ICONS_AND_IMAGES)
     QApplication::restoreOverrideCursor();
 
   return loadedCount;
@@ -2490,8 +2780,8 @@ bool IoCmd::exposeLevel(TXshSimpleLevel *sl, int row, int col,
   if (!insert && !overWrite)
     insertEmptyColumn = beforeCellsInsert(
         xsh, row, col, fids.size(), TXshColumn::toColumnType(sl->getType()));
-  ExposeType type     = eNone;
-  if (insert) type    = eShiftCells;
+  ExposeType type = eNone;
+  if (insert) type = eShiftCells;
   if (overWrite) type = eOverWrite;
   ExposeLevelUndo *undo =
       new ExposeLevelUndo(sl, row, col, frameCount, insertEmptyColumn, type);
@@ -2566,8 +2856,287 @@ bool IoCmd::importLipSync(TFilePath levelPath, QList<TFrameId> frameList,
                      .arg(toQString(levelPath)));
     return false;
   }
-
   return true;
+}
+
+// Use double value DPI as policy
+// 0:Image DPI , -1:CameraDPI , other:value of dpi
+void IoCmd::convertNAARaster2TLV(
+    std::vector<LoadResourceArguments::ResourceData> &rds, bool askUser,
+    double dpi, bool appendPalette) {
+  struct locals {
+    static bool checkConvertPolicy(const TFilePath &path) {
+      switch (Preferences::instance()->getIntValue(convertPolicy)) {
+      case 0:
+        break;  // Ask every time
+      case 1:
+        return true;  // Always convert
+      case 2:
+        return false;  // Never convert
+      }
+
+      QString label = QObject::tr(
+                          "%1\n\nis an image sequence that can be converted "
+                          "into a TLV format "
+                          "\nWould you like to convert it?")
+                          .arg(path.getQString());
+
+      QString checkBoxLabel = QObject::tr("Always do this action.");
+      QStringList buttons;
+      buttons << QObject::tr("Yes") << QObject::tr("No, use as is");
+
+      DVGui::MessageAndCheckboxDialog *convertDialog =
+          DVGui::createMsgandCheckbox(DVGui::QUESTION, label, checkBoxLabel,
+                                      buttons, 1, Qt::Unchecked);
+
+      int ret     = convertDialog->exec();
+      int checked = convertDialog->getChecked();
+
+      if (checked) {
+        Preferences::instance()->setValue(convertPolicy, ret);
+        TApp::instance()->getCurrentScene()->notifyImportPolicyChanged(ret);
+      }
+
+      return ret == 1;
+    }
+
+    static bool getRange(const TFilePath &path, int &from, int &to,
+                         TFilePath &first) {
+      TLevelP levelTmp;
+      TLevelReaderP lrTmp = TLevelReaderP(path);
+      if (lrTmp) {
+        levelTmp         = lrTmp->loadInfo();
+        TLevel::Table *t = levelTmp->getTable();
+        if (!t->empty()) {
+          TFrameId start = t->begin()->first;
+          TFrameId end   = t->rbegin()->first;
+          if (start.getNumber() >= 0 && end.getNumber() >= 0) {
+            from  = start.getNumber();
+            to    = end.getNumber();
+            first = lrTmp->getFrameReader(start)->getFilePath();
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  };  // Locals
+
+  static const QStringList rasterExts = {"png", "jpg", "jpeg", "bmp", "tga"};
+  TApp *app                           = TApp::instance();
+  ToonzScene *scene                   = app->getCurrentScene()->getScene();
+  for (auto &rd : rds) {
+    TFilePath path = rd.m_path;
+    if (path.getDots() == ".." &&
+        rasterExts.contains(QString::fromStdString(path.getType()).toLower())) {
+      if (!path.isAbsolute()) path = scene->decodeFilePath(path);
+      TFilePath dstPath =
+          path.getParentDir() + TFilePath(path.getName()).withType("tlv");
+      int from, to;
+      TFilePath first;
+      if (!locals::getRange(path, from, to, first)) continue;
+      if (ImageUtils::isAAImage(first)) continue;
+      if (askUser && !locals::checkConvertPolicy(path)) continue;
+      if (TSystem::doesExistFileOrLevel(dstPath)) {
+        OverwriteDialog dialog;
+        dstPath = dstPath.withName(dialog.execute(scene, dstPath, false));
+
+        switch (dialog.getChoice()) {
+        case OverwriteDialog::RENAME:
+        case OverwriteDialog::KEEP_OLD:
+          continue;
+        case OverwriteDialog::OVERWRITE:
+          TSystem::removeFileOrLevel(dstPath);
+          TSystem::removeFileOrLevel(dstPath.withType("tpl"));
+          break;
+        default:
+          continue;
+        }
+      }
+      IoCmd::ConvertingPopup convertingPopup(TApp::instance()->getMainWindow(),
+                                             path);
+      if (ImageUtils::isPaintedImage(first)) {
+        convertingPopup.setMaximum(to - from + 1);
+        convertingPopup.show();
+        ImageUtils::convertNaa2Tlv(path, dstPath, from, to,
+                                   convertingPopup.getNotifier(), 0, true, dpi);
+        convertingPopup.hide();
+        if (!convertingPopup.wasCanceled())
+          rd = LoadResourceArguments::ResourceData(dstPath);
+        return;
+      }
+
+      Convert2Tlv converter(path, TFilePath(), dstPath.getParentDir(),
+                            QString::fromStdWString(dstPath.getWideName()),
+                            from, to, false, TFilePath(), 0, 0, 50, true, true,
+                            dpi);
+
+      std::string e;
+      converter.init(e);
+      if (!e.empty()) {
+        DVGui::warning(QString("%1\nFailed to Convert\n%2")
+                           .arg(QString::fromStdString(e))
+                           .arg(path.getQString()));
+        continue;
+      }
+      int count = converter.getFramesToConvertCount();
+      if (count) {
+        convertingPopup.setMaximum(count);
+        convertingPopup.show();
+        for (int i = 0; i < count; ++i) {
+          converter.convertNext(e);
+          convertingPopup.setValue(i);
+          if (convertingPopup.wasCanceled()) {
+            converter.abort();
+            break;
+          }
+        }
+        convertingPopup.hide();
+        if (!convertingPopup.wasCanceled())
+          rd = LoadResourceArguments::ResourceData(dstPath);
+      }
+    }
+  }
+}
+
+void IoCmd::renameResources(
+    std::vector<LoadResourceArguments::ResourceData> &rds, bool askUser) {
+  struct locals {
+    // call when loading levels
+    static bool matchSequencePattern(const TFilePath &path) {
+      QRegularExpression pattern(
+          R"(
+  ^                           # Match the start of the string
+  .*?                         # Optional prefix
+  \d+                         # allow aFilePrefix<number>.ext
+  \.                          # Match a dot (.)
+  (png|jpg|jpeg|bmp|tga|tiff) # Image extensions
+  $                           # Match the end of the string
+)",
+          QRegularExpression::CaseInsensitiveOption |
+              QRegularExpression::ExtendedPatternSyntaxOption);
+      return pattern.match(QString::fromStdString(path.getLevelName()))
+          .hasMatch();
+    };
+
+    static bool checkRenamePolicy(const TFilePath &path) {
+      switch (Preferences::instance()->getIntValue(renamePolicy)) {
+      case 0:
+        break;
+      case 1:
+        return true;
+      case 2:
+        return false;
+      }
+      QString label = QObject::tr(
+                          "Image sequence detected, but the filenames are "
+                          "missing a separator: \n"
+                          "OpenToonz requires a separator (such as an "
+                          "underscore (_) or dot (.) \n"
+                          "between the name and the frame number to recognize "
+                          "sequences properly.\n"
+                          "Example: A0001.png → A.0001.png\n"
+                          "\nWould you like OpenToonz to automatically add a "
+                          "dot to fix the sequence format?\n"
+                          "\n%1 (and similar files)")
+                          .arg(path.getQString());
+
+      QString checkBoxLabel = QObject::tr("Always do this action.");
+
+      QStringList buttons;
+      buttons << QObject::tr("Yes, add dot")
+              << QObject::tr("No, treat as single frame");
+
+      DVGui::MessageAndCheckboxDialog *renameDialog =
+          DVGui::createMsgandCheckbox(DVGui::QUESTION, label, checkBoxLabel,
+                                      buttons, 1, Qt::Unchecked);
+      int ret     = renameDialog->exec();
+      int checked = renameDialog->getChecked();
+      if (checked) {
+        Preferences::instance()->setValue(renamePolicy, ret);
+        TApp::instance()->getCurrentScene()->notifyImportPolicyChanged(ret);
+      }
+      return ret == 1;
+    };
+
+    static bool isSharingSameParam(const TFilePath &path1,
+                                   const TFilePath &path2) {
+      std::wstring str1 = path1.getWideName();  // base name
+      std::wstring str2 = path2.getWideName();
+
+      str1.erase(std::remove_if(str1.begin(), str1.end(), ::iswdigit),
+                 str1.end());
+      str2.erase(std::remove_if(str2.begin(), str2.end(), ::iswdigit),
+                 str2.end());
+
+      return str1 == str2;
+    }
+
+    static TFilePath getLevelPath(TFilePath path) {
+      std::wstring levelBaseName = path.getWideName();
+
+      int i = levelBaseName.size();
+      while (i > 0 && std::iswdigit(levelBaseName[i - 1])) {
+        --i;
+      }
+      levelBaseName = levelBaseName.substr(0, i);
+
+      if (!levelBaseName.size())
+        levelBaseName = path.getParentDir().getWideName();
+      return path.withName(levelBaseName).withFrame();
+    }
+  };  // locals
+
+  TApp *app         = TApp::instance();
+  ToonzScene *scene = app->getCurrentScene()->getScene();
+  for (auto rd = rds.begin(); rd != rds.end(); ++rd) {
+    TFilePath &path = rd->m_path;
+    if (!locals::matchSequencePattern(path)) continue;
+    if (askUser && !locals::checkRenamePolicy(path)) continue;
+    TFilePath levelPath = scene->decodeFilePath(locals::getLevelPath(path));
+    bool keepOld        = false;
+    if (TSystem::doesExistFileOrLevel(levelPath)) {
+      OverwriteDialog dialog;
+      levelPath = levelPath.withName(dialog.execute(scene, levelPath, false));
+      if (dialog.getChoice() == OverwriteDialog::OVERWRITE)
+        TSystem::removeFileOrLevel(levelPath);
+      else if (dialog.getChoice() == OverwriteDialog::KEEP_OLD)
+        keepOld = true;
+    }
+    TFilePath &currentPath = rd->m_path;
+    TFilePathSet files;
+    files.push_back(scene->decodeFilePath(currentPath));
+    auto nextRd = rd;
+    nextRd++;
+    for (; nextRd != rds.end();) {
+      if ((currentPath.getParentDir() == nextRd->m_path.getParentDir()) &&
+          (locals::isSharingSameParam(currentPath, nextRd->m_path))) {
+        if (!keepOld) files.push_back(scene->decodeFilePath(nextRd->m_path));
+        nextRd = rds.erase(nextRd);
+      } else
+        break;
+    }
+    if (keepOld) {
+      currentPath = levelPath;
+      continue;
+    }
+    if (files.empty()) continue;
+    if (TSystem::renameImageSequence(
+            files, levelPath,
+            currentPath.getWideName()
+                .substr(0, currentPath.getWideName().find_last_not_of(
+                               L"0123456789") +
+                               1)
+                .size())) {
+      QCoreApplication::processEvents();
+      currentPath = levelPath;
+    } else {
+      // Failed to rename Files
+      DVGui::warning(
+          QString("Failed to rename files!\n%1").arg(rd->m_path.getQString()));
+      break;
+    }
+  }
 }
 
 //===========================================================================
@@ -2576,36 +3145,80 @@ bool IoCmd::importLipSync(TFilePath levelPath, QList<TFrameId> frameList,
 // if the cast contains the level specified with $scenefolder alias,
 // open a warning popup notifying that such level will lose link.
 // return false if cancelled.
-bool IoCmd::takeCareSceneFolderItemsOnSaveSceneAs(ToonzScene *scene,
-                                                  const TFilePath &newPath) {
-  TFilePath oldFullPath = scene->decodeFilePath(scene->getScenePath());
-  TFilePath newFullPath = scene->decodeFilePath(newPath);
+bool IoCmd::takeCareSceneFolderItemsOnSaveSceneAs(
+    ToonzScene *scene, const TFilePath &newPath, TXsheet *subxsh,
+    QHash<TXshLevel *, TFilePath> &orgLevelPaths) {
+  auto setPathToLevel = [&](TXshLevel *level, TFilePath fp) {
+    // in case of saving subxsheet, the current scene will not be switched to
+    // the saved one
+    // so the level paths are needed to be reverted after saving
+    if (subxsh) orgLevelPaths.insert(level, level->getPath());
+    if (TXshSimpleLevel *sil = level->getSimpleLevel())
+      sil->setPath(fp, true);
+    else if (TXshPaletteLevel *pal = level->getPaletteLevel())
+      pal->setPath(fp);
+    else if (TXshSoundLevel *sol = level->getSoundLevel())
+      sol->setPath(fp);
+  };
+
+  TFilePath oldSceneFolder =
+      scene->decodeFilePath(scene->getScenePath()).getParentDir();
+  TFilePath newSceneFolder = scene->decodeFilePath(newPath).getParentDir();
+
   // in case of saving in the same folder
-  if (oldFullPath.getParentDir() == newFullPath.getParentDir()) return true;
+  if (oldSceneFolder == newSceneFolder) return true;
 
   TLevelSet *levelSet = scene->getLevelSet();
   std::vector<TXshLevel *> levels;
+
+  // in case of saving subxsheet, checking only used levels.
+  if (subxsh) {
+    std::set<TXshLevel *> saveSet;
+    subxsh->getUsedLevels(saveSet);
+    levels = std::vector<TXshLevel *>(saveSet.begin(), saveSet.end());
+  }
+  // in case of saving the scene (i.e. top xsheet)
+  else
+    levelSet->listLevels(levels);
+
   QList<TXshLevel *> sceneFolderLevels;
-  levelSet->listLevels(levels);
   QString str;
-  for (int i = 0; i < levels.size(); i++) {
-    TXshLevel *level = levels.at(i);
+  int count = 0;
+  for (TXshLevel *level : levels) {
     if (!level->getPath().isEmpty() &&
         TFilePath("$scenefolder").isAncestorOf(level->getPath())) {
-      sceneFolderLevels.append(level);
-      str.append("    " + QString::fromStdWString(level->getName()) + " (" +
-                 level->getPath().getQString() + ")\n");
+      TFilePath levelFullPath = scene->decodeFilePath(level->getPath());
+      // check if the path can be re-coded with the new scene folder path
+      if (newSceneFolder.isAncestorOf(levelFullPath)) {
+        // just replace the path without warning
+        TFilePath fp =
+            TFilePath("$scenefolder") + (levelFullPath - newSceneFolder);
+        setPathToLevel(level, fp);
+      }
+      // if re-coding is not possible, then it needs to ask user's preference
+      else {
+        sceneFolderLevels.append(level);
+        if (count < 10) {
+          str.append("    " + QString::fromStdWString(level->getName()) + " (" +
+                     level->getPath().getQString() + ")\n");
+        }
+        count++;
+      }
     }
   }
+  // list maximum 10 levels
+  if (count > 10)
+    str.append(QObject::tr("    + %1 more level(s) \n").arg(count - 10));
 
   // in case there is no items with $scenefolder
   if (sceneFolderLevels.isEmpty()) return true;
 
   str = QObject::tr(
             "The following level(s) use path with $scenefolder alias.\n\n") +
-        str + QObject::tr(
-                  "\nThey will not be opened properly when you load the "
-                  "scene next time.\nWhat do you want to do?");
+        str +
+        QObject::tr(
+            "\nThey will not be opened properly when you load the "
+            "scene next time.\nWhat do you want to do?");
 
   int ret = DVGui::MsgBox(
       str, QObject::tr("Copy the levels to correspondent paths"),
@@ -2618,7 +3231,7 @@ bool IoCmd::takeCareSceneFolderItemsOnSaveSceneAs(ToonzScene *scene,
     for (int i = 0; i < sceneFolderLevels.size(); i++) {
       TXshLevel *level = sceneFolderLevels.at(i);
       TFilePath fp     = level->getPath() - TFilePath("$scenefolder");
-      fp               = fp.withParentDir(newFullPath.getParentDir());
+      fp               = fp.withParentDir(newSceneFolder);
       // check the level existence
       if (TSystem::doesExistFileOrLevel(fp)) {
         bool overwrite = (policy == YES_FOR_ALL);
@@ -2657,25 +3270,17 @@ bool IoCmd::takeCareSceneFolderItemsOnSaveSceneAs(ToonzScene *scene,
   } else if (ret == 2) {  // decode $scenefolder aliases case
     Preferences::PathAliasPriority oldPriority =
         Preferences::instance()->getPathAliasPriority();
-    Preferences::instance()->setPathAliasPriority(
-        Preferences::ProjectFolderOnly);
+    Preferences::instance()->setValue(pathAliasPriority,
+                                      Preferences::ProjectFolderOnly);
     for (int i = 0; i < sceneFolderLevels.size(); i++) {
       TXshLevel *level = sceneFolderLevels.at(i);
 
       // decode and code again
       TFilePath fp =
           scene->codeFilePath(scene->decodeFilePath(level->getPath()));
-      TXshSimpleLevel *sil  = level->getSimpleLevel();
-      TXshPaletteLevel *pal = level->getPaletteLevel();
-      TXshSoundLevel *sol   = level->getSoundLevel();
-      if (sil)
-        sil->setPath(fp);
-      else if (pal)
-        pal->setPath(fp);
-      else if (sol)
-        sol->setPath(fp);
+      setPathToLevel(level, fp);
     }
-    Preferences::instance()->setPathAliasPriority(oldPriority);
+    Preferences::instance()->setValue(pathAliasPriority, oldPriority);
   }
 
   // Save the scene only case (ret == 3), do nothing
@@ -2709,18 +3314,17 @@ public:
       DVGui::warning(QObject::tr("No Current Scene"));
       return;  // non dovrebbe succedere mai
     }
-    TFilePath levelPath = sl->getPath();
-    levelPath           = scene->decodeFilePath(levelPath);
-    QString str         = QString::fromStdWString(levelPath.getWideString());
-    if (!(sl->getPath().isAbsolute() || !scene->isUntitled() ||
-          (!sl->getPath().isAbsolute() && !str.contains("untitled")))) {
-      error(QObject::tr("Save the scene first"));
-      return;
-    }
+    // TFilePath levelPath = sl->getPath();
+    // levelPath           = scene->decodeFilePath(levelPath);
+    // if (!levelPath.isAbsolute() && (scene->isUntitled() ||
+    // scene->getSceneName().empty())) {
+    //   error(QObject::tr("Save the scene first") + levelPath.getQString());
+    //   return;
+    // }
 
     // reset the undo before save level
-    // TODO: この仕様、Preferencesでオプション化する
-    TUndoManager::manager()->reset();
+    if (Preferences::instance()->getBoolValue(resetUndoOnSavingLevel))
+      TUndoManager::manager()->reset();
 
     if (!IoCmd::saveLevel()) error(QObject::tr("Save level Failed"));
   }
@@ -2776,6 +3380,9 @@ public:
     QString path =
         RecentFiles::instance()->getFilePath(index, RecentFiles::Level);
     IoCmd::LoadResourceArguments args(TFilePath(path.toStdWString()));
+    args.cachingBehavior = (IoCmd::LoadResourceArguments::CacheRasterBehavior)
+                               Preferences::instance()
+                                   ->getRasterLevelCachingBehavior();
     IoCmd::loadResources(args, false);
 
     RecentFiles::instance()->moveFilePath(index, 0, RecentFiles::Level);
@@ -2846,13 +3453,20 @@ public:
 
   void execute() override {
     TXshLevel *level = TApp::instance()->getCurrentLevel()->getLevel();
-    if (!level) {
+    TPalette *rasterPalette = TApp::instance()
+                                  ->getPaletteController()
+                                  ->getCurrentLevelPalette()
+                                  ->getPalette();
+    const bool emptyRasterPalette =
+        !level && rasterPalette &&
+        FullColorPalette::instance()->isFullColorPalette(rasterPalette);
+    if (!level && !emptyRasterPalette) {
       DVGui::warning("No current level.");
       return;
     }
-    TXshSimpleLevel *sl  = level->getSimpleLevel();
-    TXshPaletteLevel *pl = level->getPaletteLevel();
-    if (!sl && !pl) {
+    TXshSimpleLevel *sl  = level ? level->getSimpleLevel() : nullptr;
+    TXshPaletteLevel *pl = level ? level->getPaletteLevel() : nullptr;
+    if (!sl && !pl && !emptyRasterPalette) {
       DVGui::warning("Current level has no palette.");
       return;
     }
@@ -2861,7 +3475,10 @@ public:
     TPalette *palette;
     TFilePath palettePath;
     /*- SimpleLevelの場合 -*/
-    if (sl) {
+    if (emptyRasterPalette) {
+      palette     = rasterPalette;
+      palettePath = FullColorPalette::instance()->getPath();
+    } else if (sl) {
       palette = sl->getPalette();
       if (!palette) {
         DVGui::warning("No current palette");
@@ -2869,6 +3486,8 @@ public:
       }
       if (sl->getPath().getType() == "pli")
         palettePath = sl->getPath();
+      else if (sl->getType() & FULLCOLOR_TYPE)
+        palettePath = FullColorPalette::instance()->getPath();
       else
         palettePath = sl->getPath().withType("tpl");
     }
@@ -2889,7 +3508,7 @@ public:
     int ret;
     if (sl && sl->getPath().getType() == "pli") {
       question = "Saving " + toQString(palettePath) +
-                 "\nThis command will ovewrite the level data as well.  Are "
+                 "\nThis command will overwrite the level data as well.  Are "
                  "you sure ?";
       ret =
           DVGui::MsgBox(question, QObject::tr("OK"), QObject::tr("Cancel"), 0);
@@ -2906,18 +3525,28 @@ public:
       palettePath = scene->decodeFilePath(palettePath);
     }
 
-    if (sl && sl->getPath().getType() == "pli")
-      sl->save(palettePath, TFilePath(), true);
-    else
-      StudioPalette::instance()->save(palettePath, palette);
+    try {
+      if (sl && sl->getPath().getType() == "pli")
+        sl->save(palettePath, TFilePath(), true);
+      else if (emptyRasterPalette || (sl && sl->getType() & FULLCOLOR_TYPE))
+        FullColorPalette::instance()->savePalette(scene);
+      else
+        StudioPalette::instance()->save(palettePath, palette);
+    } catch (const TException &e) {
+      DVGui::warning(QObject::tr("Could not save the palette.\n%1")
+                         .arg(QString::fromStdWString(e.getMessage())));
+      return;
+    }
     /*- Dirtyフラグの変更 -*/
     if (sl)
       sl->getPalette()->setDirtyFlag(false);
     else if (pl)
       pl->getPalette()->setDirtyFlag(false);
+    else if (emptyRasterPalette)
+      palette->setDirtyFlag(false);
 
-    /*- Undoをリセット。 TODO:この挙動、Preferencesでオプション化 -*/
-    TUndoManager::manager()->reset();
+    if (Preferences::instance()->getBoolValue(resetUndoOnSavingLevel))
+      TUndoManager::manager()->reset();
 
     TApp::instance()
         ->getPaletteController()
@@ -2925,6 +3554,53 @@ public:
         ->notifyPaletteDirtyFlagChanged();
   }
 } overwritePaletteCommandHandler;
+
+//=============================================================================
+// Save the shared raster palette as the global default
+//-----------------------------------------------------------------------------
+class SaveAsDefaultRasterPaletteCommandHandler final : public MenuItemHandler {
+public:
+  SaveAsDefaultRasterPaletteCommandHandler()
+      : MenuItemHandler(MI_SaveAsDefaultRasterPalette) {}
+
+  void execute() override {
+    TApp *app = TApp::instance();
+    TPaletteP palette(app->getCurrentPalette()->getPalette());
+    FullColorPalette *fullColorPalette = FullColorPalette::instance();
+    TXshLevel *level                   = app->getCurrentLevel()->getLevel();
+    if (!palette || palette->isCleanupPalette() ||
+        !fullColorPalette->isFullColorPalette(palette.getPointer()) ||
+        palette.getPointer() != app->getPaletteController()
+                                    ->getCurrentLevelPalette()
+                                    ->getPalette() ||
+        (level && level->getType() != OVL_XSHLEVEL)) {
+      DVGui::warning(QObject::tr("Select a raster drawing palette first."));
+      return;
+    }
+
+    const TFilePath path = fullColorPalette->getDefaultPalettePath();
+    QString question     = QObject::tr(
+            "Save the current raster drawing palette as the global default?\n\n"
+                "Projects with their own raster palette will keep using it.");
+    if (TSystem::doesExistFileOrLevel(path))
+      question +=
+          QObject::tr("\n\nThis will overwrite %1.").arg(path.getQString());
+    if (DVGui::MsgBox(question, QObject::tr("Save"), QObject::tr("Cancel"),
+                      0) != 1)
+      return;
+
+    try {
+      fullColorPalette->saveAsDefault(palette.getPointer());
+      StudioPalette::instance()->notifyTreeChange();
+    } catch (const TException &e) {
+      DVGui::warning(
+          QObject::tr("Could not save the default raster palette.\n%1")
+              .arg(QString::fromStdWString(e.getMessage())));
+    } catch (...) {
+      DVGui::warning(QObject::tr("Could not save the default raster palette."));
+    }
+  }
+} saveAsDefaultRasterPaletteCommandHandler;
 
 //=============================================================================
 // Save scene and levels

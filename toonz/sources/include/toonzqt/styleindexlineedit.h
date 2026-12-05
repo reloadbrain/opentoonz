@@ -25,6 +25,8 @@ class TPaletteHandle;
 namespace DVGui {
 
 class DVAPI StyleIndexLineEdit : public LineEdit {
+  Q_OBJECT
+
   TPaletteHandle *m_pltHandle;
 
 public:
@@ -37,6 +39,6 @@ public:
 protected:
   void paintEvent(QPaintEvent *pe) override;
 };
-}  // namspace
+}  // namespace
 
 #endif

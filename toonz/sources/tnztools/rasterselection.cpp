@@ -24,16 +24,172 @@
 #include "toonz/toonzscene.h"
 #include "toonz/tcamera.h"
 #include "toonz/trasterimageutils.h"
-#include "toonz/toonzimageutils.h"
+#include "toonz/tcolumnhandle.h"
+#include "toonz/tframehandle.h"
+#include "toonz/txsheethandle.h"
+#include "toonz/tstageobject.h"
+#include "toonzqt/gutil.h"
 
 #include <QApplication>
 #include <QClipboard>
+#include <QDataStream>
+#include <QFile>
+#include <QTemporaryDir>
 
 #include "timage_io.h"
 #include "tropcm.h"
+#include "tstream.h"
 
 //=============================================================================
 namespace {
+TStroke getStrokeByRect(TRectD r);
+
+const char *const DrawingClipboardFormat =
+    "application/x-opentoonz-raster-selection-v1";
+
+// Keep the palette in the payload, so a Toonz raster selection can be pasted
+// into another process without relying on pointers owned by the first one.
+QByteArray paletteBytes(const TPaletteP &palette) {
+  if (!palette) return QByteArray();
+  QTemporaryDir dir;
+  if (!dir.isValid()) return QByteArray();
+  QString name = dir.filePath("selection.tpl");
+  {
+    TOStream os(TFilePath(name.toStdWString()));
+    os << palette.getPointer();
+  }
+  QFile file(name);
+  return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+TPaletteP paletteFromBytes(const QByteArray &bytes) {
+  if (bytes.isEmpty()) return TPaletteP();
+  QTemporaryDir dir;
+  if (!dir.isValid()) return TPaletteP();
+  QString name = dir.filePath("selection.tpl");
+  QFile file(name);
+  if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
+    return TPaletteP();
+  file.close();
+  TPersist *persist = nullptr;
+  try {
+    TIStream is(TFilePath(name.toStdWString()));
+    is >> persist;
+  } catch (...) {
+    delete persist;
+    return TPaletteP();
+  }
+  TPalette *palette = dynamic_cast<TPalette *>(persist);
+  if (!palette) delete persist;
+  return TPaletteP(palette);
+}
+
+QImage clipboardImage(const TRasterP &raster, const TPaletteP &palette) {
+  if (!raster) return QImage();
+  TRaster32P rgba = raster;
+  if (!rgba) {
+    rgba = TRaster32P(raster->getSize());
+    if (TRasterCM32P cm = raster)
+      TRop::convert(rgba, cm, palette);
+    else
+      TRop::convert(rgba, raster);
+  }
+  // The QImage returned by rasterToQImage borrows the raster's storage.
+  return rasterToQImage(rgba).copy();
+}
+
+QByteArray encodeDrawing(const TRasterP &raster, const TPaletteP &palette,
+                         double dpiX, double dpiY, const TRectD &bounds,
+                         const TAffine &affine) {
+  if (!raster || raster->getLx() <= 0 || raster->getLy() <= 0)
+    return QByteArray();
+  const bool cm          = (TRasterCM32P)raster;
+  QByteArray paletteData = cm ? paletteBytes(palette) : QByteArray();
+  if (cm && paletteData.isEmpty()) return QByteArray();
+  QByteArray bytes;
+  QDataStream stream(&bytes, QIODevice::WriteOnly);
+  stream.setVersion(QDataStream::Qt_5_15);
+  stream << quint32(1) << cm << dpiX << dpiY << bounds.x0 << bounds.y0
+         << bounds.x1 << bounds.y1 << affine.a11 << affine.a12 << affine.a13
+         << affine.a21 << affine.a22 << affine.a23 << paletteData;
+  if (cm) {
+    TRasterCM32P ras = raster;
+    QByteArray pixels;
+    QDataStream pixelStream(&pixels, QIODevice::WriteOnly);
+    for (int y = 0; y < ras->getLy(); ++y)
+      for (int x = 0; x < ras->getLx(); ++x)
+        pixelStream << quint32(ras->pixels(y)[x].getValue());
+    stream << ras->getLx() << ras->getLy() << qCompress(pixels);
+  } else {
+    stream << clipboardImage(raster, palette);
+  }
+  return stream.status() == QDataStream::Ok ? bytes : QByteArray();
+}
+
+std::unique_ptr<RasterImageData> decodeDrawing(const QMimeData *mime) {
+  if (!mime || !mime->hasFormat(DrawingClipboardFormat)) return nullptr;
+  QByteArray bytes = mime->data(DrawingClipboardFormat);
+  if (bytes.isEmpty() || bytes.size() > 256 * 1024 * 1024) return nullptr;
+  QDataStream stream(&bytes, QIODevice::ReadOnly);
+  stream.setVersion(QDataStream::Qt_5_15);
+  quint32 version;
+  bool cm;
+  double dpiX, dpiY, x0, y0, x1, y1, a11, a12, a13, a21, a22, a23;
+  QByteArray paletteData;
+  stream >> version >> cm >> dpiX >> dpiY >> x0 >> y0 >> x1 >> y1 >> a11 >>
+      a12 >> a13 >> a21 >> a22 >> a23 >> paletteData;
+  if (stream.status() != QDataStream::Ok || version != 1) return nullptr;
+  TPaletteP palette =
+      cm ? paletteFromBytes(paletteData) : TPaletteP(new TPalette);
+  if (!palette) return nullptr;
+  TRasterP raster;
+  if (cm) {
+    int width, height;
+    QByteArray compressed;
+    stream >> width >> height >> compressed;
+    if (stream.status() != QDataStream::Ok || width <= 0 || height <= 0 ||
+        width > 16384 || height > 16384 ||
+        qint64(width) * height * 4 > 256 * 1024 * 1024)
+      return nullptr;
+    if (compressed.size() < 4) return nullptr;
+    const auto *header =
+        reinterpret_cast<const unsigned char *>(compressed.constData());
+    const quint32 expandedSize = (quint32(header[0]) << 24) |
+                                 (quint32(header[1]) << 16) |
+                                 (quint32(header[2]) << 8) | header[3];
+    if (expandedSize != qint64(width) * height * 4) return nullptr;
+    QByteArray pixels = qUncompress(compressed);
+    if (pixels.size() != qint64(width) * height * 4) return nullptr;
+    QDataStream pixelStream(&pixels, QIODevice::ReadOnly);
+    TRasterCM32P cmRaster(width, height);
+    for (int y = 0; y < height; ++y)
+      for (int x = 0; x < width; ++x) {
+        quint32 value;
+        pixelStream >> value;
+        cmRaster->pixels(y)[x] = TPixelCM32(value);
+      }
+    raster = cmRaster;
+  } else {
+    QImage image;
+    stream >> image;
+    if (image.isNull() || image.width() > 16384 || image.height() > 16384 ||
+        qint64(image.width()) * image.height() * 4 > 256 * 1024 * 1024)
+      return nullptr;
+    raster = rasterFromQImage(image.convertToFormat(QImage::Format_ARGB32));
+  }
+  if (stream.status() != QDataStream::Ok || !raster) return nullptr;
+  TRectD bounds(x0, y0, x1, y1);
+  if (bounds.isEmpty()) return nullptr;
+  std::vector<TStroke> strokes(1, getStrokeByRect(bounds));
+  std::vector<TRectD> rects;
+  TAffine affine(a11, a12, a13, a21, a22, a23);
+  std::unique_ptr<RasterImageData> result(
+      cm ? static_cast<RasterImageData *>(new ToonzImageData)
+         : static_cast<RasterImageData *>(new FullColorImageData));
+  result->setData(raster, palette, dpiX, dpiY, raster->getSize(), rects,
+                  strokes, strokes, affine);
+  return result;
+}
 //-----------------------------------------------------------------------------
 
 TRasterP getRaster(const TImageP image) {
@@ -379,12 +535,16 @@ int UndoDeleteSelection::m_id = 0;
 // UndoPasteSelection
 //-----------------------------------------------------------------------------
 
-class UndoPasteSelection final : public TUndo {
+class UndoPasteSelection final : public ToolUtils::TToolUndo {
   RasterSelection *m_currentSelection, m_newSelection;
 
 public:
-  UndoPasteSelection(RasterSelection *currentSelection)
-      : TUndo()
+  UndoPasteSelection(RasterSelection *currentSelection, TXshSimpleLevel *sl,
+                     const TPaletteP &oldPalette)
+      : TToolUndo(sl, currentSelection->getFrameId(),
+                  currentSelection->wasFrameCreated(),
+                  currentSelection->wasLevelCreated(), oldPalette,
+                  currentSelection->wasLevelRenumbered())
       , m_currentSelection(currentSelection)
       , m_newSelection(*currentSelection) {}
 
@@ -394,9 +554,17 @@ public:
     m_currentSelection->setFloatingSeletion(TRasterP());
     m_currentSelection->selectNone();
     m_currentSelection->notify();
+    removeLevelAndFrameIfNeeded();
+    if (m_createdFrame)
+      TTool::getApplication()->getCurrentXsheet()->notifyXsheetChanged();
+    notifyImageChanged();
   }
 
   void redo() const override {
+    insertLevelAndFrameIfNeeded();
+    if (m_createdFrame)
+      TTool::getApplication()->getCurrentXsheet()->notifyXsheetChanged();
+    notifyImageChanged();
     *m_currentSelection = m_newSelection;
     m_currentSelection->notify();
   }
@@ -410,7 +578,7 @@ public:
 // UndoPasteFloatingSelection
 //-----------------------------------------------------------------------------
 
-class UndoPasteFloatingSelection final : public TUndo {
+class UndoPasteFloatingSelection final : public ToolUtils::TToolUndo {
   static int m_id;
 
   TXshCell m_imageCell;  //!< Level/frame pair to the pasted-to image
@@ -429,8 +597,12 @@ class UndoPasteFloatingSelection final : public TUndo {
 
 public:
   UndoPasteFloatingSelection(RasterSelection *currentSelection,
-                             TPalette *oldPalette, bool noAntialiasing)
-      : TUndo()
+                             TXshSimpleLevel *sl, TPalette *oldPalette,
+                             bool noAntialiasing)
+      : TToolUndo(sl, currentSelection->getFrameId(),
+                  currentSelection->wasFrameCreated(),
+                  currentSelection->wasLevelCreated(), oldPalette,
+                  currentSelection->wasLevelRenumbered())
       , m_imageCell(currentSelection->getCurrentImageCell())
       , m_oldPalette(oldPalette ? oldPalette->clone() : 0)
       , m_strokes(currentSelection->getOriginalStrokes())
@@ -533,6 +705,10 @@ public:
     app->getPaletteController()
         ->getCurrentLevelPalette()
         ->notifyPaletteChanged();
+
+    removeLevelAndFrameIfNeeded();
+    if (m_createdFrame) app->getCurrentXsheet()->notifyXsheetChanged();
+
     if (!m_tool) return;
     m_tool->notifyImageChanged(m_frameId);
     m_tool->invalidate();
@@ -543,6 +719,11 @@ public:
     TImageP floatingImage =
         TImageCache::instance()->get(m_floatingImageId, false);
     if (!floatingImage || !image) return;
+
+    TTool::Application *app = TTool::getApplication();
+    insertLevelAndFrameIfNeeded();
+    if (m_createdFrame) app->getCurrentXsheet()->notifyXsheetChanged();
+
     TRasterP floatingRas = getRaster(floatingImage);
 
     TXshSimpleLevelP sl(m_imageCell.getSimpleLevel());
@@ -557,7 +738,6 @@ public:
     ToolUtils::updateSaveBox(sl, fid);
 
     if (m_newPalette) image->getPalette()->assign(m_newPalette->clone());
-    TTool::Application *app = TTool::getApplication();
     app->getPaletteController()
         ->getCurrentLevelPalette()
         ->notifyPaletteChanged();
@@ -793,6 +973,19 @@ TStroke getIntersectedStroke(TStroke &stroke, TRectD bbox) {
       TThickPoint p  = getIntersectionPoint(bbox, stroke.getChunk(chunkIndex),
                                            currentSegmentIndex,
                                            chunkIndex == precChunkIndex);
+
+      // exactly match the position with the edge of bbox
+      // or the pasted raster may offset by 1pixel due to truncation in
+      // ToonzImageUtils::convertWorldToRaster()
+      if (areAlmostEqual(p.x, bbox.getP00().x, 1e-6))
+        p.x = bbox.getP00().x;
+      else if (areAlmostEqual(p.x, bbox.getP11().x, 1e-6))
+        p.x = bbox.getP11().x;
+      if (areAlmostEqual(p.y, bbox.getP00().y, 1e-6))
+        p.y = bbox.getP00().y;
+      else if (areAlmostEqual(p.y, bbox.getP11().y, 1e-6))
+        p.y = bbox.getP11().y;
+
       precChunkIndex = chunkIndex;
       addPointToVector(p, outPoints, (int)outPoints.size() % 2 == 1);
       if (!isPrecPointInternal && points.size() > 0 && outPoints.size() > 0) {
@@ -863,7 +1056,10 @@ RasterSelection::RasterSelection()
     , m_fid()
     , m_transformationCount(0)
     , m_isPastedSelection(false)
-    , m_noAntialiasing(false) {
+    , m_noAntialiasing(false)
+    , m_createdFrame(false)
+    , m_createdLevel(false)
+    , m_renumberedLevel(false) {
   m_strokes.clear();
   m_originalStrokes.clear();
 }
@@ -883,6 +1079,9 @@ RasterSelection::RasterSelection(const RasterSelection &src)
     , m_transformationCount(src.m_transformationCount)
     , m_isPastedSelection(src.m_isPastedSelection)
     , m_noAntialiasing(src.m_noAntialiasing)
+    , m_createdFrame(src.m_createdFrame)
+    , m_createdLevel(src.m_createdLevel)
+    , m_renumberedLevel(src.m_renumberedLevel)
 
 {
   setView(src.getView());
@@ -915,7 +1114,7 @@ void RasterSelection::notify() {
 
 //! Empty the selection.
 //! If the selection is floating, the floating image is pasted using the current
-//! tranformation.
+//! transformation.
 void RasterSelection::selectNone() {
   if (isFloating()) {
     pasteFloatingSelection();
@@ -932,6 +1131,9 @@ void RasterSelection::selectNone() {
   m_transformationCount       = 0;
   m_isPastedSelection         = false;
   m_oldPalette                = 0;
+  m_createdFrame              = false;
+  m_createdLevel              = false;
+  m_renumberedLevel           = false;
   notify();
 }
 
@@ -1004,6 +1206,9 @@ void RasterSelection::transform(const TAffine &affine) {
 void RasterSelection::makeFloating() {
   if (isEmpty()) return;
   if (!m_currentImage) return;
+
+  if (!isEditable()) return;
+
   m_floatingSelection         = getImageFromSelection(m_currentImage, *this);
   m_originalfloatingSelection = m_floatingSelection->clone();
   deleteSelectionWithoutUndo(m_currentImage, m_strokes);
@@ -1027,7 +1232,8 @@ void RasterSelection::pasteFloatingSelection() {
 
   if (m_transformationCount > 0 || m_isPastedSelection)
     TUndoManager::manager()->add(new UndoPasteFloatingSelection(
-        this, m_oldPalette.getPointer(), m_noAntialiasing));
+        this, m_currentImageCell.getSimpleLevel(), m_oldPalette.getPointer(),
+        m_noAntialiasing));
   else if (m_transformationCount == 0)
     TUndoManager::manager()->popUndo(-1, true);
 
@@ -1051,6 +1257,12 @@ void RasterSelection::deleteSelection() {
   if (!m_currentImage) return;
   TTool::Application *app = TTool::getApplication();
   TXshSimpleLevel *level  = app->getCurrentLevel()->getSimpleLevel();
+  if (!isEditable()) {
+    DVGui::error(
+        QObject::tr("The selection cannot be deleted. It is not editable."));
+    return;
+  }
+
   // we have to remove all undo transformation and the undo for the makeFloating
   // operation!
   if (isFloating()) {
@@ -1089,18 +1301,33 @@ void RasterSelection::copySelection() {
 
   double dpix, dpiy;
   std::vector<TRectD> rect;
+  TRectD bounds;
+  for (const TStroke &stroke : m_strokes) bounds += stroke.getBBox();
+  if (bounds.isEmpty())
+    bounds = TRectD(-ras->getLx() / 2.0, -ras->getLy() / 2.0,
+                    ras->getLx() / 2.0, ras->getLy() / 2.0);
   if (TToonzImageP ti = (TToonzImageP)(m_currentImage)) {
-    ToonzImageData *data = new ToonzImageData();
+    std::unique_ptr<ToonzImageData> data(new ToonzImageData());
     ti->getDpi(dpix, dpiy);
     data->setData(ras, ti->getPalette(), dpix, dpiy, ti->getSize(), rect,
                   m_strokes, m_originalStrokes, m_affine);
-    QApplication::clipboard()->setMimeData(cloneData(data));
+    data->setImageData(clipboardImage(ras, ti->getPalette()));
+    QByteArray payload =
+        encodeDrawing(ras, ti->getPalette(), dpix, dpiy, bounds, m_affine);
+    if (!payload.isEmpty())
+      data->QMimeData::setData(DrawingClipboardFormat, payload);
+    QApplication::clipboard()->setMimeData(data.release());
   } else if (TRasterImageP ri = (TRasterImageP)(m_currentImage)) {
-    FullColorImageData *data = new FullColorImageData();
+    std::unique_ptr<FullColorImageData> data(new FullColorImageData());
     ri->getDpi(dpix, dpiy);
     data->setData(ras, ri->getPalette(), dpix, dpiy, ri->getRaster()->getSize(),
                   rect, m_strokes, m_originalStrokes, m_affine);
-    QApplication::clipboard()->setMimeData(cloneData(data));
+    data->setImageData(clipboardImage(ras, ri->getPalette()));
+    QByteArray payload =
+        encodeDrawing(ras, ri->getPalette(), dpix, dpiy, bounds, m_affine);
+    if (!payload.isEmpty())
+      data->QMimeData::setData(DrawingClipboardFormat, payload);
+    QApplication::clipboard()->setMimeData(data.release());
   }
 }
 
@@ -1113,7 +1340,7 @@ void RasterSelection::cutSelection() {
 
 //-----------------------------------------------------------------------------
 
-void RasterSelection::pasteSelection(const RasterImageData *riData) {
+bool RasterSelection::pasteSelection(const RasterImageData *riData) {
   std::vector<TRectD> rect;
   double currentDpiX, currentDpiY;
   double dpiX, dpiY;
@@ -1127,18 +1354,18 @@ void RasterSelection::pasteSelection(const RasterImageData *riData) {
     if (fullColorData) {
       DVGui::error(QObject::tr(
           "The copied selection cannot be pasted in the current drawing."));
-      return;
+      return false;
     }
     riData->getData(cmRas, dpiX, dpiY, rect, m_strokes, m_originalStrokes,
                     m_affine, m_currentImage->getPalette());
-    if (!cmRas) return;
+    if (!cmRas) return false;
     m_floatingSelection = cmRas;
   } else if (TRasterImageP ri = (TRasterImageP)m_currentImage) {
     ri->getDpi(currentDpiX, currentDpiY);
     TRasterP ras;
     riData->getData(ras, dpiX, dpiY, rect, m_strokes, m_originalStrokes,
                     m_affine, ri->getPalette());
-    if (!ras) return;
+    if (!ras) return false;
     if (TRasterCM32P rasCM = ras) {
       TDimension dim = rasCM->getSize();
       TRaster32P app = TRaster32P(dim.lx, dim.ly);
@@ -1151,8 +1378,9 @@ void RasterSelection::pasteSelection(const RasterImageData *riData) {
     m_originalfloatingSelection = m_floatingSelection->clone();
   TScale sc;
   if (dpiX != 0 && dpiY != 0 && currentDpiX != 0 && currentDpiY != 0)
-    sc     = TScale(currentDpiX / dpiX, currentDpiY / dpiY);
+    sc = TScale(currentDpiX / dpiX, currentDpiY / dpiY);
   m_affine = m_affine * sc;
+  return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -1160,20 +1388,62 @@ void RasterSelection::pasteSelection(const RasterImageData *riData) {
 void RasterSelection::pasteSelection() {
   TTool::Application *app = TTool::getApplication();
   TTool *tool             = app->getCurrentTool()->getTool();
-  TImageP image           = tool->getImage(true);
-  m_currentImage          = image;
-  m_fid                   = tool->getCurrentFid();
+  TImageP image           = tool->touchImage();
+
+  if (!image) return;
+
+  if (!isEditable()) {
+    DVGui::error(
+        QObject::tr("The selection cannot be pasted. It is not editable."));
+    return;
+  }
+
+  TXshLevel *xl       = app->getCurrentLevel()->getLevel();
+  TXshSimpleLevel *sl = xl ? xl->getSimpleLevel() : nullptr;
+  int levelType       = sl ? sl->getType() : NO_XSHLEVEL;
+
+  m_currentImage = image;
+  m_fid          = tool->getCurrentFid();
 
   QClipboard *clipboard = QApplication::clipboard();
   const RasterImageData *riData =
       dynamic_cast<const RasterImageData *>(clipboard->mimeData());
   const StrokesData *stData =
       dynamic_cast<const StrokesData *>(clipboard->mimeData());
-  if (!riData && !stData) return;
+  std::unique_ptr<StrokesData> transferredStrokes;
+  if (!stData && !riData) {
+    transferredStrokes.reset(StrokesData::fromClipboard(clipboard->mimeData()));
+    stData = transferredStrokes.get();
+  }
+  std::unique_ptr<RasterImageData> transferredData;
+  if (!riData && !stData) {
+    transferredData = decodeDrawing(clipboard->mimeData());
+    riData          = transferredData.get();
+  }
+  QImage clipImage = clipboard->image();
+  if (!riData && !stData && clipImage.height() == 0) return;
   if (isFloating()) pasteFloatingSelection();
   selectNone();
   m_isPastedSelection = true;
-  m_oldPalette        = m_currentImage->getPalette()->clone();
+  m_createdFrame      = tool->m_isFrameCreated;
+  m_createdLevel      = tool->m_isLevelCreated;
+  m_renumberedLevel   = tool->m_isLevelRenumbererd;
+
+  if (!m_currentImageCell.getSimpleLevel()) {
+    const TXshCell &imageCell = TTool::getImageCell();
+
+    TImageP image =
+        imageCell.getImage(false, 1);  // => See the onImageChanged() warning !
+
+    TToonzImageP ti  = (TToonzImageP)image;
+    TRasterImageP ri = (TRasterImageP)image;
+    if (!ti && !ri) return;
+
+    makeCurrent();
+    setCurrentImage(image, imageCell);
+  }
+  if (m_currentImage->getPalette())
+    m_oldPalette = m_currentImage->getPalette()->clone();
   if (stData) {
     if (TToonzImageP ti = m_currentImage)
       riData = stData->toToonzImageData(ti);
@@ -1193,17 +1463,96 @@ void RasterSelection::pasteSelection() {
     }
   }
 
+  if (!riData && clipImage.height() > 0 &&
+      (levelType == OVL_XSHLEVEL ||
+       m_currentImage->getType() == OVL_XSHLEVEL)) {
+    // An image was pasted from outside OpenToonz
+
+    // Set up variables
+    std::vector<TRectD> rects;
+    const std::vector<TStroke> strokes;
+    const std::vector<TStroke> originalStrokes;
+    TRasterImageP ri = m_currentImage;
+    TAffine aff;
+    TRasterP ras = rasterFromQImage(clipImage);
+    // center the image in the viewer
+    rects.push_back(TRectD(0.0 - clipImage.width() / 2,
+                           0.0 - clipImage.height() / 2, clipImage.width() / 2,
+                           clipImage.height() / 2));
+
+    TRectD r =
+        TRectD(0.0 - (clipImage.width() / 2), 0.0 - (clipImage.height() / 2),
+               clipImage.width() / 2, clipImage.height() / 2);
+    TRect box = getRaster(m_currentImage)->getBounds();
+    r *= convertRasterToWorld(box, m_currentImage);
+    if (!r.isEmpty()) {
+      TStroke stroke = getStrokeByRect(r);
+      if ((int)stroke.getControlPointCount() == 0) return;
+      m_strokes.push_back(stroke);
+      m_originalStrokes.push_back(stroke);
+    }
+    // pack up the data to send to the next pasteSelection
+    std::unique_ptr<FullColorImageData> qimageData(new FullColorImageData());
+
+    qimageData->setData(ras, ri->getPalette(), 120.0, 120.0,
+                        ri->getRaster()->getSize(), rects, m_strokes,
+                        m_originalStrokes, aff);
+    setSelectionBbox(TRectD(0.0 - clipImage.width() / 2,
+                            0.0 - clipImage.height() / 2, clipImage.width() / 2,
+                            clipImage.height() / 2));
+
+    riData          = qimageData.get();
+    transferredData = std::move(qimageData);
+  }
+
   if (!riData) return;
-  pasteSelection(riData);
+  if (!pasteSelection(riData)) return;
 
   app->getPaletteController()->getCurrentLevelPalette()->notifyPaletteChanged();
   notify();
-  TUndoManager::manager()->add(new UndoPasteSelection(this));
+  if (m_createdFrame) tool->notifyImageChanged(m_fid);
+  TUndoManager::manager()->add(new UndoPasteSelection(this, sl, m_oldPalette));
 }
 
 //-----------------------------------------------------------------------------
 
 bool RasterSelection::isTransformed() { return !m_affine.isIdentity(); }
+
+//-----------------------------------------------------------------------------
+
+bool RasterSelection::isEditable() {
+  TTool::Application *app = TTool::getApplication();
+  TXshSimpleLevel *level  = app->getCurrentLevel()->getSimpleLevel();
+
+  TFrameHandle *frame = app->getCurrentFrame();
+  bool filmstrip      = frame->isEditingLevel();
+
+  if (level) {
+    if (level->isReadOnly()) return false;
+
+    TFrameId frameId = app->getCurrentTool()->getTool()->getCurrentFid();
+    if (level->isFrameReadOnly(frameId)) return false;
+  }
+
+  if (!filmstrip) {
+    int colIndex = app->getCurrentTool()->getTool()->getColumnIndex();
+    int rowIndex = frame->getFrame();
+    if (app->getCurrentTool()->getTool()->isColumnLocked(colIndex))
+      return false;
+
+    TXsheet *xsh      = app->getCurrentXsheet()->getXsheet();
+    TStageObject *obj = xsh->getStageObject(TStageObjectId::ColumnId(colIndex));
+    // Test for Mesh-deformed levels
+    const TStageObjectId &parentId = obj->getParent();
+    if (parentId.isColumn() && obj->getParentHandle()[0] != 'H') {
+      TXshSimpleLevel *parentSl =
+          xsh->getCell(rowIndex, parentId.getIndex()).getSimpleLevel();
+      if (parentSl && parentSl->getType() == MESH_XSHLEVEL) return false;
+    }
+  }
+
+  return true;
+}
 
 //-----------------------------------------------------------------------------
 
@@ -1218,7 +1567,7 @@ TRectD RasterSelection::getStrokesBound(std::vector<TStroke> strokes) const {
 
 TRectD RasterSelection::getSelectionBound() const {
   if (m_strokes.size() == 0) return TRectD();
-  TRectD selectionBox            = getStrokesBound(m_strokes);
+  TRectD selectionBox = getStrokesBound(m_strokes);
   if (isFloating()) selectionBox = m_affine * selectionBox;
   return selectionBox;
 }
@@ -1233,7 +1582,7 @@ TRectD RasterSelection::getOriginalSelectionBound() const {
 //-----------------------------------------------------------------------------
 
 TRectD RasterSelection::getSelectionBbox() const {
-  TRectD rect            = m_selectionBbox;
+  TRectD rect = m_selectionBbox;
   if (isFloating()) rect = m_affine * m_selectionBbox;
   return rect;
 }

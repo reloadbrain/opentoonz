@@ -14,6 +14,7 @@
 #include "toonz/tpalettehandle.h"
 #include "toonz/txshlevelhandle.h"
 #include "toonz/txshlevel.h"
+#include "toonz/stylemanager.h"
 
 // TnzQt includes
 #include "toonzqt/checkbox.h"
@@ -22,6 +23,7 @@
 #include "toonzqt/colorfield.h"
 #include "toonzqt/tabbar.h"
 #include "toonzqt/glwidget_for_highdpi.h"
+#include "toonzqt/hexcolornames.h"
 
 // Qt includes
 #include <QWidget>
@@ -152,6 +154,9 @@ class DVAPI HexagonalColorWheel final : public GLWidgetForHighDpi {
   QOpenGLFramebufferObject *m_fbo = NULL;
   LutCalibrator *m_lutCalibrator  = NULL;
 
+  bool m_firstInitialized      = true;
+  bool m_cuedCalibrationUpdate = false;
+
 private:
   void drawCurrentColorMark();
   void clickLeftWheel(const QPoint &pos);
@@ -166,6 +171,9 @@ public:
   void setBGColor(const QColor &color) { m_bgColor = color; }
   QColor getBGColor() const { return m_bgColor; }
 
+  void updateColorCalibration();
+  void cueCalibrationUpdate() { m_cuedCalibrationUpdate = true; }
+
 protected:
   void initializeGL() override;
   void resizeGL(int width, int height) override;
@@ -176,6 +184,7 @@ protected:
   void mouseMoveEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
 
+  void showEvent(QShowEvent *) override;
 signals:
   void colorChanged(const ColorModel &color, bool isDragging);
 
@@ -231,14 +240,15 @@ signals:
 //=============================================================================
 /*! \brief The ColorSlider is used to set a color channel.
 
-                Inherits \b QSlider.
+                Inherits \b QAbstractSlider.
 
                 This object show a bar which colors differ from minimum to
    maximum channel color
                 value.
 */
-class DVAPI ColorSlider final : public QSlider {
+class DVAPI ColorSlider final : public QAbstractSlider {
   Q_OBJECT
+
 public:
   ColorSlider(Qt::Orientation orientation, QWidget *parent = 0);
 
@@ -252,6 +262,9 @@ protected:
   void paintEvent(QPaintEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
+  void mouseMoveEvent(QMouseEvent *event) override;
+
+  void chandleMouse(int x, int y);
 
   //	QIcon getFirstArrowIcon();
   //	QIcon getLastArrowIcon();
@@ -261,6 +274,11 @@ protected:
 private:
   ColorChannel m_channel;
   ColorModel m_color;
+  static int s_chandle_size;
+  static int s_chandle_tall;
+
+public:
+  static int s_slider_appearance;
 };
 
 //=============================================================================
@@ -332,8 +350,8 @@ signals:
 };
 
 //=============================================================================
-/*! \brief The ChannelLineEdit is a cutomized version of IntLineEdit for channel
-   value.
+/*! \brief The ChannelLineEdit is a cutomized version of IntLineEdit for
+   channel value.
     It calls selectAll() at the moment of the first click.
 */
 class ChannelLineEdit final : public DVGui::IntLineEdit {
@@ -427,6 +445,8 @@ signals:
 protected:
   void paintEvent(QPaintEvent *) override;
   void mousePressEvent(QMouseEvent *) override;
+
+  QSize sizeHint() const override;
 };
 
 //=============================================================================
@@ -475,6 +495,8 @@ public:
   QByteArray getSplitterState();
   void setSplitterState(QByteArray state);
 
+  void updateColorCalibration();
+
 protected:
   void resizeEvent(QResizeEvent *) override;
 
@@ -508,16 +530,76 @@ protected:
   int m_chipPerRow;
   static TFilePath m_rootPath;
 
-public:
-  StyleChooserPage(QWidget *parent = 0);
+  volatile bool m_pinsToTopDirty;
+  BaseStyleManager *m_manager;
+  StyleEditor *m_styleEditor;
+  QAction *m_pinToTopAct;
+  QAction *m_setPinsToTopAct;
+  QAction *m_clrPinsToTopAct;
 
+  enum ChipType {
+    COMMONCHIP = 0,  // Common chip
+    PINNEDCHIP = 1,  // Pin-to-top chip
+    SOLIDCHIP  = 2   // Solid/Nobrush chip
+  };
+
+  QColor m_commonChipBoxColor;
+  QColor m_pinnedChipBoxColor;
+  QColor m_solidChipBoxColor;
+  QColor m_selectedChipBoxColor;
+  QColor m_selectedChipBox2Color;
+
+  Q_PROPERTY(QColor CommonChipBoxColor READ getCommonChipBoxColor WRITE
+                 setCommonChipBoxColor)
+  Q_PROPERTY(QColor PinnedChipBoxColor READ getPinnedChipBoxColor WRITE
+                 setPinnedChipBoxColor)
+  Q_PROPERTY(QColor SolidChipBoxColor READ getSolidChipBoxColor WRITE
+                 setSolidChipBoxColor)
+  Q_PROPERTY(QColor SelectedChipBoxColor READ getSelectedChipBoxColor WRITE
+                 setSelectedChipBoxColor)
+  Q_PROPERTY(QColor SelectedChipBox2Color READ getSelectedChipBox2Color WRITE
+                 setSelectedChipBox2Color)
+
+  QColor getCommonChipBoxColor() const { return m_commonChipBoxColor; }
+  QColor getPinnedChipBoxColor() const { return m_pinnedChipBoxColor; }
+  QColor getSolidChipBoxColor() const { return m_solidChipBoxColor; }
+  QColor getSelectedChipBoxColor() const { return m_selectedChipBoxColor; }
+  QColor getSelectedChipBox2Color() const { return m_selectedChipBox2Color; }
+
+  void setSolidChipBoxColor(const QColor &color) {
+    m_solidChipBoxColor = color;
+  }
+  void setPinnedChipBoxColor(const QColor &color) {
+    m_pinnedChipBoxColor = color;
+  }
+  void setCommonChipBoxColor(const QColor &color) {
+    m_commonChipBoxColor = color;
+  }
+  void setSelectedChipBoxColor(const QColor &color) {
+    m_selectedChipBoxColor = color;
+  }
+  void setSelectedChipBox2Color(const QColor &color) {
+    m_selectedChipBox2Color = color;
+  }
+
+public:
+  StyleChooserPage(StyleEditor *styleEditor, QWidget *parent = 0);
+
+  void setChipSize(QSize chipSize);
   QSize getChipSize() const { return m_chipSize; }
+
+  void applyFilter();
+  void applyFilter(const QString text);
 
   virtual bool loadIfNeeded()      = 0;
   virtual int getChipCount() const = 0;
 
-  virtual void drawChip(QPainter &p, QRect rect, int index) = 0;
+  virtual int drawChip(QPainter &p, QRect rect, int index) = 0;
   virtual void onSelect(int index) {}
+
+  virtual bool isSameStyle(const TColorStyleP style, int index) = 0;
+
+  virtual QString getChipDescription(int index) = 0;
 
   //! \see StyleEditor::setRootPath()
   // TOGLIERE
@@ -525,7 +607,7 @@ public:
   static TFilePath getRootPath() { return m_rootPath; }
 
 protected:
-  int m_currentIndex;
+  // int m_currentIndex;
 
   int posToIndex(const QPoint &pos) const;
 
@@ -533,12 +615,188 @@ protected:
   void resizeEvent(QResizeEvent *) override { computeSize(); }
 
   void mousePressEvent(QMouseEvent *event) override;
-  void mouseMoveEvent(QMouseEvent *event) override {}
+  void mouseMoveEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
-protected slots:
+  void contextMenuEvent(QContextMenuEvent *event) override;
+
+  bool event(QEvent *e) override;
+
+public slots:
+  void patternAdded();
   void computeSize();
+  void togglePinToTop();
+  void doSetPinsToTop();
+  void doClrPinsToTop();
+  void doPinsToTopChange();
+
 signals:
   void styleSelected(const TColorStyle &style);
+};
+
+//*****************************************************************************
+//    CustomStyleChooser  definition
+//*****************************************************************************
+
+class CustomStyleChooserPage final : public StyleChooserPage {
+public:
+  CustomStyleChooserPage(StyleEditor *styleEditor, QWidget *parent = 0);
+
+  void showEvent(QShowEvent *) override {
+    connect(m_manager, SIGNAL(patternAdded()), this, SLOT(patternAdded()));
+    m_manager->loadItems();
+  }
+  void hideEvent(QHideEvent *) override {
+    disconnect(m_manager, SIGNAL(patternAdded()), this, SLOT(patternAdded()));
+  }
+  bool loadIfNeeded() override { return false; }  // serve?
+  /*
+if(!m_loaded) {loadItems(); m_loaded=true;return true;}
+else return false;
+}
+  */
+
+  int getChipCount() const override { return m_manager->countData(); }
+
+  int drawChip(QPainter &p, QRect rect, int index) override;
+  void onSelect(int index) override;
+  bool isSameStyle(const TColorStyleP style, int index) override;
+
+  QString getChipDescription(int index) override;
+};
+
+//*****************************************************************************
+//    VectorBrushStyleChooser  definition
+//*****************************************************************************
+
+class VectorBrushStyleChooserPage final : public StyleChooserPage {
+public:
+  VectorBrushStyleChooserPage(StyleEditor *styleEditor, QWidget *parent = 0)
+      : StyleChooserPage(styleEditor, parent) {
+    m_chipSize = QSize(60, 25);
+    static CustomStyleManager theManager(
+        "InvalidStyle", "VectorBrushStyle:", TFilePath("vector brushes"),
+        "*.pli", m_chipSize);
+    m_manager = &theManager;
+  }
+
+  void showEvent(QShowEvent *) override {
+    bool ret =
+        connect(m_manager, SIGNAL(patternAdded()), this, SLOT(patternAdded()));
+    if (!ret) throw "!";
+    m_manager->loadItems();
+  }
+  void hideEvent(QHideEvent *) override {
+    disconnect(m_manager, SIGNAL(patternAdded()), this, SLOT(patternAdded()));
+  }
+  bool loadIfNeeded() override { return false; }
+
+  int getChipCount() const override { return m_manager->countData() + 1; }
+
+  int drawChip(QPainter &p, QRect rect, int index) override;
+  void onSelect(int index) override;
+  bool isSameStyle(const TColorStyleP style, int index) override;
+
+  QString getChipDescription(int index) override;
+};
+
+//*****************************************************************************
+//    TextureStyleChooser  definition
+//*****************************************************************************
+
+class TextureStyleChooserPage final : public StyleChooserPage {
+public:
+  TextureStyleChooserPage(StyleEditor *styleEditor, QWidget *parent = 0)
+      : StyleChooserPage(styleEditor, parent) {
+    m_chipSize = QSize(25, 25);
+    static TextureStyleManager theManager(TFilePath("textures"), m_chipSize);
+    m_manager = &theManager;
+  }
+
+  bool loadIfNeeded() override {
+    if (!m_manager->isLoaded()) {
+      m_manager->loadItems();
+      return true;
+    } else
+      return false;
+  }
+
+  int getChipCount() const override { return m_manager->countData() + 1; }
+
+  int drawChip(QPainter &p, QRect rect, int index) override;
+  void onSelect(int index) override;
+  bool isSameStyle(const TColorStyleP style, int index) override;
+
+  QString getChipDescription(int index) override;
+};
+
+//*****************************************************************************
+//    MyPaintBrushStyleChooserPage  definition
+//*****************************************************************************
+
+class MyPaintBrushStyleChooserPage final : public StyleChooserPage {
+  MyPaintBrushStyleManager *m_mypManager;
+
+public:
+  MyPaintBrushStyleChooserPage(StyleEditor *styleEditor, QWidget *parent = 0)
+      : StyleChooserPage(styleEditor, parent) {
+    m_chipSize = QSize(64, 64);
+    static MyPaintBrushStyleManager theManager(m_chipSize);
+    m_manager    = &theManager;
+    m_mypManager = &theManager;
+  }
+
+  bool loadIfNeeded() override {
+    if (!m_manager->isLoaded()) {
+      m_manager->loadItems();
+      return true;
+    } else
+      return false;
+  }
+
+  void reloadItems() {
+    m_manager->loadItems();
+    patternAdded();
+  }
+
+  TMyPaintBrushStyle &getBrush(int index) {
+    return m_mypManager->getBrush(index);
+  }
+  int getChipCount() const override { return m_manager->countData() + 1; }
+
+  int drawChip(QPainter &p, QRect rect, int index) override;
+  void onSelect(int index) override;
+  bool isSameStyle(const TColorStyleP style, int index) override;
+
+  QString getChipDescription(int index) override;
+};
+
+//*****************************************************************************
+//    SpecialStyleChooser  definition
+//*****************************************************************************
+
+class SpecialStyleChooserPage final : public StyleChooserPage {
+public:
+  SpecialStyleChooserPage(StyleEditor *styleEditor, QWidget *parent = 0,
+                          const TFilePath &rootDir = TFilePath())
+      : StyleChooserPage(styleEditor, parent) {
+    static SpecialStyleManager theManager(m_chipSize);
+    m_manager = &theManager;
+  }
+
+  bool loadIfNeeded() override {
+    if (!m_manager->isLoaded()) {
+      m_manager->loadItems();
+      return true;
+    } else
+      return false;
+  }
+  int getChipCount() const override { return m_manager->countData() + 1; }
+
+  int drawChip(QPainter &p, QRect rect, int index) override;
+  void onSelect(int index) override;
+  bool isSameStyle(const TColorStyleP style, int index) override;
+
+  QString getChipDescription(int index) override;
 };
 
 //=============================================================================
@@ -557,7 +815,8 @@ class SettingsPage final : public QScrollArea {
   QGridLayout *m_paramsLayout;
 
   QCheckBox *m_autoFillCheckBox;
-  QWidget *m_autopaintToggleBox;
+  QPushButton *m_revertMyPaintButton;
+  QPushButton *m_saveMyPaintButton;
 
   TColorStyleP m_editedStyle;  //!< A copy of the current style being edited by
                                //! the Style Editor.
@@ -580,12 +839,15 @@ signals:
 
   void paramStyleChanged(
       bool isDragging);  //!< Signals that the edited style has changed.
+  void myPaintBrushSaved();
 
 private slots:
 
   void onAutofillChanged();
   void onValueChanged(bool isDragging = false);
   void onValueReset();
+  void onMyPaintRevert();
+  void onMyPaintSaveAs();
 };
 
 //=============================================================================
@@ -604,6 +866,8 @@ class DVAPI StyleEditor final : public QWidget, public SaveLoadQSettings {
   PaletteController *m_paletteController;
   TPaletteHandle *m_paletteHandle;
   TPaletteHandle *m_cleanupPaletteHandle;
+  DVGui::HexLineEdit *m_hexLineEdit;
+  DVGui::HexColorNamesEditor *m_hexColorNamesEditor;
   QWidget *m_parent;
   TXshLevelHandle
       *m_levelHandle;  //!< for clearing the level cache when the color changed
@@ -615,7 +879,7 @@ class DVAPI StyleEditor final : public QWidget, public SaveLoadQSettings {
       *m_newColor;  //!< New style viewer (lower-right panel side).
   DVGui::StyleSample
       *m_oldColor;  //!< Old style viewer (lower-right panel side).
-  QPushButton *m_toggleOrientationButton;
+  QAction *m_toggleOrientationAction;
   QPushButton
       *m_autoButton;  //!< "Auto Apply" checkbox on the right panel side.
   QPushButton *m_applyButton;  //!< "Apply" button on the right panel side.
@@ -632,16 +896,35 @@ class DVAPI StyleEditor final : public QWidget, public SaveLoadQSettings {
 
   PlainColorPage *m_plainColorPage;
   StyleChooserPage *m_textureStylePage;
-  StyleEditorPage *m_specialStylePage;
+  StyleChooserPage *m_specialStylePage;
   StyleChooserPage *m_customStylePage;
   StyleChooserPage *m_vectorBrushesStylePage;
   StyleChooserPage *m_mypaintBrushesStylePage;
   SettingsPage *m_settingsPage;
-  QScrollArea *m_vectorArea;
+  QScrollArea *m_textureArea;
+  QScrollArea *m_vectorsArea;
+  QScrollArea *m_mypaintArea;
   QAction *m_wheelAction;
   QAction *m_hsvAction;
   QAction *m_alphaAction;
   QAction *m_rgbAction;
+  QAction *m_hexAction;
+  QAction *m_searchAction;
+  QActionGroup *m_sliderAppearanceAG;
+  QAction *m_hexEditorAction;
+
+  QFrame *m_textureSearchFrame;
+  QFrame *m_vectorsSearchFrame;
+  QFrame *m_mypaintSearchFrame;
+  QLineEdit *m_textureSearchText;
+  QLineEdit *m_vectorsSearchText;
+  QLineEdit *m_mypaintSearchText;
+  QPushButton *m_textureSearchClear;
+  QPushButton *m_vectorsSearchClear;
+  QPushButton *m_mypaintSearchClear;
+  QPushButton *m_specialButton     = nullptr;
+  QPushButton *m_customButton      = nullptr;
+  QPushButton *m_vectorBrushButton = nullptr;
 
   TColorStyleP
       m_oldStyle;  //!< A copy of current style \a before the last change.
@@ -653,6 +936,7 @@ class DVAPI StyleEditor final : public QWidget, public SaveLoadQSettings {
   bool m_enabledOnlyFirstTab;
   bool m_enabledFirstAndLastTab;
   bool m_colorPageIsVertical = true;
+  int m_currentPageIndex     = 0;
 
 public:
   StyleEditor(PaletteController *, QWidget *parent = 0);
@@ -667,6 +951,7 @@ public:
 
   TPalette *getPalette() { return m_paletteHandle->getPalette(); }
   int getStyleIndex() { return m_paletteHandle->getStyleIndex(); }
+  const TColorStyleP getEditedStyle() const { return m_editedStyle; }
 
   /*! rootPath generally is STUFFDIR/Library. Contains directories 'textures'
      and
@@ -681,6 +966,8 @@ public:
   // SaveLoadQSettings
   virtual void save(QSettings &settings) const override;
   virtual void load(QSettings &settings) override;
+
+  void updateColorCalibration();
 
 protected:
   /*! Return false if style is linked and style must be set to null.*/
@@ -706,6 +993,8 @@ protected:
   void enable(bool enabled, bool enabledOnlyFirstTab = false,
               bool enabledFirstAndLastTab = false);
 
+  void updateStylePages();
+
 protected:
   void showEvent(QShowEvent *) override;
   void hideEvent(QHideEvent *) override;
@@ -715,8 +1004,10 @@ protected slots:
   void onStyleSwitched();
   void onStyleChanged(bool isDragging);
   void onCleanupStyleChanged(bool isDragging);
-  void onOldStyleClicked(const TColorStyle &);
+  void onOldStyleClicked();
+  void onNewStyleClicked();
   void updateOrientationButton();
+  void checkPaletteLock();
   // called (e.g.) by PaletteController when an other StyleEditor change the
   // toggle
   void enableColorAutoApply(bool enabled);
@@ -738,15 +1029,38 @@ protected slots:
   void onColorParamChanged();
 
   void onParamStyleChanged(bool isDragging);
+  void onMyPaintBrushSaved();
+
+  void onHexChanged();
+  void onHexEditor();
+
+  void onSearchVisible(bool on);
 
   void onSpecialButtonToggled(bool on);
   void onCustomButtonToggled(bool on);
   void onVectorBrushButtonToggled(bool on);
 
+  void onSliderAppearanceSelected(QAction *);
+  void onPopupMenuAboutToShow();
+
+  void onTextureSearch(const QString &);
+  void onTextureClearSearch();
+
+  void onVectorsSearch(const QString &);
+  void onVectorsClearSearch();
+
+  void onMyPaintSearch(const QString &);
+  void onMyPaintClearSearch();
+
 private:
   QFrame *createBottomWidget();
+  QFrame *createTexturePage();
   QFrame *createVectorPage();
+  QFrame *createMyPaintPage();
   void updateTabBar();
+  int tabIndexForPage(int page) const;
+  void rememberPage(int page);
+  void applySavedPage();
 
   void copyEditedStyleToPalette(bool isDragging);
 };

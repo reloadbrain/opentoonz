@@ -1,6 +1,7 @@
 
 
 // System-core includes
+#include "trenderscale.h"
 #include "tsystem.h"  //Processors count
 #include "timagecache.h"
 #include "tw/stringtable.h"
@@ -41,7 +42,7 @@
 // Qt stuff
 #include <QMetaType>
 #include <QRegion>
-#include "toonzqt/gutil.h"  //For converions between TRects and QRects
+#include "toonzqt/gutil.h"  //For conversions between TRects and QRects
 
 // Preferences
 #include "toonz/preferences.h"
@@ -131,7 +132,7 @@ inline void adaptView(FlipBook *flipbook, TDimension cameraSize) {
   TRect imgRect(cameraSize);
   flipbook->getImageViewer()->adaptView(imgRect, imgRect);
 }
-};
+};  // namespace
 
 //=======================================================================================================
 
@@ -195,6 +196,7 @@ public:
 
   TRenderSettings m_renderSettings;
   TDimension m_cameraRes;
+  TPointD m_cameraDpi;
   TRectD m_renderArea;
   TPointD m_cameraPos;
   TPointD m_subcameraDisplacement;
@@ -379,9 +381,9 @@ PreviewFxInstance::~PreviewFxInstance() {
 
 //-----------------------------------------------------------------------------------------
 
-//! Clears the preview instance informations about passed frame, including any
+//! Clears the preview instance information about passed frame, including any
 //! cached image.
-//! Informations needed to preview again are NOT rebuilt.
+//! Information needed to preview again are NOT rebuilt.
 void PreviewFxInstance::reset(int frame) {
   TImageCache::instance()->remove(getCacheId(m_fx, frame));
   std::map<int, FrameInfo>::iterator it = m_frameInfos.find(frame);
@@ -396,8 +398,8 @@ void PreviewFxInstance::reset(int frame) {
 
 //-----------------------------------------------------------------------------------------
 
-//! Clears the preview instance informations, including cached images.
-//! Informations needed
+//! Clears the preview instance information, including cached images.
+//! Information needed
 //! to preview again are rebuilt.
 void PreviewFxInstance::reset() {
   int i;
@@ -450,14 +452,16 @@ void PreviewFxInstance::addFlipbook(FlipBook *&flipbook) {
       /*-- Viewer上でサブカメラが指定されている状態でFxPreviewをした場合 --*/
       if (subcameraRect.getLx() > 0 && subcameraRect.getLy() > 0) {
         /*-- サブカメラ枠のShrink --*/
-        if (m_renderSettings.m_shrinkX > 1 || m_renderSettings.m_shrinkY > 1) {
-          subcameraRect.x0 /= m_renderSettings.m_shrinkX;
-          subcameraRect.y0 /= m_renderSettings.m_shrinkY;
-          subcameraRect.x1 =
-              (subcameraRect.x1 + 1) / m_renderSettings.m_shrinkX - 1;
-          subcameraRect.y1 =
-              (subcameraRect.y1 + 1) / m_renderSettings.m_shrinkY - 1;
-        }
+        subcameraRect.x0 =
+            TRenderScale::pixels(subcameraRect.x0, m_renderSettings.m_shrinkX);
+        subcameraRect.y0 =
+            TRenderScale::pixels(subcameraRect.y0, m_renderSettings.m_shrinkY);
+        subcameraRect.x1 = TRenderScale::pixels(subcameraRect.x1 + 1,
+                                                m_renderSettings.m_shrinkX) -
+                           1;
+        subcameraRect.y1 = TRenderScale::pixels(subcameraRect.y1 + 1,
+                                                m_renderSettings.m_shrinkY) -
+                           1;
 
         // Fit & pan the panel to cover the sub-camera
         flipbook->adaptGeometry(subcameraRect, TRect(TPoint(), m_cameraRes));
@@ -483,7 +487,7 @@ void PreviewFxInstance::addFlipbook(FlipBook *&flipbook) {
   else if (sfx)
     fxId = sfx->getZeraryFx()->getFxId();
   else {
-    fxId                   = m_fx->getFxId();
+    fxId = m_fx->getFxId();
     if (fxId.empty()) fxId = m_fx->getName();
   }
 
@@ -633,7 +637,7 @@ void PreviewFxInstance::updateFlipbookTitles() {
     std::set<FlipBook *>::iterator kt;
     for (kt = m_flipbooks.begin(); kt != m_flipbooks.end(); ++kt) {
       // In the full preview case, the title must display the frame range
-      // informations
+      // information
       (*kt)->setTitle(
           /*"Rendered Frames  ::  From " + QString::number(start) +
         " To " + QString::number(end) +
@@ -713,7 +717,7 @@ void PreviewFxInstance::updateRenderSettings() {
 
   m_subcamera = properties->isSubcameraPreview();
 
-  const TRenderSettings &renderSettings = properties->getRenderSettings();
+  TRenderSettings renderSettings = properties->getRenderSettings();
 
   if (m_renderSettings != renderSettings) {
     m_renderSettings = renderSettings;
@@ -758,10 +762,13 @@ void PreviewFxInstance::updateCamera() {
     renderArea = TRectD(cameraPos, TDimensionD(cameraRes.lx, cameraRes.ly));
   }
 
-  cameraRes.lx /= m_renderSettings.m_shrinkX;
-  cameraRes.ly /= m_renderSettings.m_shrinkY;
+  cameraRes.lx = TRenderScale::pixels(cameraRes.lx, m_renderSettings.m_shrinkX);
+  cameraRes.ly = TRenderScale::pixels(cameraRes.ly, m_renderSettings.m_shrinkY);
 
-  if (m_cameraRes != cameraRes || m_renderArea != renderArea) {
+  const TPointD cameraDpi = currCamera->getDpi();
+  if (m_cameraRes != cameraRes || m_renderArea != renderArea ||
+      m_cameraDpi != cameraDpi) {
+    m_cameraDpi  = cameraDpi;
     m_cameraRes  = cameraRes;
     m_renderArea = renderArea;
     m_cameraPos  = cameraPos;
@@ -809,8 +816,8 @@ void PreviewFxInstance::updatePreviewRect() {
   TRectD previewRectD;
   m_rectUnderRender = TRect();
 
-  int shrinkX = m_renderSettings.m_shrinkX;
-  int shrinkY = m_renderSettings.m_shrinkY;
+  double shrinkX = TRenderScale::divisor(m_renderSettings.m_shrinkX);
+  double shrinkY = TRenderScale::divisor(m_renderSettings.m_shrinkY);
 
   if (!isFullRender) {
     // For each opened flipbook
@@ -1067,10 +1074,20 @@ void PreviewFxInstance::doOnRenderRasterCompleted(
   else
     ras = 0;
 
-  /*-- 16bpcで計算された場合、結果をDitheringする --*/
   TRasterP rasA = renderData.m_rasA;
   TRasterP rasB = renderData.m_rasB;
-  if (rasA->getPixelSize() == 8)  // render in 64 bits
+
+  // Linear Color Space -> sRGB
+  if (rasA->isLinear()) {
+    TRop::tosRGB(rasA, m_renderSettings.m_colorSpaceGamma);
+    if (m_renderSettings.m_stereoscopic)
+      TRop::tosRGB(rasB, m_renderSettings.m_colorSpaceGamma);
+  }
+
+  /*-- 16bpcで計算された場合、結果をDitheringする --*/
+  // dither the 16bpc image IF the "30bit display" preference option is OFF
+  if (rasA->getPixelSize() == 8 &&
+      !Preferences::instance()->is30bitDisplayEnabled())  // render in 64 bits
   {
     TRaster32P auxA(rasA->getLx(), rasA->getLy());
     TRop::convert(auxA, rasA);  // dithering
@@ -1091,6 +1108,10 @@ void PreviewFxInstance::doOnRenderRasterCompleted(
     ras->clear();
     ri = TRasterImageP(ras);
   }
+
+  // Retain physical frame proportions for camera guides in the Flipbook.
+  ri->setDpi(m_cameraDpi.x / TRenderScale::divisor(m_renderSettings.m_shrinkX),
+             m_cameraDpi.y / TRenderScale::divisor(m_renderSettings.m_shrinkY));
 
   // Finally, copy the rendered raster over the cached one
   TRect rectUnderRender(
@@ -1270,7 +1291,7 @@ FlipBook *PreviewFxManager::showNewPreview(TFxP fx, bool forceFlipbook) {
 //-----------------------------------------------------------------------------
 /*! return true if the preview fx instance for specified fx is with sub-camera
  * activated
-*/
+ */
 
 bool PreviewFxManager::isSubCameraActive(TFxP fx) {
   if (!fx) return false;
@@ -1335,6 +1356,15 @@ void PreviewFxManager::unfreeze(FlipBook *flipbook) {
     flipbook->setProgressBarStatus(NULL);
 
     previewInstance->addFlipbook(flipbook);
+
+    // recompute frames, if necessary (call the same process as
+    // PreviewFxManager::onXsheetChanged())
+    previewInstance->updateRenderSettings();
+    previewInstance->updateCamera();
+    previewInstance->updateFrameRange();
+    previewInstance->updateFlipbookTitles();
+    previewInstance->updateAliases();
+
     previewInstance->refreshViewRects();
   }
 }
@@ -1445,6 +1475,7 @@ void PreviewFxManager::onLevelChanged() {
     // Build the level name as an alias keyword. All cache images associated
     // with an alias containing the level name will be updated.
     TXshLevel *xl = TApp::instance()->getCurrentLevel()->getLevel();
+    if (!xl) return;
     std::string aliasKeyword;
     TFilePath fp = xl->getPath();
     aliasKeyword = ::to_string(fp.withType(""));
@@ -1471,6 +1502,8 @@ void PreviewFxManager::onFxChanged() {
     // if(areAncestorAndDescendant(it.value()->m_fx, fx))  //Currently not
     // trespassing sub-xsheet boundaries
     {
+      // in case the flipbook is frozen
+      if (it.value()->m_flipbooks.empty()) continue;
       it.value()->updateAliases();
       emit refreshViewRects(it.key());
       // it.value()->refreshViewRects();
@@ -1486,6 +1519,8 @@ void PreviewFxManager::onXsheetChanged() {
     QMap<unsigned long, PreviewFxInstance *>::iterator it;
     for (it = m_previewInstances.begin(); it != m_previewInstances.end();
          ++it) {
+      // in case the flipbook is frozen
+      if (it.value()->m_flipbooks.empty()) continue;
       it.value()->updateRenderSettings();
       it.value()->updateCamera();
       it.value()->updateFrameRange();
@@ -1506,6 +1541,8 @@ void PreviewFxManager::onObjectChanged(bool isDragging) {
     QMap<unsigned long, PreviewFxInstance *>::iterator it;
     for (it = m_previewInstances.begin(); it != m_previewInstances.end();
          ++it) {
+      // in case the flipbook is frozen
+      if (it.value()->m_flipbooks.empty()) continue;
       it.value()->updateFrameRange();
       it.value()->updateFlipbookTitles();
       it.value()->updateAliases();

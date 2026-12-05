@@ -65,7 +65,7 @@ void Tokenizer::setBuffer(std::string buffer) {
       while (s[i] != '"' && s[i] != '\0') token.append(1, s[i++]);
 
       m_tokens.push_back(Token(token, Token::Ident, j));
-    } else if (isascii(s[i]) && isalpha(s[i]) || s[i] == '_') {
+    } else if ((isascii(s[i]) && isalpha(s[i])) || s[i] == '_') {
       // ident
       token = std::string(1, s[i++]);
 
@@ -73,7 +73,7 @@ void Tokenizer::setBuffer(std::string buffer) {
         token.append(1, s[i++]);
 
       m_tokens.push_back(Token(token, Token::Ident, j));
-    } else if (isascii(s[i]) && isdigit(s[i]) || s[i] == '.') {
+    } else if ((isascii(s[i]) && isdigit(s[i])) || s[i] == '.') {
       // number
       while (isascii(s[i]) && isdigit(s[i])) token.append(1, s[i++]);
 
@@ -81,15 +81,17 @@ void Tokenizer::setBuffer(std::string buffer) {
         token.append(1, s[i++]);
 
         while (isascii(s[i]) && isdigit(s[i])) token.append(1, s[i++]);
+      }
 
-        if ((s[i] == 'e' || s[i] == 'E') &&
-            (isascii(s[i + 1]) && isdigit(s[i + 1]) ||
-             (s[i + 1] == '-' || s[i + 1] == '+') && isascii(s[i + 2]) &&
-                 isdigit(s[i + 2]))) {
-          token.append(1, s[i++]);
+      if (token != "." && (s[i] == 'e' || s[i] == 'E')) {
+        // Only consume the exponent if its optional sign is followed by a
+        // digit.
+        int exponent = i + 1;
+        if (s[exponent] == '-' || s[exponent] == '+') ++exponent;
 
-          if (s[i] == '-' || s[i] == '+') token.append(1, s[i++]);
-
+        if (isascii(s[exponent]) && isdigit(s[exponent])) {
+          token.append(s + i, exponent - i);
+          i = exponent;
           while (isascii(s[i]) && isdigit(s[i])) token.append(1, s[i++]);
         }
       }
@@ -101,8 +103,7 @@ void Tokenizer::setBuffer(std::string buffer) {
 
         const std::string ss[] = {"==", "!=", ">=", "<=", "||", "&&"};
 
-        const int m = tArrayCount(ss);
-        if (std::find(ss, ss + m, token) != ss + m)
+        if (std::find(std::begin(ss), std::end(ss), token) != std::end(ss))
           i += 2;
         else
           token = std::string(1, s[i++]);
@@ -167,4 +168,4 @@ Token Tokenizer::getTokenFromPos(int pos) const {
 
 //===================================================================
 
-}  // TSyntax
+}  // namespace TSyntax

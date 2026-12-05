@@ -22,7 +22,7 @@ FileField::FileField(QWidget *parent, QString path, bool readOnly,
                      bool doNotBrowseInitialPath, bool codePath)
     : QWidget(parent)
     , m_filters(QStringList())
-    , m_fileMode(QFileDialog::DirectoryOnly)
+    , m_fileMode(QFileDialog::Directory)  // implies ShowDirsOnly
     , m_lastSelectedPath(path)
     , m_codePath(codePath) {
   setMaximumHeight(WidgetHeight);
@@ -38,8 +38,10 @@ FileField::FileField(QWidget *parent, QString path, bool readOnly,
   // if the initial text is not path, set the string here and prevent browsing
   if (doNotBrowseInitialPath) m_descriptionText = path;
 
+  setFocusProxy(m_field);
+
   QHBoxLayout *mainLayout = new QHBoxLayout();
-  mainLayout->setMargin(0);
+  mainLayout->setContentsMargins(0, 0, 0, 0);
   mainLayout->setSpacing(1);
   {
     mainLayout->addWidget(m_field, 5);
@@ -94,7 +96,7 @@ void FileField::browseDirectory() {
 
   if (!m_browserPopupController) return;
   m_browserPopupController->openPopup(
-      m_filters, (m_fileMode == QFileDialog::DirectoryOnly),
+      m_filters, (m_fileMode == QFileDialog::Directory),
       (m_lastSelectedPath == m_descriptionText) ? "" : m_lastSelectedPath,
       this);
   if (m_browserPopupController->isExecute())

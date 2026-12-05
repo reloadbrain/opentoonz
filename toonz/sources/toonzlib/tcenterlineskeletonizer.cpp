@@ -109,7 +109,7 @@ public:
   typedef std::list<ContourNode *> IndexColumn;
 
   std::vector<IndexColumn>
-      m_columns;  //!< Countours set by 'column identifier'.
+      m_columns;  //!< Contours set by 'column identifier'.
   std::vector<int>
       m_identifiers;  //!< Column identifiers by original contour index.
 
@@ -225,7 +225,7 @@ void IndexTable::build(ContourFamily &family) {
   for (i = 0; i < m_columns.size(); ++i) {
     m_identifiers[i] = i;
     m_columns[i].push_back(&family[i][0]);
-    // Each node referenced in the Table is signed as 'head' of the cirular
+    // Each node referenced in the Table is signed as 'head' of the circular
     // list.
     family[i][0].setAttribute(ContourNode::HEAD);
   }
@@ -308,7 +308,7 @@ struct VectorizationContext {
   SkeletonGraph *m_output;        // Output skeleton of input region
   double m_currentHeight;         // Height of our 'roof-flooding' process
   Timeline m_timeline;            // Ordered queue of all possible events
-  unsigned int m_algoritmicTime;  // Number of events precessed up to now
+  unsigned int m_algoritmicTime;  // Number of events processed up to now
 
   // Containers
   std::vector<ContourEdge> m_edgesHeap;
@@ -1229,6 +1229,8 @@ inline bool Event::process() {
       }
 
       break;
+    default:
+      break;
     }
   }
 
@@ -1385,7 +1387,7 @@ inline void Event::processSplitEvent() {
   m_generator->m_next->m_prev = newLeftNode;
   newLeftNode->m_next         = m_generator->m_next;
 
-  // Assign and calculate the new nodes' informations
+  // Assign and calculate the new nodes' information
   newLeftNode->m_edge  = m_generator->m_edge;
   newRightNode->m_edge = m_coGenerator->m_edge;
 
@@ -1491,7 +1493,7 @@ inline void Event::processVertexEvent() {
   m_generator->m_next->m_prev   = newLeftNode;
   newLeftNode->m_next           = m_generator->m_next;
 
-  // Assign and calculate the new nodes' informations
+  // Assign and calculate the new nodes' information
   newLeftNode->m_edge  = m_generator->m_edge;
   newRightNode->m_edge = m_coGenerator->m_edge;
 
